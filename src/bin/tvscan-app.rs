@@ -14,6 +14,7 @@ use tvscan::config::{Config, MY_STOCKS};
 use tvscan::plan::{self, Plan, Stance};
 use tvscan::tws::{self, Tws};
 use tvscan::tipranks;
+use tvscan::alpaca::{self, Alpaca};
 use tvscan::display::{earnings_str, human, notify, num};
 use tvscan::feeds::Source;
 use tvscan::ibkr::{self, Ibkr, LiveOrder, OrderType, Outcome, Position, Side, Ticket};
@@ -466,6 +467,7 @@ fn err(s: &S, ctx: &egui::Context, e: impl std::fmt::Display) {
 enum Tab {
     Dashboard,
     Movers,
+    Ideas,
     Analyze,
     News,
     Agent,
@@ -512,6 +514,9 @@ struct App {
     /// Which type-ahead box has its list open, the highlighted row, and whether the pointer is over the list.
     live: Lc,
     tr_key_input: String,
+    act_filter: Option<Role>,
+    alp_key_input: String,
+    alp_secret_input: String,
     has_tr_key: bool,
     ideas_list: &'static str,
     ideas_cat: Category,
@@ -571,6 +576,9 @@ impl App {
             stock_input: String::new(),
             live: Arc::new(Mutex::new(None)),
             tr_key_input: String::new(),
+            act_filter: None,
+            alp_key_input: String::new(),
+            alp_secret_input: String::new(),
             has_tr_key: tipranks::api_key().is_some(),
             ideas_list: "top_rated",
             ideas_cat: Category::All,
@@ -765,7 +773,8 @@ impl App {
             self.rt.spawn(async move {
                 loop {
                     let c = cfg.lock().unwrap().ibkr.clone();
-                    if c.mode == "tws" {
+                    let is_ib = cfg.lock().unwrap().broker.kind == "ibkr";
+                    if c.mode == "tws" && is_ib {
                         // Follow IB Gateway to whichever API port it is listening on.
                         let mut c = c;
                         let found = tws::detect(&c).await;
@@ -1028,7 +1037,73 @@ impl App {
         Ibkr::new(&self.cfg().ibkr).ok()
     }
 
+    fn broker(&self) -> String {
+        self.cfg().broker.kind
+    }
+
+    fn broker_name(&self) -> String {
+        let b = self.cfg().broker;
+        match b.kind.as_str() {
+            "alpaca" => format!("Alpaca ({})", if b.alpaca_paper { "paper" } else { "live" }),
+            "other" => if b.other_name.is_empty() { "your broker".into() } else { b.other_name },
+            _ => "Interactive Brokers".into(),
+        }
+    }
+
+    /// Paper (simulated) account for the current broker?
+    fn paper_now(&self) -> bool {
+        match self.broker().as_str() {
+            "alpaca" => self.cfg().broker.alpaca_paper,
+            "other" => false,
+            _ => ibkr::is_paper(&self.account),
+        }
+    }
+
+    fn alpaca(&self) -> Option<Alpaca> {
+        Alpaca::new(self.sc.http().clone(), self.cfg().broker.alpaca_paper)
+    }
+
+    fn alpaca_refresh(&self, ctx: &egui::Context) {
+        let Some(a) = self.alpaca() else {
+            lock(&self.s).ib_msg = "Save your Alpaca API key id and secret first.".into();
+            return;
+        };
+        let (s, ctx) = (self.s.clone(), ctx.clone());
+        lock(&s).busy.ibkr = true;
+        self.spawn(async move {
+            let acct = a.account().await;
+            let (pos, ords) = tokio::join!(a.positions(), a.orders());
+            let mut g = lock(&s);
+            g.busy.ibkr = false;
+            match acct {
+                Ok(x) => {
+                    g.ib_status = Some(ibkr::Status {
+                        authenticated: true,
+                        connected: true,
+                        competing: false,
+                        message: format!("{} account {} · equity ${:.2} · buying power ${:.2}", if a.paper { "paper" } else { "LIVE" }, x.status.to_lowercase(), x.equity, x.buying_power),
+                    });
+                    g.ib_accounts = vec![x.number];
+                    g.ib_positions = pos.unwrap_or_default();
+                    g.ib_orders = ords.unwrap_or_default();
+                    g.ib_msg.clear();
+                }
+                Err(e) => {
+                    g.ib_status = None;
+                    g.ib_msg = format!("{e:#}");
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
     fn ib_refresh(&self, ctx: &egui::Context) {
+        if self.broker() == "alpaca" {
+            return self.alpaca_refresh(ctx);
+        }
+        if self.broker() == "other" {
+            return;
+        }
         let c = self.cfg().ibkr;
         if c.mode == "tws" {
             let (s, sc, ctx) = (self.s.clone(), self.sc.clone(), ctx.clone());
@@ -1078,6 +1153,39 @@ impl App {
         }
         if !self.use_target {
             t.take_profit = None;
+        }
+        if self.broker() == "alpaca" {
+            let Some(a) = self.alpaca() else { return };
+            let (s, ctx2, me) = (self.s.clone(), ctx.clone(), ctx.clone());
+            lock(&s).busy.ibkr = true;
+            self.spawn(async move {
+                let r = a.place(&t).await;
+                apply_outcome(&s, &ctx2, r, &t.describe());
+                lock(&s).busy.ibkr = false;
+                me.request_repaint();
+            });
+            // Refresh positions and orders shortly after.
+            let (s2, c2, a2) = (self.s.clone(), ctx.clone(), self.alpaca());
+            self.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                if let Some(a) = a2 {
+                    let (p, o) = tokio::join!(a.positions(), a.orders());
+                    let mut g = lock(&s2);
+                    g.ib_positions = p.unwrap_or_default();
+                    g.ib_orders = o.unwrap_or_default();
+                }
+                c2.request_repaint();
+            });
+            return;
+        }
+        if self.broker() == "other" {
+            ctx.copy_text(t.describe());
+            let url = self.cfg().broker.other_url;
+            if !url.is_empty() {
+                ctx.open_url(egui::OpenUrl::new_tab(url));
+            }
+            lock(&self.s).ib_msg = format!("Order copied: {}. Paste or enter it in {}.", t.describe(), self.broker_name());
+            return;
         }
         if self.cfg().ibkr.mode == "tws" {
             let Some(tw) = lock(&self.s).tws.clone() else {
@@ -1434,12 +1542,13 @@ impl eframe::App for App {
                 for (t, name) in [
                     (Tab::Dashboard, "Dashboard"),
                     (Tab::Movers, "Today's Movers"),
+                    (Tab::Ideas, "Stock Ideas"),
                     (Tab::Analyze, "Analyze"),
                     (Tab::News, "News"),
                     (Tab::Agent, "AI Agent"),
                     (Tab::Pool, "Agent Pool"),
                     (Tab::Learning, "Learning"),
-                    (Tab::Trade, "Trade (IBKR)"),
+                    (Tab::Trade, "Trade"),
                     (Tab::Settings, "Settings"),
                 ] {
                     let on = self.tab == t;
@@ -1503,6 +1612,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ctx, |ui| match self.tab {
             Tab::Dashboard => self.ui_dashboard(ui, ctx),
             Tab::Movers => self.ui_movers(ui, ctx),
+            Tab::Ideas => self.ui_ideas(ui, ctx),
             Tab::Analyze => self.ui_analyze(ui, ctx),
             Tab::News => self.ui_news(ui, ctx),
             Tab::Agent => self.ui_agent(ui, ctx),
@@ -1942,6 +2052,193 @@ impl App {
         });
         if let Some(t) = open {
             self.analyze(ctx, t);
+        }
+    }
+
+    /// Stock ideas from TipRanks: top-rated by the best analysts, trending, perfect Smart Scores.
+    fn ui_ideas(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.horizontal(|ui| {
+            ui.heading("Stock ideas");
+            ui.label(RichText::new("from TipRanks analysts").weak());
+        });
+        if !self.has_tr_key {
+            card(ui, |ui| {
+                ui.label("Stock ideas come from TipRanks. Add your TipRanks API key in Settings (Premium and Ultimate subscribers get a free monthly allowance).");
+                ui.horizontal(|ui| {
+                    if ui.button("Open Settings").clicked() {
+                        self.tab = Tab::Settings;
+                    }
+                    ui.hyperlink_to("Get a TipRanks key", tipranks::KEYS_URL);
+                    ui.hyperlink_to("Top analyst stocks on tipranks.com", "https://www.tipranks.com/top-rated-stocks");
+                });
+            });
+            return;
+        }
+        let lists: [(&'static str, &str, &str); 3] = [
+            ("top_rated", "⭐ Top-rated by best analysts", "Stocks the best-performing analysts (by track record) rate highest"),
+            ("trending", "🔥 Trending best-rated", "Stocks that recently got the most best-rated analyst attention"),
+            ("smart_score", "🔟 Smart Score 10", "Stocks with a perfect TipRanks Smart Score (at most 10)"),
+        ];
+        ui.horizontal_wrapped(|ui| {
+            for (k, l, tip) in lists {
+                if ui.selectable_label(self.ideas_list == k, l).on_hover_text(tip).clicked() {
+                    self.ideas_list = k;
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Category").weak());
+            for c in Category::LIST {
+                if c != Category::All && c.tipranks_sector().is_empty() {
+                    continue;
+                }
+                let on = self.ideas_cat == c;
+                let (r, g, b) = c.rgb();
+                let txt = if on { RichText::new(format!("{} {}", c.icon(), c.label())).strong().color(Color32::WHITE) } else { RichText::new(format!("{} {}", c.icon(), c.label())).color(Color32::from_rgb(r, g, b)) };
+                if ui.selectable_label(on, txt).clicked() {
+                    self.ideas_cat = c;
+                }
+            }
+        });
+        let key = format!("{}:{}", self.ideas_list, self.ideas_cat.tipranks_sector());
+        let (cached, busy, use_, er) = {
+            let g = lock(&self.s);
+            (g.tr_ideas.get(&key).cloned(), g.busy.ideas, g.tr_usage.clone(), g.tr_err.clone())
+        };
+        ui.horizontal(|ui| {
+            let lbl = if cached.is_some() { "⟳ Refresh (1 call)" } else { "Load ideas (1 call)" };
+            if ui.add_enabled(!busy, egui::Button::new(lbl)).on_hover_text("Each load uses one call from your TipRanks monthly allowance. Results stay in memory for a few hours.").clicked() {
+                let (s2, h, c2, list, sector, k2) = (self.s.clone(), self.sc.http().clone(), ctx.clone(), self.ideas_list, self.ideas_cat.tipranks_sector().to_string(), key.clone());
+                lock(&self.s).busy.ideas = true;
+                self.spawn(async move {
+                    let Some(c) = tipranks::Client::new(h) else { return };
+                    let r = c.ideas(list, &sector).await;
+                    let u = c.usage().await.ok();
+                    let mut g = lock(&s2);
+                    g.busy.ideas = false;
+                    match r {
+                        Ok(v) => {
+                            g.tr_ideas.insert(k2, (Instant::now(), v));
+                            g.tr_err = None;
+                        }
+                        Err(e) => g.tr_err = Some(format!("{e:#}")),
+                    }
+                    if u.is_some() {
+                        g.tr_usage = u;
+                    }
+                    c2.request_repaint();
+                });
+            }
+            if busy {
+                ui.spinner();
+            }
+            if let Some((t, _)) = &cached {
+                ui.label(RichText::new(format!("loaded {} min ago", t.elapsed().as_secs() / 60)).weak());
+            }
+            if let Some(u) = &use_ {
+                ui.label(RichText::new(format!("· {}", usage_text(u))).weak().small());
+            }
+        });
+        if let Some(e) = er {
+            ui.label(RichText::new(e).color(AMBER));
+        }
+        let Some((_, ideas)) = cached else {
+            ui.add_space(8.0);
+            ui.label(RichText::new("Pick a list and a category, then press Load ideas.").weak());
+            return;
+        };
+        if ideas.is_empty() {
+            ui.label(RichText::new("TipRanks returned no stocks for this list and category. Try All or another list.").weak());
+            return;
+        }
+        let mine: HashSet<String> = self.cfg().my_stocks().iter().map(|t| tvscan::scanner::bare(t)).collect();
+        let (mut open, mut live, mut add) = (None::<String>, None::<String>, None::<String>);
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        TableBuilder::new(ui)
+            .striped(true)
+            .resizable(true)
+            .column(Column::exact(28.0))
+            .column(Column::auto().at_least(64.0))
+            .column(Column::auto().at_least(200.0))
+            .columns(Column::auto().at_least(80.0), 6)
+            .column(Column::remainder())
+            .header(26.0, |mut h| {
+                for t in ["#", "Symbol", "Company", "Smart Score", "Consensus", "Price", "Target", "Upside", "Buy / Hold / Sell", "Category"] {
+                    h.col(|ui| {
+                        ui.label(RichText::new(t).strong().weak());
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(28.0, ideas.len(), |mut row| {
+                    let i = row.index();
+                    let x = &ideas[i];
+                    row.col(|ui| {
+                        ui.label(format!("{}", i + 1));
+                    });
+                    row.col(|ui| {
+                        let r = ui.link(RichText::new(&x.ticker).strong()).on_hover_text("Click to analyze · right-click for more");
+                        if r.clicked() {
+                            open = Some(x.ticker.clone());
+                        }
+                        r.context_menu(|ui| {
+                            if ui.button("🔎 Analyze").clicked() {
+                                open = Some(x.ticker.clone());
+                                ui.close_menu();
+                            }
+                            if ui.button("📈 Live TradingView chart").clicked() {
+                                live = Some(x.ticker.clone());
+                                ui.close_menu();
+                            }
+                            if !mine.contains(&x.ticker) && ui.button("＋ Add to My stocks").clicked() {
+                                add = Some(x.ticker.clone());
+                                ui.close_menu();
+                            }
+                        });
+                    });
+                    row.col(|ui| {
+                        ui.label(&x.company);
+                    });
+                    row.col(|ui| match x.smart_score {
+                        Some(sc) => {
+                            chip(ui, &format!("{sc:.0}"), if sc >= 8.0 { GREEN } else if sc <= 3.0 { RED } else { NEUTRAL });
+                        }
+                        None => {
+                            ui.label(RichText::new("—").weak());
+                        }
+                    });
+                    row.col(|ui| {
+                        ui.label(RichText::new(&x.consensus).color(consensus_color(&x.consensus)));
+                    });
+                    row.col(|ui| {
+                        ui.label(x.price.map(px).unwrap_or_else(|| "—".into()));
+                    });
+                    row.col(|ui| {
+                        ui.label(x.price_target.map(px).unwrap_or_else(|| "—".into()));
+                    });
+                    row.col(|ui| pct(ui, x.upside_pct));
+                    row.col(|ui| {
+                        let f = |v: Option<f64>| v.map(|n| format!("{n:.0}")).unwrap_or_else(|| "–".into());
+                        ui.label(format!("{} / {} / {}", f(x.buys), f(x.holds), f(x.sells)));
+                    });
+                    row.col(|ui| {
+                        ui.label(RichText::new(&x.sector).weak());
+                    });
+                });
+            });
+        ui.hyperlink_to(RichText::new("Data by TipRanks").small(), "https://www.tipranks.com");
+        if let Some(t) = open {
+            self.analyze(ctx, t);
+        }
+        if let Some(t) = live {
+            if let Err(e) = live_chart_show(&self.live, &t, self.tf, true) {
+                err(&self.s, ctx, format!("{e:#}"));
+            }
+        }
+        if let Some(t) = add {
+            let mut l = self.cfg().watchlist;
+            l.push(t);
+            self.set_watchlist(l, ctx);
         }
     }
 
@@ -2527,7 +2824,110 @@ impl App {
     }
 
     fn ui_trade(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.heading("Trade with Interactive Brokers");
+        ui.horizontal(|ui| {
+            ui.heading("Trade");
+            ui.label(RichText::new("Orders are only sent after you review and confirm them. Agents never place orders.").weak());
+        });
+        ui.horizontal(|ui| {
+            ui.label("Broker");
+            let before = self.edit.broker.kind.clone();
+            for (k, l) in [("ibkr", "Interactive Brokers"), ("alpaca", "Alpaca"), ("other", "Any other broker")] {
+                ui.selectable_value(&mut self.edit.broker.kind, k.to_string(), l);
+            }
+            if self.edit.broker.kind != before {
+                self.cfg.lock().unwrap().broker = self.edit.broker.clone();
+                let _ = self.cfg().save_user();
+                let mut g = lock(&self.s);
+                g.ib_status = None;
+                g.ib_accounts.clear();
+                g.ib_positions.clear();
+                g.ib_orders.clear();
+                g.ib_msg.clear();
+                drop(g);
+                self.account.clear();
+                if self.edit.broker.kind == "alpaca" {
+                    self.alpaca_refresh(ctx);
+                }
+            }
+        });
+        ui.add_space(4.0);
+        if self.edit.broker.kind == "alpaca" {
+            self.ui_alpaca_connect(ui, ctx);
+        } else if self.edit.broker.kind == "other" {
+            self.ui_other_broker(ui);
+        } else {
+            self.ui_ibkr_connect(ui, ctx);
+        }
+        self.ui_trade_body(ui, ctx);
+    }
+
+    fn ui_alpaca_connect(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.label(RichText::new("Create API keys in your Alpaca dashboard (Paper trading keys are separate from live ones). They are stored in your macOS Keychain.").weak());
+        ui.horizontal(|ui| {
+            let before = self.edit.broker.alpaca_paper;
+            ui.selectable_value(&mut self.edit.broker.alpaca_paper, true, "Paper (simulated)");
+            ui.selectable_value(&mut self.edit.broker.alpaca_paper, false, RichText::new("Live money").color(RED));
+            if before != self.edit.broker.alpaca_paper {
+                self.cfg.lock().unwrap().broker = self.edit.broker.clone();
+                let _ = self.cfg().save_user();
+                lock(&self.s).ib_status = None;
+                self.alpaca_refresh(ctx);
+            }
+        });
+        let paper = self.edit.broker.alpaca_paper;
+        let has = alpaca::keys(paper).is_some();
+        ui.horizontal(|ui| {
+            ui.label("API key id");
+            ui.add(egui::TextEdit::singleline(&mut self.alp_key_input).desired_width(200.0).hint_text(if has { "saved" } else { "PK…" }));
+            ui.label("Secret");
+            ui.add(egui::TextEdit::singleline(&mut self.alp_secret_input).password(true).desired_width(260.0).hint_text(if has { "saved" } else { "secret key" }));
+            if ui.button("Save to Keychain").clicked() {
+                match alpaca::save_keys(paper, &self.alp_key_input, &self.alp_secret_input) {
+                    Ok(_) => {
+                        self.alp_key_input.clear();
+                        self.alp_secret_input.clear();
+                        self.alpaca_refresh(ctx);
+                    }
+                    Err(e) => lock(&self.s).ib_msg = format!("Could not save keys: {e}"),
+                }
+            }
+            if ui.button("Connect / refresh").clicked() {
+                self.alpaca_refresh(ctx);
+            }
+            if lock(&self.s).busy.ibkr {
+                ui.spinner();
+            }
+            ui.hyperlink_to("Alpaca dashboard", if paper { "https://app.alpaca.markets/paper/dashboard/overview" } else { "https://app.alpaca.markets/" });
+        });
+    }
+
+    fn ui_other_broker(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("For any broker without a connection here: tvscan builds and checks the order (size, stop, target, max loss), then copies it and opens your broker so you can enter it there.").weak());
+        ui.horizontal(|ui| {
+            ui.label("Broker");
+            let shown = if self.edit.broker.other_name.is_empty() { "choose…".to_string() } else { self.edit.broker.other_name.clone() };
+            let mut changed = false;
+            egui::ComboBox::from_id_salt("other_broker").selected_text(shown).show_ui(ui, |ui| {
+                for (n, u) in alpaca::OTHER_BROKERS {
+                    if ui.selectable_label(self.edit.broker.other_name == *n, *n).clicked() {
+                        self.edit.broker.other_name = n.to_string();
+                        if !u.is_empty() {
+                            self.edit.broker.other_url = u.to_string();
+                        }
+                        changed = true;
+                    }
+                }
+            });
+            ui.label("Trading page");
+            changed |= ui.add(egui::TextEdit::singleline(&mut self.edit.broker.other_url).desired_width(320.0).hint_text("https://…")).lost_focus();
+            if changed {
+                self.cfg.lock().unwrap().broker = self.edit.broker.clone();
+                let _ = self.cfg().save_user();
+            }
+        });
+    }
+
+    fn ui_ibkr_connect(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         if let Some(p) = lock(&self.s).tws_port_change.take() {
             self.edit.ibkr.tws_port = p;
             let _ = self.cfg().save_user();
@@ -2610,13 +3010,18 @@ impl App {
                 }
             });
         }
+    }
+
+    fn ui_trade_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let other = self.broker() == "other";
         let (status, accounts, positions, orders, msg) = {
             let g = lock(&self.s);
             (g.ib_status.clone(), g.ib_accounts.clone(), g.ib_positions.clone(), g.ib_orders.clone(), g.ib_msg.clone())
         };
         match &status {
+            _ if other => {}
             Some(st) if st.authenticated => {
-                let detail = if self.edit.ibkr.mode == "tws" { format!(" · {}", st.message) } else { String::new() };
+                let detail = if self.edit.ibkr.mode == "tws" || self.broker() == "alpaca" { format!(" · {}", st.message) } else { String::new() };
                 ui.label(RichText::new(format!("• Connected and logged in{detail}")).color(GREEN));
             }
             Some(_) => {
@@ -2642,7 +3047,7 @@ impl App {
                 }
             });
             if !self.account.is_empty() {
-                if ibkr::is_paper(&self.account) {
+                if self.paper_now() {
                     badge(ui, "PAPER", BLUE);
                 } else {
                     badge(ui, "LIVE MONEY", RED);
@@ -2700,13 +3105,13 @@ impl App {
                 });
                 ui.end_row();
             });
-            let connected = status.as_ref().map(|s| s.authenticated).unwrap_or(false);
-            if ui.add_enabled(connected && !self.account.is_empty(), egui::Button::new(RichText::new("Review order…").strong())).clicked() {
+            let connected = other || status.as_ref().map(|s| s.authenticated).unwrap_or(false);
+            if ui.add_enabled(connected && (other || !self.account.is_empty()), egui::Button::new(RichText::new("Review order…").strong())).clicked() {
                 self.review_open = true;
                 self.review_ack = false;
             }
             if !connected {
-                ui.label(RichText::new("Connect to the gateway to trade.").weak());
+                ui.label(RichText::new("Connect to your broker to trade.").weak());
             }
 
             let ui = &mut cols[1];
@@ -2736,8 +3141,21 @@ impl App {
             if orders.is_empty() {
                 ui.label(RichText::new("none").weak());
             }
-            let tws_conn = lock(&self.s).tws.clone().filter(|_| self.edit.ibkr.mode == "tws");
-            if let (Some(id), Some(tw)) = (cancel.clone(), tws_conn) {
+            let tws_conn = lock(&self.s).tws.clone().filter(|_| self.edit.ibkr.mode == "tws" && self.broker() == "ibkr");
+            let alp = if self.broker() == "alpaca" { self.alpaca() } else { None };
+            if let (Some(id), Some(a)) = (cancel.clone(), alp) {
+                let (s, ctx2) = (self.s.clone(), ctx.clone());
+                self.spawn(async move {
+                    let r = a.cancel(&id).await;
+                    lock(&s).ib_msg = match r {
+                        Ok(_) => format!("Cancel requested for order {id}"),
+                        Err(e) => format!("Cancel failed: {e:#}"),
+                    };
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                    lock(&s).ib_orders = a.orders().await.unwrap_or_default();
+                    ctx2.request_repaint();
+                });
+            } else if let (Some(id), Some(tw)) = (cancel.clone(), tws_conn) {
                 let (s, ctx2, acct, sc) = (self.s.clone(), ctx.clone(), self.account.clone(), self.sc.clone());
                 self.spawn(async move {
                     let r = tw.cancel(&id).await;
@@ -2749,7 +3167,7 @@ impl App {
                     tws_load(&s, &tw, &sc, &acct).await;
                     ctx2.request_repaint();
                 });
-            } else if let (Some(id), Some(ib)) = (cancel, self.ib()) {
+            } else if let (Some(id), Some(ib)) = (cancel.filter(|_| self.broker() == "ibkr"), self.ib()) {
                 let (s, ctx2, acct) = (self.s.clone(), ctx.clone(), self.account.clone());
                 self.spawn(async move {
                     let r = ib.cancel(&acct, &id).await;
@@ -2777,18 +3195,25 @@ impl App {
             let mut place = false;
             egui::Window::new("Review order").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
                 ui.label(RichText::new(t.describe()).strong().size(16.0));
-                ui.label(format!("Account {}", self.account));
-                if ibkr::is_paper(&self.account) {
-                    badge(ui, "PAPER ACCOUNT", BLUE);
+                let other = self.broker() == "other";
+                if other {
+                    ui.label(format!("Broker: {} (tvscan copies the order; you enter it there)", self.broker_name()));
                 } else {
-                    badge(ui, "LIVE ACCOUNT — REAL MONEY", RED);
+                    ui.label(format!("{} · account {}", self.broker_name(), self.account));
+                    if self.paper_now() {
+                        badge(ui, "PAPER ACCOUNT", BLUE);
+                    } else {
+                        badge(ui, "LIVE ACCOUNT — REAL MONEY", RED);
+                    }
                 }
                 if let Err(e) = &valid {
                     ui.label(RichText::new(format!("Fix this first: {e}")).color(RED));
                 }
-                ui.checkbox(&mut self.review_ack, "I have checked this order and want to send it to IBKR");
+                let bn = self.broker_name();
+                let (ack, btn) = if other { (format!("I have checked this order and will enter it in {bn}"), "Copy order & open broker") } else { (format!("I have checked this order and want to send it to {bn}"), "Place order") };
+                ui.checkbox(&mut self.review_ack, ack);
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(valid.is_ok() && self.review_ack, egui::Button::new(RichText::new("Place order").strong())).clicked() {
+                    if ui.add_enabled(valid.is_ok() && self.review_ack, egui::Button::new(RichText::new(btn).strong())).clicked() {
                         place = true;
                     }
                     if ui.button("Cancel").clicked() {
@@ -3158,6 +3583,40 @@ fn ago(ts: i64) -> String {
     }
 }
 
+fn role_color(r: Role) -> Color32 {
+    match r {
+        Role::Scout => BLUE,
+        Role::Technician => AMBER,
+        Role::Quant => VIOLET,
+        Role::NewsAnalyst => Color32::from_rgb(64, 190, 200),
+        Role::RiskManager => RED,
+        Role::Learner => GREEN,
+    }
+}
+
+fn role_icon(r: Role) -> &'static str {
+    match r {
+        Role::Scout => "🔭",
+        Role::Technician => "📐",
+        Role::Quant => "🧮",
+        Role::NewsAnalyst => "📰",
+        Role::RiskManager => "🛡",
+        Role::Learner => "🎓",
+    }
+}
+
+fn kind_label(k: &str) -> (&'static str, Color32) {
+    match k {
+        "fetch" => ("FETCH", BLUE),
+        "read" => ("READ", Color32::from_rgb(64, 190, 200)),
+        "vote" => ("VOTE", VIOLET),
+        "decide" => ("DECIDE", AMBER),
+        "learn" => ("LEARN", GREEN),
+        "error" => ("ERROR", RED),
+        _ => ("INFO", NEUTRAL),
+    }
+}
+
 fn vote_bar(ui: &mut egui::Ui, v: f64) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(120.0, 10.0), egui::Sense::hover());
     let p = ui.painter();
@@ -3176,6 +3635,45 @@ fn vote_bar(ui: &mut egui::Ui, v: f64) {
 impl App {
     fn ui_pool(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let st = self.pool.state.lock().unwrap().clone();
+        if st.agents.iter().any(|a| a.busy) || st.cycle_running {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+        egui::SidePanel::right("activity").resizable(true).default_width(430.0).show_inside(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong("Live activity");
+                if st.cycle_running {
+                    ui.spinner();
+                }
+                ui.label(RichText::new(format!("{} events", st.activity.len())).weak().small());
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui.selectable_label(self.act_filter.is_none(), "All").clicked() {
+                    self.act_filter = None;
+                }
+                for r in Role::ALL {
+                    if ui.selectable_label(self.act_filter == Some(r), RichText::new(format!("{} {}", role_icon(r), r.label())).color(role_color(r))).clicked() {
+                        self.act_filter = Some(r);
+                    }
+                }
+            });
+            ui.separator();
+            egui::ScrollArea::vertical().id_salt("actfeed").auto_shrink([false; 2]).show(ui, |ui| {
+                let items: Vec<&pool::Activity> = st.activity.iter().filter(|a| self.act_filter.map(|r| r == a.role).unwrap_or(true)).take(300).collect();
+                if items.is_empty() {
+                    ui.label(RichText::new("Nothing yet. Press “Run cycle now”, or wait for the next cycle: every fetch, vote, decision and lesson shows up here.").weak());
+                }
+                for a in items {
+                    let (k, kc) = kind_label(a.kind);
+                    ui.horizontal_wrapped(|ui| {
+                        let t = chrono::DateTime::from_timestamp(a.ts, 0).map(|d| d.with_timezone(&chrono::Local).format("%H:%M:%S").to_string()).unwrap_or_default();
+                        ui.label(RichText::new(t).weak().small().monospace());
+                        chip(ui, k, kc);
+                        ui.label(RichText::new(format!("{} {}", role_icon(a.role), a.role.label())).color(role_color(a.role)).small().strong());
+                        ui.label(RichText::new(&a.text).small());
+                    });
+                }
+            });
+        });
         let mut c = self.cfg();
         ui.horizontal_wrapped(|ui| {
             ui.heading("Agent pool");
@@ -3225,26 +3723,54 @@ impl App {
         ui.label(RichText::new("Agents propose; you decide. Nothing here places an order: “Review trade” fills the ticket on the Trade tab, where you confirm it.").weak());
         ui.separator();
 
-        // Agents
+        // Agents: what each one is doing right now (two rows of three cards).
         let weights = self.pool.journal.lock().unwrap().weights.clone();
-        egui::Grid::new("agents").num_columns(6).striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
-            for h in ["Agent", "Job", "Voting weight", "Status", "Jobs / errors", "Last run"] {
-                ui.strong(h);
+        let card_w = ((ui.available_width() - 24.0) / 3.0).max(180.0);
+        egui::Grid::new("agent_cards").num_columns(3).spacing([8.0, 8.0]).show(ui, |ui| {
+            for (n, a) in st.agents.iter().enumerate() {
+                let col = role_color(a.role);
+                egui::Frame::new()
+                    .fill(if ui.visuals().dark_mode { Color32::from_rgb(24, 30, 44) } else { Color32::WHITE })
+                    .stroke(egui::Stroke::new(if a.busy { 1.5_f32 } else { 1.0_f32 }, if a.busy { col } else { ui.visuals().widgets.noninteractive.bg_stroke.color }))
+                    .corner_radius(8)
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(card_w - 22.0);
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("{} {}", role_icon(a.role), a.role.label())).strong().color(col));
+                                if a.busy {
+                                    ui.spinner();
+                                    ui.label(RichText::new("working").color(col).small());
+                                } else if a.status.starts_with("error") {
+                                    ui.label(RichText::new("error").color(RED).small());
+                                } else {
+                                    ui.label(RichText::new("idle").weak().small());
+                                }
+                            });
+                            let now = st.current.get(&a.role).cloned().unwrap_or_else(|| a.status.clone());
+                            ui.add(egui::Label::new(RichText::new(now).color(if a.status.starts_with("error") { RED } else { ui.visuals().text_color() })).truncate());
+                            ui.add(egui::Label::new(RichText::new(a.role.job()).weak().small()).truncate());
+                            ui.horizontal(|ui| {
+                                if let Some(w) = weights.get(&a.role) {
+                                    ui.label(RichText::new(format!("trust {w:.2}")).small().strong()).on_hover_text("Voting weight the Learner gives this agent from its track record (1.00 = average)");
+                                }
+                                ui.label(RichText::new(format!("{} jobs · {} errors · {}", a.jobs, a.errors, ago(a.last_run))).weak().small());
+                            });
+                        });
+                    });
+                if n % 3 == 2 {
+                    ui.end_row();
+                }
             }
-            ui.end_row();
-            for a in &st.agents {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(a.role.label()).strong());
-                    if a.busy {
-                        ui.spinner();
-                    }
-                });
-                ui.label(RichText::new(a.role.job()).weak());
-                ui.label(weights.get(&a.role).map(|w| format!("{w:.2}")).unwrap_or_else(|| "-".into()));
-                ui.label(RichText::new(&a.status).color(if a.status.starts_with("error") { RED } else { ui.visuals().text_color() }));
-                ui.label(format!("{} / {}", a.jobs, a.errors));
-                ui.label(RichText::new(ago(a.last_run)).weak());
-                ui.end_row();
+        });
+        let f = &st.fetched;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Fetched since start:").weak());
+            for (n, l) in [(f.scans, "scans"), (f.scan_rows, "scan rows"), (f.charts, "charts read"), (f.bars, "price bars"), (f.news, "headlines"), (f.graded, "calls graded")] {
+                ui.label(RichText::new(format!("{n}")).strong());
+                ui.label(RichText::new(l).weak());
+                ui.add_space(6.0);
             }
         });
         if let Some(t) = &st.training {
@@ -3374,7 +3900,69 @@ impl App {
              toward the agents that were right (multiplicative weights). 3) The Risk Manager uses the backtest: it blocks shorts while shorts lose money out-of-sample.",
         ).weak());
         ui.separator();
+        let skill = self.pool.journal.lock().unwrap().skill.clone();
         egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+            ui.strong("Is it getting better at picking stocks?");
+            if skill.len() < 2 {
+                ui.label(RichText::new("Progress charts appear after the Learner has graded calls a couple of times (each call is graded 10 trading days after it was made).").weak());
+            }
+            if let Some(p) = skill.last() {
+                ui.horizontal_wrapped(|ui| {
+                    let first = skill.first().unwrap();
+                    let d = |a: f64, b: f64| if (a - b).abs() < 1e-9 { String::new() } else { format!(" ({:+.0} pts since start)", (a - b) * 100.0) };
+                    ui.label(RichText::new(format!("Right {:.0}% of {} graded proposals{}", p.hit_rate * 100.0, p.proposals, d(p.hit_rate, first.hit_rate))).strong().color(if p.hit_rate >= 0.5 { GREEN } else { AMBER }));
+                    ui.label(RichText::new(format!("· last 20: {:.0}%", p.recent_hit_rate * 100.0)).weak());
+                    ui.label(RichText::new(format!("· average {:+.2}R per proposal", p.avg_r)).color(if p.avg_r >= 0.0 { GREEN } else { RED }));
+                    if p.auc_long > 0.0 {
+                        ui.label(RichText::new(format!("· Quant AUC long {:.3} / short {:.3}", p.auc_long, p.auc_short)).weak());
+                    }
+                    for (r, a) in &p.accuracy {
+                        ui.label(RichText::new(format!("· {} right {:.0}%", r.label(), a * 100.0)).color(role_color(*r)));
+                    }
+                });
+            }
+            if skill.len() >= 2 {
+                let xs = |i: usize| i as f64;
+                let dates: Vec<i64> = skill.iter().map(|p| p.ts).collect();
+                let fmt_dates = dates.clone();
+                ui.columns(2, |cols| {
+                    cols[0].label(RichText::new("Hit rate of proposals (%) and Quant AUC").weak().small());
+                    Plot::new("skill_hit")
+                        .height(170.0)
+                        .legend(Legend::default())
+                        .include_y(0.0)
+                        .include_y(100.0)
+                        .x_axis_formatter(move |m, _| fmt_dates.get(m.value.round() as usize).and_then(|t| chrono::DateTime::from_timestamp(*t, 0)).map(|d| d.format("%d %b").to_string()).unwrap_or_default())
+                        .show(&mut cols[0], |p| {
+                            p.line(Line::new(PlotPoints::from(skill.iter().enumerate().map(|(i, s)| [xs(i), s.hit_rate * 100.0]).collect::<Vec<_>>())).color(GREEN).width(2.0_f32).name("All proposals"));
+                            p.line(Line::new(PlotPoints::from(skill.iter().enumerate().map(|(i, s)| [xs(i), s.recent_hit_rate * 100.0]).collect::<Vec<_>>())).color(BLUE).name("Last 20"));
+                            p.line(Line::new(PlotPoints::from(skill.iter().enumerate().filter(|(_, s)| s.auc_long > 0.0).map(|(i, s)| [xs(i), s.auc_long * 100.0]).collect::<Vec<_>>())).color(VIOLET).style(LineStyle::dashed_dense()).name("AUC long ×100"));
+                            p.hline(HLine::new(50.0).color(NEUTRAL).style(LineStyle::dotted_dense()));
+                        });
+                    cols[1].label(RichText::new("Trust (voting weight) per agent").weak().small());
+                    let fd = dates.clone();
+                    Plot::new("skill_w")
+                        .height(170.0)
+                        .legend(Legend::default())
+                        .include_y(0.0)
+                        .x_axis_formatter(move |m, _| fd.get(m.value.round() as usize).and_then(|t| chrono::DateTime::from_timestamp(*t, 0)).map(|d| d.format("%d %b").to_string()).unwrap_or_default())
+                        .show(&mut cols[1], |p| {
+                            for r in Role::VOTERS {
+                                let pts: Vec<[f64; 2]> = skill.iter().enumerate().map(|(i, s)| [xs(i), s.weights.get(&r).copied().unwrap_or(1.0)]).collect();
+                                p.line(Line::new(PlotPoints::from(pts)).color(role_color(r)).width(1.8_f32).name(r.label()));
+                            }
+                            p.hline(HLine::new(1.0).color(NEUTRAL).style(LineStyle::dotted_dense()));
+                        });
+                });
+            }
+            let lessons: Vec<pool::Activity> = self.pool.state.lock().unwrap().activity.iter().filter(|a| a.role == Role::Learner).take(8).cloned().collect();
+            if !lessons.is_empty() {
+                ui.label(RichText::new("Latest lessons").strong());
+                for a in lessons {
+                    ui.label(RichText::new(format!("• {}", a.text)).small());
+                }
+            }
+            ui.separator();
             let Some(m) = model else {
                 ui.label("No model yet. Click “Retrain model now” (about a minute).");
                 return;

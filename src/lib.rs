@@ -1,5 +1,6 @@
 //! tvscan core library: shared by the `tvscan` CLI and the `tvscan-app` desktop app.
 pub mod ai;
+pub mod alpaca;
 pub mod backtest;
 pub mod bars;
 pub mod browser;

@@ -30,6 +30,8 @@ pub struct Config {
     pub pool: crate::pool::PoolCfg,
     #[serde(default)]
     pub tipranks: crate::tipranks::TipranksCfg,
+    #[serde(default)]
+    pub broker: BrokerCfg,
     #[serde(default = "crate::feeds::default_sources")]
     pub news_sources: Vec<crate::feeds::Source>,
     /// "My stocks": tickers you typed in yourself. Scanned on the dashboard (profile
@@ -101,6 +103,25 @@ pub struct DailyCfg {
 impl Default for DailyCfg {
     fn default() -> Self {
         Self { enabled: true, time_et: "08:45".into(), universe: vec!["sp500".into(), "ndx100".into()], max_results: 30, ai_brief: false }
+    }
+}
+
+/// Which broker the Trade tab uses.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct BrokerCfg {
+    /// "ibkr" (Interactive Brokers), "alpaca", or "other" (any broker: copy the checked order into its app).
+    pub kind: String,
+    /// Alpaca paper trading (recommended) instead of live.
+    pub alpaca_paper: bool,
+    /// For "other": the broker's name and the page to open for placing the order.
+    pub other_name: String,
+    pub other_url: String,
+}
+
+impl Default for BrokerCfg {
+    fn default() -> Self {
+        Self { kind: "ibkr".into(), alpaca_paper: true, other_name: String::new(), other_url: String::new() }
     }
 }
 

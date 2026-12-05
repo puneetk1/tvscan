@@ -181,17 +181,42 @@ pub struct RoleStats {
     pub sum_r: f64,
 }
 
+/// How good the pool was at one point in time: written after every learning round and
+/// retrain, so the app can chart whether the agents are getting better at picking stocks.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SkillPoint {
+    pub ts: i64,
+    /// Every graded evaluation so far.
+    pub graded: usize,
+    /// Graded proposals (the trades the pool actually suggested).
+    pub proposals: usize,
+    /// Share of graded proposals that made money (0..1).
+    pub hit_rate: f64,
+    /// Average R per graded proposal.
+    pub avg_r: f64,
+    /// Hit rate of the last 20 graded proposals (recent form).
+    pub recent_hit_rate: f64,
+    pub weights: BTreeMap<Role, f64>,
+    /// Per voter: share of its directional votes that were right.
+    pub accuracy: BTreeMap<Role, f64>,
+    pub auc_long: f64,
+    pub auc_short: f64,
+    pub event: String,
+}
+
 /// Everything the pool remembers between runs (~/.config/tvscan/journal.json).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Journal {
     pub entries: Vec<Entry>,
     pub weights: BTreeMap<Role, f64>,
     pub stats: BTreeMap<Role, RoleStats>,
+    #[serde(default)]
+    pub skill: Vec<SkillPoint>,
 }
 
 impl Default for Journal {
     fn default() -> Self {
-        Self { entries: vec![], weights: Role::VOTERS.iter().map(|r| (*r, 1.0)).collect(), stats: BTreeMap::new() }
+        Self { entries: vec![], weights: Role::VOTERS.iter().map(|r| (*r, 1.0)).collect(), stats: BTreeMap::new(), skill: vec![] }
     }
 }
 
@@ -213,6 +238,54 @@ impl Journal {
     pub fn weight(&self, r: Role) -> f64 {
         self.weights.get(&r).copied().unwrap_or(1.0)
     }
+
+    /// Snapshot of the pool's track record right now.
+    pub fn snapshot(&self, auc: (f64, f64), event: &str) -> SkillPoint {
+        let graded: Vec<&Entry> = self.entries.iter().filter(|e| e.outcome.is_some()).collect();
+        let mut props: Vec<&Entry> = graded.iter().copied().filter(|e| e.proposed).collect();
+        props.sort_by_key(|e| e.created);
+        let r_of = |e: &Entry| {
+            let o = e.outcome.as_ref().unwrap();
+            if e.side == "LONG" { o.r_long } else { o.r_short }
+        };
+        let hits = props.iter().filter(|e| r_of(e) > 0.0).count();
+        let recent: Vec<&&Entry> = props.iter().rev().take(20).collect();
+        let recent_hits = recent.iter().filter(|e| r_of(e) > 0.0).count();
+        SkillPoint {
+            ts: now(),
+            graded: graded.len(),
+            proposals: props.len(),
+            hit_rate: if props.is_empty() { 0.0 } else { hits as f64 / props.len() as f64 },
+            avg_r: if props.is_empty() { 0.0 } else { props.iter().map(|e| r_of(e)).sum::<f64>() / props.len() as f64 },
+            recent_hit_rate: if recent.is_empty() { 0.0 } else { recent_hits as f64 / recent.len() as f64 },
+            weights: self.weights.clone(),
+            accuracy: self.stats.iter().filter(|(_, s)| s.calls > 0).map(|(r, s)| (*r, s.correct as f64 / s.calls as f64)).collect(),
+            auc_long: auc.0,
+            auc_short: auc.1,
+            event: event.to_string(),
+        }
+    }
+}
+
+/// One thing an agent did, for the live activity feed.
+#[derive(Debug, Clone)]
+pub struct Activity {
+    pub ts: i64,
+    pub role: Role,
+    /// "fetch", "read", "vote", "decide", "learn" or "error".
+    pub kind: &'static str,
+    pub text: String,
+}
+
+/// Running totals of the records the agents fetched since the app started.
+#[derive(Debug, Clone, Default)]
+pub struct Fetched {
+    pub scans: u64,
+    pub scan_rows: u64,
+    pub charts: u64,
+    pub bars: u64,
+    pub news: u64,
+    pub graded: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -224,6 +297,11 @@ pub struct PoolState {
     pub last_cycle: i64,
     pub training: Option<String>,
     pub log: Vec<String>,
+    /// Newest first, at most 500.
+    pub activity: std::collections::VecDeque<Activity>,
+    pub fetched: Fetched,
+    /// What each agent is working on right now (symbol or step).
+    pub current: BTreeMap<Role, String>,
 }
 
 // ───────────────────────────── the pool ─────────────────────────────
@@ -283,11 +361,29 @@ impl Pool {
         s.log.truncate(300);
     }
 
+    /// Record one agent action in the activity feed.
+    pub fn act(&self, role: Role, kind: &'static str, text: impl Into<String>) {
+        let mut s = self.st();
+        s.activity.push_front(Activity { ts: now(), role, kind, text: text.into() });
+        s.activity.truncate(500);
+    }
+
+    fn count(&self, f: impl FnOnce(&mut Fetched)) {
+        f(&mut self.st().fetched);
+    }
+
     fn set(&self, role: Role, busy: bool, status: impl Into<String>) {
         let mut s = self.st();
         if let Some(a) = s.agents.iter_mut().find(|a| a.role == role) {
             a.busy = busy;
             a.status = status.into();
+            let st = a.status.clone();
+            if busy {
+                s.current.insert(role, st);
+            } else {
+                s.current.remove(&role);
+            }
+            let Some(a) = s.agents.iter_mut().find(|a| a.role == role) else { return };
             if !busy {
                 a.jobs += 1;
                 a.last_run = now();
@@ -304,6 +400,7 @@ impl Pool {
             }
         }
         self.log(format!("{}: {e}", role.label()));
+        self.act(role, "error", e.to_string());
     }
 
     /// Run `f` on a worker slot.
@@ -336,8 +433,14 @@ impl Pool {
             push(w.clone(), "in My stocks", &mut out);
         }
         let opt = crate::movers::Options { universe: cfg.daily.universe.clone(), max_results: 8, news_hours: 18, always: vec![] };
+        self.act(Role::Scout, "fetch", format!("Scanning today's movers in {} with TradingView quotes and {} news feeds", cfg.daily.universe.join(" + "), cfg.news_sources.len()));
         match self.on_worker(crate::movers::scan(&self.sc, &cfg.news_sources, &opt)).await {
             Ok(rep) => {
+                self.count(|f| {
+                    f.scans += 1;
+                    f.scan_rows += rep.movers.len() as u64;
+                });
+                self.act(Role::Scout, "read", format!("Movers: {}", rep.movers.iter().take(6).map(|m| format!("{} ({})", m.row.symbol, m.primary.label())).collect::<Vec<_>>().join(", ")));
                 for m in rep.movers.iter().take(6) {
                     push(m.row.ticker.clone(), &format!("today's mover ({})", m.primary.label()), &mut out);
                 }
@@ -345,13 +448,20 @@ impl Pool {
             Err(e) => self.log(format!("Scout: movers scan failed: {e:#}")),
         }
         if let Ok((_, p)) = cfg.profile(Some("breakout")) {
-            if let Ok((_, rows)) = self.on_worker(self.sc.scan(&p)).await {
+            self.act(Role::Scout, "fetch", "Running the TradingView breakout scan");
+            if let Ok((matched, rows)) = self.on_worker(self.sc.scan(&p)).await {
+                self.count(|f| {
+                    f.scans += 1;
+                    f.scan_rows += rows.len() as u64;
+                });
+                self.act(Role::Scout, "read", format!("Breakout scan: {matched} matches, top {}", rows.iter().take(6).map(|r| r.symbol.clone()).collect::<Vec<_>>().join(", ")));
                 for r in rows.iter().take(6) {
                     push(r.ticker.clone(), "breakout scan", &mut out);
                 }
             }
         }
         out.truncate(cfg.pool.max_candidates.max(1));
+        self.act(Role::Scout, "decide", format!("Handed over {} candidates: {}", out.len(), out.iter().map(|(s, w)| format!("{} ({w})", bare(s))).collect::<Vec<_>>().join(", ")));
         self.set(Role::Scout, false, format!("{} candidates", out.len()));
         out
     }
@@ -445,7 +555,15 @@ impl Pool {
             let (me, cfg) = (self.clone(), cfg.clone());
             set.spawn(async move {
                 me.set(Role::Technician, true, format!("reading {}", bare(&sym)));
+                me.act(Role::Technician, "fetch", format!("{}: downloading 1 year of daily bars (Yahoo), TradingView quote and headlines", bare(&sym)));
                 let r = me.on_worker(research::run(&me.sc, &cfg.news_sources, &sym, Timeframe::Daily)).await;
+                if let Ok(r) = &r {
+                    me.count(|f| {
+                        f.charts += 1;
+                        f.bars += r.bars.len() as u64;
+                        f.news += r.news.len() as u64;
+                    });
+                }
                 (sym, why, r)
             });
         }
@@ -524,6 +642,10 @@ impl Pool {
         let tech = self.technician(r);
         let (quant, probs) = self.quant(&r.bars);
         let news = self.news(r);
+        let sym = bare(&r.ticker);
+        self.act(Role::Technician, "vote", format!("{sym} {:+.2}: {} ({} bars)", tech.score, tech.note, r.bars.len()));
+        self.act(Role::Quant, "vote", format!("{sym} {:+.2}: {}", quant.score, quant.note));
+        self.act(Role::NewsAnalyst, "vote", format!("{sym} {:+.2}: {} ({} headlines read)", news.score, news.note, r.news.len()));
         let votes = vec![tech, quant, news];
         let (wsum, num) = {
             let j = self.jr();
@@ -585,6 +707,11 @@ impl Pool {
             vetoes.push("position size rounds to 0 shares".into());
         }
         let r2 = |x: f64| (x * 100.0).round() / 100.0;
+        if vetoes.is_empty() {
+            self.act(Role::RiskManager, "decide", format!("{sym}: PROPOSE {} · confidence {:.2} · {} shares, entry {:.2} stop {:.2} target {:.2}", if long { "LONG" } else { "SHORT" }, conf, shares, entry, stop, target));
+        } else {
+            self.act(Role::RiskManager, "decide", format!("{sym}: pass (confidence {:.2}) · {}", conf, vetoes.join("; ")));
+        }
         let created = now();
         let symbol = bare(&r.ticker);
         Entry {
@@ -630,6 +757,12 @@ impl Pool {
                 }
             };
             if let Some(o) = grade(&e, &bars) {
+                self.act(
+                    Role::Learner,
+                    "learn",
+                    format!("Graded {} from {}: {} · long {:+.1}R / short {:+.1}R{}", e.symbol, ny_day(e.created), o.result, o.r_long, o.r_short, if e.proposed { format!(" · our {} call {}", e.side, if (if e.side == "LONG" { o.r_long } else { o.r_short }) > 0.0 { "was RIGHT" } else { "was wrong" }) } else { String::new() }),
+                );
+                self.count(|f| f.graded += 1);
                 let mut j = self.jr();
                 if let Some(x) = j.entries.iter_mut().find(|x| x.id == e.id) {
                     x.outcome = Some(o);
@@ -639,6 +772,8 @@ impl Pool {
         }
         // Multiplicative-weights update for each voter, once per graded entry.
         let eta = 0.15;
+        let before: BTreeMap<Role, f64> = self.jr().weights.clone();
+        let auc = self.model.read().ok().and_then(|m| m.as_ref().map(|m| m.report.mean_auc())).unwrap_or((0.0, 0.0));
         {
             let mut j = self.jr();
             let mut updates: Vec<(Role, f64, bool, f64)> = vec![];
@@ -653,6 +788,7 @@ impl Pool {
                 }
                 e.learned = true;
             }
+            let n_updates = updates.len();
             for (role, gain, ok, r) in updates {
                 *j.weights.entry(role).or_insert(1.0) *= (eta * gain).exp();
                 let st = j.stats.entry(role).or_default();
@@ -667,12 +803,31 @@ impl Pool {
                     *w = (*w / mean).clamp(0.2, 3.0);
                 }
             }
+            if n_updates > 0 || j.skill.is_empty() {
+                let snap = j.snapshot(auc, &format!("graded {graded} calls"));
+                j.skill.push(snap);
+                if j.skill.len() > 2000 {
+                    j.skill.remove(0);
+                }
+            }
             j.save()?;
         }
         let w = {
             let j = self.jr();
             Role::VOTERS.iter().map(|r| format!("{} {:.2}", r.label(), j.weight(*r))).collect::<Vec<_>>().join(", ")
         };
+        if graded > 0 {
+            let j = self.jr();
+            for r in Role::VOTERS {
+                let (a, b) = (before.get(&r).copied().unwrap_or(1.0), j.weight(r));
+                if (a - b).abs() > 0.005 {
+                    self.act(Role::Learner, "learn", format!("{} trust {} {:.2} → {:.2}", r.label(), if b > a { "raised" } else { "lowered" }, a, b));
+                }
+            }
+            if let Some(p) = j.skill.last() {
+                self.act(Role::Learner, "learn", format!("Track record: {} of {} proposals right ({:.0}%), recent 20: {:.0}%, average {:+.2}R", (p.hit_rate * p.proposals as f64).round(), p.proposals, p.hit_rate * 100.0, p.recent_hit_rate * 100.0, p.avg_r));
+            }
+        }
         self.set(Role::Learner, false, format!("graded {graded}; weights: {w}"));
         if graded > 0 {
             self.log(format!("Learner graded {graded} calls; weights now {w}"));
@@ -684,6 +839,7 @@ impl Pool {
     pub async fn retrain(&self, cfg: &Config) -> Result<()> {
         self.set(Role::Learner, true, "collecting training data");
         let tickers = training_universe(&self.sc, &cfg.daily.universe, cfg.pool.train_symbols).await?;
+        self.act(Role::Learner, "fetch", format!("Retraining the Quant: downloading years of daily history for {} liquid stocks", tickers.len()));
         let me = self.clone();
         let progress = move |d: usize, t: usize| {
             me.st().training = Some(format!("downloading history {d}/{t}"));
@@ -698,6 +854,19 @@ impl Pool {
                     "model retrained on {} bars from {} stocks · out-of-sample AUC (avg of {} years) long {:.3} / short {:.3} · saved {}",
                     m.report.samples, m.report.symbols, m.report.folds.len(), m.report.mean_auc().0, m.report.mean_auc().1, p.display()
                 );
+                let (al, ash) = m.report.mean_auc();
+                let old = self.model.read().ok().and_then(|x| x.as_ref().map(|x| x.report.mean_auc()));
+                self.act(Role::Learner, "learn", match old {
+                    Some((ol, os)) => format!("Quant retrained on {} bars from {} stocks · AUC long {ol:.3} → {al:.3}, short {os:.3} → {ash:.3} (0.5 = coin flip)", m.report.samples, m.report.symbols),
+                    None => format!("Quant trained on {} bars from {} stocks · AUC long {al:.3}, short {ash:.3} (0.5 = coin flip)", m.report.samples, m.report.symbols),
+                });
+                self.count(|f| f.bars += m.report.samples as u64);
+                {
+                    let mut j = self.jr();
+                    let snap = j.snapshot((al, ash), "model retrained");
+                    j.skill.push(snap);
+                    let _ = j.save();
+                }
                 *self.model.write().unwrap_or_else(|e| e.into_inner()) = Some(m);
                 self.set(Role::Learner, false, "model retrained");
                 self.set(Role::Quant, false, "new model loaded");

@@ -33,6 +33,8 @@ One scan of the S&P 500 + NASDAQ-100 (about 517 stocks) takes about 300 ms. The 
 8. [Claude AI analysis](#claude-ai-analysis)
 8. [My stocks and trade plans](#my-stocks-and-trade-plans)
 9. [Trading with Interactive Brokers](#trading-with-interactive-brokers)
+9. [Other brokers (Alpaca and more)](#other-brokers-alpaca-and-more)
+9. [TipRanks analyst data](#tipranks-analyst-data)
 10. [Customising scans](#customising-scans)
 11. [Price-level alerts](#price-level-alerts)
 12. [Reading the TradingView chart](#reading-the-tradingview-chart)
@@ -60,15 +62,16 @@ Or open `dist/tvscan-0.1.0.dmg` and drag **tvscan** onto **Applications**. The a
 
 | Tab | What you get |
 |---|---|
-| **Dashboard** | Live scanner table (choose a profile, refreshes every 30 s, `NEW` badge for names that just entered), plus the AI agent's current signal for your TradingView chart. Click any symbol to analyse it. |
+| **Dashboard** | Live scanner table (choose a profile, refreshes every 30 s, `NEW` badge for names that just entered), plus the AI agent's current signal for your TradingView chart. A category bar (Tech, Mining & materials, Energy, Health, Retail, Consumer, Finance, Industrials, Communications, Utilities, Other) narrows the list; each row shows its category, the analyst consensus and the next earnings date with ☀ before the open or 🌙 after the close. Click any symbol to analyse it, or right-click for Analyze / Live chart / Add to My stocks. |
 | **Today's Movers** | Stocks likely to move today and why: catalyst (Earnings, Deal/M&A, Analyst, Regulatory, Guidance…), pre-market move, gap, relative volume, investor mood, and headlines with links. Runs on its own every weekday at 08:45 New York time. **✨ AI morning brief** asks Claude for a ranked summary. |
-| **Analyze** | Type any symbol and choose 1D / 1H / 15m / 5m. You get candles with EMA 20/50/200 and Bollinger Bands, breakout and breakdown lines, support/resistance, shaded avoid zones, entry/stop/target, and an RSI pane. Alongside: the signal and the reasons for it, an indicator table, investor mood, analysts, headlines, and **✨ AI analysis**, where you can ask your own question. **Show on TradingView** switches your browser chart, **Copy Pine Script** gives you the same levels as a TradingView indicator, and **Trade this plan** fills in the order ticket. |
+| **Analyze** | Type a ticker or a company name: suggestions appear as you type (↑/↓ and Enter to pick). Choose 1D / 1H / 15m / 5m. You get candles with EMA 20/50/200 and Bollinger Bands, breakout and breakdown lines, support/resistance, shaded avoid zones, entry/stop/target, and an RSI pane. Alongside: the signal and the reasons for it, an indicator table, investor mood, analysts, headlines, and **✨ AI analysis**, where you can ask your own question. **Show on TradingView** switches your browser chart, **Copy Pine Script** gives you the same levels as a TradingView indicator, and **Trade this plan** fills in the order ticket. **📈 Live chart** opens TradingView's own live chart in a separate window (sign in to TradingView there once to use your subscription); it follows the stock you analyse. The **Analysts & earnings** card shows the consensus, average target, next earnings date and time, expected EPS and revenue, and, with a TipRanks key, the Smart Score, top-analyst view, beat record and typical earnings move. |
 | **News** | Turn sources on or off, add any RSS/Atom feed (a URL with `{symbol}` becomes a per-stock feed), and read market or per-stock headlines tagged by catalyst and tone. |
 | **AI Agent** | Turn the chart agent on or off and set how often it checks, optionally ask Claude to confirm each BUY/SELL, and see the signal log. A macOS notification fires when a BUY or SELL signal appears. |
-| **Agent Pool** | The six agents with their status, jobs and voting weights; today's proposals with each agent's vote, size, entry/stop/target and (optionally) Claude's thesis; the candidates the pool passed on and why; **Review trade** fills the order ticket. Settings for interval, threshold, account size, risk per trade and watchlist. |
-| **Learning** | The ML model's out-of-sample scores, the backtest table and equity curves (rules vs ML vs rules + ML), feature importance, each agent's track record and every graded call. **Retrain model now** and **Grade past calls** buttons. |
-| **Trade (IBKR)** | Connect to the gateway, pick an account (PAPER or LIVE MONEY badge), fill an order ticket (limit/market, optional stop-loss and take-profit bracket, DAY/GTC), review it and confirm. Also shows positions and open orders, with cancel. |
-| **Settings** | Anthropic API key (stored in your macOS Keychain), model, effort, web search, the default Claude skill, daily scan time, refresh rate, notifications, browser. |
+| **Stock Ideas** | TipRanks' top-rated, trending and top Smart Score stocks, filtered by category. Needs a TipRanks API key. |
+| **Agent Pool** | A live activity feed of what each agent fetched, read, voted, decided and learned (filter by agent or kind), cards showing what each agent is doing right now, its trust weight, jobs and errors, and counters of everything fetched since start; today's proposals with each agent's vote, size, entry/stop/target and (optionally) Claude's thesis; the candidates the pool passed on and why; **Review trade** fills the order ticket. Settings for interval, threshold, account size, risk per trade and watchlist. |
+| **Learning** | "Is it getting better at picking stocks?": hit rate, last-20 hit rate, average R and AUC over time, each agent's trust weight over time, and the latest lessons. Below that, the ML model's out-of-sample scores, the backtest table and equity curves (rules vs ML vs rules + ML), feature importance, each agent's track record and every graded call. **Retrain model now** and **Grade past calls** buttons. |
+| **Trade** | Choose a broker: Interactive Brokers, Alpaca (paper or live) or another broker. For IBKR, connect to the gateway, pick an account (PAPER or LIVE MONEY badge), fill an order ticket (limit/market, optional stop-loss and take-profit bracket, DAY/GTC), review it and confirm. Also shows positions and open orders, with cancel. |
+| **Settings** | ☀ Light / 🌙 Dark theme (also in the top bar), TipRanks API key, Anthropic API key (stored in your macOS Keychain), model, effort, web search, the default Claude skill, daily scan time, refresh rate, notifications, browser. |
 
 Settings are saved to `~/.config/tvscan/config.toml`, the same file the CLI uses.
 
@@ -402,6 +405,31 @@ Bracket orders send the entry plus a take-profit limit and a stop-loss as childr
 
 ---
 
+## Other brokers (Alpaca and more)
+
+On the **Trade** tab, pick the broker at the top.
+
+- **Alpaca**: create API keys in your Alpaca dashboard (paper keys first), paste the key ID and secret on the Trade tab and click **Save to Keychain**. They go into your macOS Keychain (or set `ALPACA_KEY_ID` / `ALPACA_SECRET_KEY`). Switch between **Paper** and **Live** with the toggle; each has its own keys. You see the account, positions and open orders, and orders go through the same review and confirm step as IBKR. A stop-loss plus a take-profit is sent as a bracket order; just one of them as a one-triggers-other order.
+- **Other brokers** (Schwab, Fidelity, E*TRADE, Robinhood, Webull, moomoo, tastytrade, Tradier, Firstrade, or any URL): tvscan has no API connection to these. It builds and checks the order, copies it to the clipboard and opens the broker's site, where you place it yourself.
+
+Saved in `[broker]` in the config file (`kind = "ibkr" | "alpaca" | "other"`).
+
+---
+
+## TipRanks analyst data
+
+tvscan uses TipRanks' official API (its MCP server at `https://mcp.tipranks.com/mcp/`) with your own key. It does not log in to the TipRanks website or scrape it.
+
+1. Get a key at <https://mcp.tipranks.com/dev/keys> while signed in to your TipRanks account (Premium or Ultimate).
+2. Paste it in **Settings > TipRanks** and click **Save to Keychain** (or set `TIPRANKS_API_KEY`).
+3. On the Analyze tab click **Load TipRanks** (or tick *Load TipRanks data automatically when I open a stock* in Settings, 2 calls per stock). The **Stock Ideas** tab loads lists on demand.
+
+Each lookup uses API calls from your monthly quota (about 100 on Premium, 200 on Ultimate), so tvscan only calls when you ask, caches results in memory for a few hours (`[tipranks] cache_hours`), and shows your remaining usage. Per TipRanks' terms the data is shown with "Data by TipRanks", kept in memory only, and never used to train or grade the agents.
+
+Without a key you still get TradingView's analyst consensus, average price target, earnings date and time, and expected EPS and revenue.
+
+---
+
 ## Customising scans
 
 `tvscan init` writes a fully commented `tvscan.toml`. tvscan looks for its config in this order:
@@ -593,7 +621,8 @@ tvscan watch -p movers --export movers-log.json      # JSON Lines, one refresh p
 ```
 scripts/bundle-mac.sh   builds tvscan.app and the .dmg
 src/
-  bin/tvscan-app.rs  desktop app (egui): tabs, background agent, daily scheduler, IBKR
+  bin/tvscan-app.rs  desktop app (egui): tabs, background agent, daily scheduler, brokers
+  bin/tvscan-chart.rs live TradingView chart window (WebView helper)
   main.rs      CLI, watch loop, alerts, export
   bars.rs      Yahoo price history (1D / 1H / 15m / 5m)
   indicators.rs EMA, RSI, MACD, ATR, ADX, CHOP, Bollinger, pivots
@@ -604,6 +633,9 @@ src/
   research.rs  everything about one stock, fetched concurrently
   ai.rs        Claude API client (+ Keychain, ant sign-in, CLI fallback)
   ibkr.rs      IBKR Client Portal Gateway client
+  alpaca.rs    Alpaca trading API client, other-broker list
+  tipranks.rs  TipRanks API client (analysts, earnings, stock ideas)
+  sectors.rs   friendly categories built on TradingView sectors
   pool.rs      six-agent pool, worker slots, journal, Learner (weights + grading)
   ml.rs        features, triple-barrier labels, random forest, walk-forward training
   backtest.rs  out-of-sample strategy comparison

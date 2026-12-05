@@ -57,7 +57,7 @@ impl Category {
             Category::Mining => "⛏",
             Category::Energy => "⚡",
             Category::Health => "✚",
-            Category::Retail => "🛒",
+            Category::Retail => "🏷",
             Category::Consumer => "🏠",
             Category::Finance => "🏦",
             Category::Industrials => "🏭",
