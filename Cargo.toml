@@ -18,6 +18,10 @@ path = "src/main.rs"
 name = "tvscan-app"
 path = "src/bin/tvscan-app.rs"
 
+[[bin]]
+name = "tvscan-chart"
+path = "src/bin/tvscan-chart.rs"
+
 [dependencies]
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
@@ -39,6 +43,8 @@ egui_plot = "0.31"
 egui_extras = "0.31"
 ibapi = "6.1"
 futures = "0.3.34"
+wry = "0.58"
+tao = "0.38"
 
 [profile.release]
 opt-level = 3

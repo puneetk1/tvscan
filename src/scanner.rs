@@ -45,6 +45,12 @@ const COLS: &[&str] = &[
     "average_volume_10d_calc",    // 19
     "ATR",                        // 20
     "EMA20",                      // 21
+    "earnings_release_next_time", // 22: -1 before the open, 1 after the close, 0 not confirmed
+    "earnings_per_share_forecast_next_fq", // 23
+    "revenue_forecast_next_fq",   // 24
+    "price_target_average",       // 25
+    "recommendation_mark",        // 26: analyst consensus 1 (strong buy) .. 5 (strong sell)
+    "industry",                   // 27
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +78,20 @@ pub struct Row {
     pub avg_volume: Option<f64>,
     pub atr: Option<f64>,
     pub ema20: Option<f64>,
+    /// -1 before the open, 1 after the close, 0 / None not confirmed.
+    #[serde(default)]
+    pub earnings_time: Option<i64>,
+    #[serde(default)]
+    pub eps_forecast: Option<f64>,
+    #[serde(default)]
+    pub revenue_forecast: Option<f64>,
+    #[serde(default)]
+    pub price_target: Option<f64>,
+    /// Analyst consensus 1 (strong buy) .. 5 (strong sell).
+    #[serde(default)]
+    pub analyst_mark: Option<f64>,
+    #[serde(default)]
+    pub industry: String,
     pub extra: Vec<(String, Value)>,
 }
 
@@ -114,6 +134,12 @@ impl Row {
             avg_volume: f(&g(19)),
             atr: f(&g(20)),
             ema20: f(&g(21)),
+            earnings_time: g(22).as_f64().map(|x| x as i64),
+            eps_forecast: f(&g(23)),
+            revenue_forecast: f(&g(24)),
+            price_target: f(&g(25)),
+            analyst_mark: f(&g(26)),
+            industry: s(&g(27)),
             extra,
         }
     }
@@ -452,4 +478,24 @@ impl Scanner {
 /// "NASDAQ:AAPL" -> "AAPL"
 pub fn bare(s: &str) -> String {
     s.rsplit(':').next().unwrap_or(s).trim().to_ascii_uppercase()
+}
+
+/// "before the open" / "after the close" / "time not confirmed" for TradingView's earnings time code.
+pub fn earnings_timing(code: Option<i64>) -> &'static str {
+    match code {
+        Some(-1) => "before the open",
+        Some(1) => "after the close",
+        _ => "time not confirmed",
+    }
+}
+
+/// Analyst consensus label for TradingView's recommendation mark (1 strong buy .. 5 strong sell).
+pub fn analyst_label(mark: f64) -> &'static str {
+    match mark {
+        m if m < 1.5 => "Strong Buy",
+        m if m < 2.2 => "Buy",
+        m if m < 3.0 => "Hold",
+        m if m < 4.0 => "Sell",
+        _ => "Strong Sell",
+    }
 }

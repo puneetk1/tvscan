@@ -28,6 +28,8 @@ pub struct Config {
     pub ibkr: crate::ibkr::IbkrCfg,
     #[serde(default)]
     pub pool: crate::pool::PoolCfg,
+    #[serde(default)]
+    pub tipranks: crate::tipranks::TipranksCfg,
     #[serde(default = "crate::feeds::default_sources")]
     pub news_sources: Vec<crate::feeds::Source>,
     /// "My stocks": tickers you typed in yourself. Scanned on the dashboard (profile
@@ -113,6 +115,10 @@ pub struct General {
     pub news_top_symbols: usize,
     pub notify: bool,
     pub show_chart: bool,
+    /// "dark" or "light" colour theme for the desktop app.
+    pub theme: String,
+    /// The live TradingView chart window switches to every stock you open.
+    pub live_chart_follow: bool,
 }
 
 impl Default for General {
@@ -126,6 +132,8 @@ impl Default for General {
             news_top_symbols: 10,
             notify: true,
             show_chart: true,
+            theme: "dark".into(),
+            live_chart_follow: true,
         }
     }
 }

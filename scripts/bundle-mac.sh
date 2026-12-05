@@ -14,6 +14,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp target/release/tvscan-app "$APP/Contents/MacOS/tvscan-app"
 cp target/release/tvscan "$APP/Contents/MacOS/tvscan"
+cp target/release/tvscan-chart "$APP/Contents/MacOS/tvscan-chart"
 cp tvscan.example.toml "$APP/Contents/Resources/"
 
 # App icon: render a simple icon with sips/iconutil if no icon is checked in.

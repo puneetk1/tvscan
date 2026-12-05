@@ -13,6 +13,7 @@ use tvscan::browser::{self, ChartInfo};
 use tvscan::config::{Config, MY_STOCKS};
 use tvscan::plan::{self, Plan, Stance};
 use tvscan::tws::{self, Tws};
+use tvscan::tipranks;
 use tvscan::display::{earnings_str, human, notify, num};
 use tvscan::feeds::Source;
 use tvscan::ibkr::{self, Ibkr, LiveOrder, OrderType, Outcome, Position, Side, Ticket};
@@ -20,15 +21,183 @@ use tvscan::movers::{self, MoversReport};
 use tvscan::news::NewsItem;
 use tvscan::pool::{self, Pool, Role};
 use tvscan::research::{self, Research};
-use tvscan::scanner::{Row, Scanner};
+use tvscan::scanner::{Row, Scanner, SymbolHit};
+use tvscan::sectors::{self, Category};
 use tvscan::sentiment;
 use tvscan::signals::{self, Action, Signal};
 use tvscan::skills;
 
-const GREEN: Color32 = Color32::from_rgb(38, 166, 91);
-const RED: Color32 = Color32::from_rgb(220, 68, 68);
-const AMBER: Color32 = Color32::from_rgb(230, 160, 40);
-const BLUE: Color32 = Color32::from_rgb(70, 140, 230);
+// Accent colours, picked to read well on both the dark and the light theme.
+const GREEN: Color32 = Color32::from_rgb(22, 178, 130); // up / buy / target
+const RED: Color32 = Color32::from_rgb(239, 83, 80); // down / sell / stop
+const AMBER: Color32 = Color32::from_rgb(242, 163, 43); // caution / avoid
+const BLUE: Color32 = Color32::from_rgb(66, 153, 245); // info / upcoming
+const VIOLET: Color32 = Color32::from_rgb(167, 128, 245);
+const NEUTRAL: Color32 = Color32::from_rgb(140, 150, 168); // flat / no signal
+
+// ───────────────────────────── theme ─────────────────────────────
+
+/// Colour theme: a calm dark navy (default) or a soft light paper theme,
+/// with larger text and more breathing room than egui's defaults.
+fn apply_theme(ctx: &egui::Context, theme: &str) {
+    use egui::{FontFamily, FontId, Stroke, TextStyle};
+    let light = theme == "light";
+    let rgb = Color32::from_rgb;
+    let (bg, panel, raised, sunken, line, text, weak, w_fill, w_hover, w_active) = if light {
+        (
+            rgb(244, 246, 250), // window background
+            rgb(250, 251, 253), // panels
+            rgb(255, 255, 255), // cards / popups
+            rgb(237, 240, 245), // text boxes, plot area
+            rgb(214, 219, 228), // borders
+            rgb(28, 34, 46),    // text
+            rgb(98, 108, 125),  // secondary text
+            rgb(232, 236, 242),
+            rgb(220, 226, 235),
+            rgb(205, 213, 225),
+        )
+    } else {
+        (
+            rgb(14, 18, 27),
+            rgb(19, 24, 35),
+            rgb(26, 32, 46),
+            rgb(11, 14, 21),
+            rgb(39, 47, 64),
+            rgb(222, 228, 238),
+            rgb(142, 152, 171),
+            rgb(32, 40, 56),
+            rgb(42, 52, 72),
+            rgb(52, 64, 88),
+        )
+    };
+    let mut v = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
+    v.override_text_color = Some(text);
+    let _ = weak; // egui derives weak text from the main text colour
+    v.window_fill = raised;
+    v.panel_fill = panel;
+    v.faint_bg_color = if light { rgb(240, 243, 248) } else { rgb(23, 29, 42) }; // striped rows
+    v.extreme_bg_color = sunken;
+    v.code_bg_color = sunken;
+    v.hyperlink_color = BLUE;
+    v.warn_fg_color = AMBER;
+    v.error_fg_color = RED;
+    v.window_stroke = Stroke::new(1.0_f32, line);
+    v.window_corner_radius = 10.into();
+    v.menu_corner_radius = 8.into();
+    v.selection.bg_fill = if light { rgb(59, 130, 246) } else { rgb(37, 99, 190) };
+    v.selection.stroke = Stroke::new(1.0_f32, if light { rgb(20, 90, 190) } else { rgb(160, 200, 255) });
+    let _ = bg;
+    for (w, fill, stroke_col) in [
+        (&mut v.widgets.noninteractive, panel, line),
+        (&mut v.widgets.inactive, w_fill, line),
+        (&mut v.widgets.hovered, w_hover, BLUE),
+        (&mut v.widgets.active, w_active, BLUE),
+        (&mut v.widgets.open, w_hover, line),
+    ] {
+        w.bg_fill = fill;
+        w.weak_bg_fill = fill;
+        w.bg_stroke = Stroke::new(1.0_f32, stroke_col);
+        w.corner_radius = 6.into();
+    }
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, text);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, text);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, text);
+    v.widgets.active.fg_stroke = Stroke::new(1.5_f32, text);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, line);
+    // Pin the theme so macOS light/dark mode does not override it.
+    let pref = if light { egui::Theme::Light } else { egui::Theme::Dark };
+    ctx.set_visuals_of(pref, v);
+    ctx.set_theme(pref);
+
+    ctx.all_styles_mut(|st| {
+        st.text_styles = [
+            (TextStyle::Small, FontId::new(12.0, FontFamily::Proportional)),
+            (TextStyle::Body, FontId::new(14.5, FontFamily::Proportional)),
+            (TextStyle::Button, FontId::new(14.5, FontFamily::Proportional)),
+            (TextStyle::Heading, FontId::new(21.0, FontFamily::Proportional)),
+            (TextStyle::Monospace, FontId::new(13.5, FontFamily::Monospace)),
+        ]
+        .into();
+        st.spacing.item_spacing = egui::vec2(9.0, 7.0);
+        st.spacing.button_padding = egui::vec2(10.0, 5.0);
+        st.spacing.interact_size.y = 26.0;
+        st.spacing.window_margin = egui::Margin::same(12);
+        st.spacing.menu_margin = egui::Margin::same(8);
+    });
+}
+
+/// A soft pill: tinted background with coloured text, for compact status tags in tables.
+fn chip(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
+    let bg = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), if ui.visuals().dark_mode { 38 } else { 34 });
+    egui::Frame::new()
+        .fill(bg)
+        .corner_radius(9)
+        .inner_margin(egui::Margin::symmetric(7, 1))
+        .show(ui, |ui| ui.label(RichText::new(text).color(color).strong().size(12.0)))
+        .inner
+}
+
+/// Coloured category tag for a TradingView sector, with the sector and industry on hover.
+fn category_tag(ui: &mut egui::Ui, sector: &str, industry: &str) -> egui::Response {
+    let c = sectors::of_sector(sector);
+    let (r, g, b) = c.rgb();
+    let hover = if industry.is_empty() { sector.to_string() } else { format!("{sector} · {industry}") };
+    chip(ui, &format!("{} {}", c.icon(), c.label()), Color32::from_rgb(r, g, b)).on_hover_text(hover)
+}
+
+/// Earnings date with a sun (before the open) or moon (after the close) marker.
+fn earnings_cell(ui: &mut egui::Ui, ts: Option<i64>, timing: Option<i64>) {
+    let s = earnings_str(ts);
+    let (mark, tip) = match timing {
+        Some(-1) => ("☀", "reports before the market opens"),
+        Some(1) => ("🌙", "reports after the market closes"),
+        _ => ("", "report time not confirmed yet"),
+    };
+    let soon = ts.map(|t| (t - chrono::Utc::now().timestamp()) < 7 * 86_400 && t > chrono::Utc::now().timestamp()).unwrap_or(false);
+    let txt = RichText::new(format!("{s} {mark}"));
+    ui.label(if soon { txt.color(AMBER).strong() } else { txt }).on_hover_text(tip);
+}
+
+/// Analyst consensus (TradingView) and the average price target's upside.
+fn analyst_cell(ui: &mut egui::Ui, r: &Row) {
+    let Some(m) = r.analyst_mark else {
+        ui.label(RichText::new("—").weak());
+        return;
+    };
+    let l = tvscan::scanner::analyst_label(m);
+    let col = if m < 2.2 { GREEN } else if m < 3.0 { NEUTRAL } else { RED };
+    let up = match (r.price_target, r.close) {
+        (Some(t), Some(c)) if c > 0.0 => Some((t / c - 1.0) * 100.0),
+        _ => None,
+    };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(l).color(col));
+        if let Some(u) = up {
+            ui.label(RichText::new(format!("{u:+.0}%")).weak().small()).on_hover_text(format!("average analyst price target {}", px(r.price_target.unwrap_or(f64::NAN))));
+        }
+    });
+}
+
+/// A card: a raised panel with a soft border, used instead of egui's plain group box.
+fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let v = ui.visuals();
+    let fill = if v.dark_mode { Color32::from_rgb(24, 30, 44) } else { Color32::WHITE };
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(v.widgets.noninteractive.bg_stroke)
+        .corner_radius(8)
+        .inner_margin(egui::Margin::same(12))
+        .show(ui, add);
+}
+
+/// Price formatting for display: NaN/inf show as a dash instead of "NaN".
+fn px(v: f64) -> String {
+    if v.is_finite() { format!("{v:.2}") } else { "—".into() }
+}
+
+fn levels(v: &[f64]) -> String {
+    if v.is_empty() { "none".into() } else { v.iter().map(|x| px(*x)).collect::<Vec<_>>().join(" · ") }
+}
 
 fn main() -> eframe::Result<()> {
     let opts = eframe::NativeOptions {
@@ -36,6 +205,165 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native("tvscan", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+// ───────────────────────────── live TradingView chart ─────────────────────────────
+
+/// The live chart window (the `tvscan-chart` helper next to this binary).
+struct LiveChart {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+}
+
+type Lc = Arc<Mutex<Option<LiveChart>>>;
+
+fn tv_interval(tf: Timeframe) -> &'static str {
+    match tf {
+        Timeframe::Daily => "D",
+        Timeframe::Hour1 => "60",
+        Timeframe::Min15 => "15",
+        Timeframe::Min5 => "5",
+    }
+}
+
+fn live_chart_open(lc: &Lc) -> bool {
+    let mut g = lc.lock().unwrap_or_else(|e| e.into_inner());
+    match g.as_mut() {
+        Some(c) => match c.child.try_wait() {
+            Ok(None) => true,
+            _ => {
+                *g = None;
+                false
+            }
+        },
+        None => false,
+    }
+}
+
+/// Show `ticker` in the live chart window, opening the window if `open` is set.
+fn live_chart_show(lc: &Lc, ticker: &str, tf: Timeframe, open: bool) -> anyhow::Result<()> {
+    use std::io::Write;
+    if live_chart_open(lc) {
+        let mut g = lc.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = g.as_mut() {
+            if writeln!(c.stdin, "{ticker}").and_then(|_| c.stdin.flush()).is_ok() {
+                return Ok(());
+            }
+        }
+        *g = None;
+    }
+    if !open {
+        return Ok(());
+    }
+    let exe = std::env::current_exe()?.with_file_name("tvscan-chart");
+    let mut child = std::process::Command::new(&exe)
+        .arg(ticker)
+        .arg(tv_interval(tf))
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("could not start the live chart ({}): {e}", exe.display()))?;
+    let stdin = child.stdin.take().ok_or_else(|| anyhow::anyhow!("no stdin for the live chart"))?;
+    *lc.lock().unwrap_or_else(|e| e.into_inner()) = Some(LiveChart { child, stdin });
+    Ok(())
+}
+
+// ───────────────────────────── TipRanks ─────────────────────────────
+
+/// Fetch TipRanks analyst data and earnings for one ticker (2 calls), unless fresh in memory.
+async fn tr_fetch(s: S, http: reqwest::Client, ticker: String, ttl_h: f64, force: bool, ctx: egui::Context) {
+    let key = tvscan::scanner::bare(&ticker);
+    let ttl = Duration::from_secs_f64(ttl_h.max(0.1) * 3600.0);
+    {
+        let g = lock(&s);
+        let fresh = g.tr_assets.get(&key).map(|(t, _)| t.elapsed() < ttl).unwrap_or(false) && g.tr_earn.get(&key).map(|(t, _)| t.elapsed() < ttl).unwrap_or(false);
+        if (fresh && !force) || g.busy.tipranks {
+            return;
+        }
+    }
+    let Some(c) = tipranks::Client::new(http) else {
+        lock(&s).tr_err = Some("Add your TipRanks API key in Settings first.".into());
+        ctx.request_repaint();
+        return;
+    };
+    {
+        let mut g = lock(&s);
+        g.busy.tipranks = true;
+        g.tr_err = None;
+    }
+    ctx.request_repaint();
+    let one = [key.clone()];
+    let (a, e) = tokio::join!(c.assets(&one), c.earnings(&key));
+    let u = c.usage().await.ok();
+    let mut g = lock(&s);
+    g.busy.tipranks = false;
+    match a {
+        Ok(list) => {
+            if let Some(x) = list.into_iter().next() {
+                g.tr_assets.insert(key.clone(), (Instant::now(), x));
+            } else {
+                g.tr_err = Some(format!("TipRanks has no data for {key}"));
+            }
+        }
+        Err(err) => g.tr_err = Some(format!("{err:#}")),
+    }
+    match e {
+        Ok(x) => {
+            g.tr_earn.insert(key, (Instant::now(), x));
+        }
+        Err(err) => {
+            if g.tr_err.is_none() {
+                g.tr_err = Some(format!("{err:#}"));
+            }
+        }
+    }
+    if u.is_some() {
+        g.tr_usage = u;
+    }
+    ctx.request_repaint();
+}
+
+async fn tr_usage(s: S, http: reqwest::Client, ctx: egui::Context) {
+    let Some(c) = tipranks::Client::new(http) else { return };
+    match c.usage().await {
+        Ok(u) => lock(&s).tr_usage = Some(u),
+        Err(e) => lock(&s).tr_err = Some(format!("{e:#}")),
+    }
+    ctx.request_repaint();
+}
+
+fn usage_text(u: &tipranks::Usage) -> String {
+    let mut t = match (u.used, u.limit) {
+        (Some(a), Some(b)) => format!("{a} of {b} TipRanks calls used this month"),
+        (Some(a), None) => format!("{a} TipRanks calls used this month"),
+        _ => "TipRanks usage unknown".into(),
+    };
+    if !u.plan.is_empty() {
+        t.push_str(&format!(" · plan {}", u.plan));
+    }
+    if !u.resets.is_empty() {
+        t.push_str(&format!(" · resets {}", u.resets.chars().take(10).collect::<String>()));
+    }
+    t
+}
+
+fn consensus_color(label: &str) -> Color32 {
+    let l = label.to_lowercase();
+    if l.contains("buy") {
+        GREEN
+    } else if l.contains("sell") {
+        RED
+    } else {
+        NEUTRAL
+    }
+}
+
+/// 0..1 signal as a short coloured word.
+fn signal_word(ui: &mut egui::Ui, name: &str, v: Option<f64>, tip: &str) {
+    let Some(x) = v else { return };
+    let (w, c) = if x >= 0.6 { ("positive", GREEN) } else if x <= 0.4 { ("negative", RED) } else { ("neutral", NEUTRAL) };
+    ui.label(RichText::new(name).weak());
+    ui.label(RichText::new(w).color(c)).on_hover_text(format!("{tip}: {x:.2} on a 0–1 scale"));
+    ui.end_row();
 }
 
 // ───────────────────────────── shared state ─────────────────────────────
@@ -60,6 +388,8 @@ struct Busy {
     news: bool,
     ibkr: bool,
     plans: bool,
+    tipranks: bool,
+    ideas: bool,
 }
 
 #[derive(Default)]
@@ -98,6 +428,17 @@ struct Shared {
     tws_port_change: Option<u16>,
     /// My stocks lookups that finished: (tickers found, what could not be found).
     stocks_added: Option<(Vec<String>, Vec<String>)>,
+    /// TipRanks answers, in memory only (TipRanks' terms allow transient caching only).
+    tr_assets: HashMap<String, (Instant, tipranks::Asset)>,
+    tr_earn: HashMap<String, (Instant, tipranks::Earnings)>,
+    tr_ideas: HashMap<String, (Instant, Vec<tipranks::Idea>)>,
+    tr_usage: Option<tipranks::Usage>,
+    tr_err: Option<String>,
+    /// Type-ahead results per query, and queries being looked up.
+    suggest: HashMap<String, Vec<SymbolHit>>,
+    suggest_busy: HashSet<String>,
+    /// Dashboard category filter (Tech, Mining, Retail …).
+    category: Option<Category>,
     errors: Vec<String>,
     /// When the last error happened and when market data last loaded, for the status bar.
     error_at: Option<Instant>,
@@ -168,6 +509,15 @@ struct App {
     /// Symbol clicked somewhere that should open in Analyze on the next frame.
     pending_open: Option<String>,
     plans_kick: Arc<tokio::sync::Notify>,
+    /// Which type-ahead box has its list open, the highlighted row, and whether the pointer is over the list.
+    live: Lc,
+    tr_key_input: String,
+    has_tr_key: bool,
+    ideas_list: &'static str,
+    ideas_cat: Category,
+    sugg_open: Option<&'static str>,
+    sugg_idx: usize,
+    sugg_hover: bool,
 }
 
 impl App {
@@ -180,7 +530,7 @@ impl App {
         let cfg_a = Arc::new(Mutex::new(cfg.clone()));
         let skills = skills::discover(&cfg.claude);
         let ctx = cc.egui_ctx.clone();
-        ctx.set_visuals(egui::Visuals::dark());
+        apply_theme(&ctx, &cfg.general.theme);
         let pool = Pool::new(sc.clone(), &cfg.pool);
 
         let app = Self {
@@ -219,6 +569,14 @@ impl App {
             pool,
             show_passed: false,
             stock_input: String::new(),
+            live: Arc::new(Mutex::new(None)),
+            tr_key_input: String::new(),
+            has_tr_key: tipranks::api_key().is_some(),
+            ideas_list: "top_rated",
+            ideas_cat: Category::All,
+            sugg_open: None,
+            sugg_idx: 0,
+            sugg_hover: false,
             news_mine_only: false,
             pending_open: None,
             plans_kick: Arc::new(tokio::sync::Notify::new()),
@@ -438,6 +796,101 @@ impl App {
         }
     }
 
+    /// Type-ahead list under a text box: looks up the last entry as you type (ticker or company
+    /// name) and returns the stock you picked with a click, or with ↑/↓ and Enter.
+    fn suggestions(&mut self, ui: &egui::Ui, ctx: &egui::Context, id: &'static str, text: &str, resp: &egui::Response) -> Option<SymbolHit> {
+        let q = text.rsplit([',', ';']).next().unwrap_or("").trim().to_string();
+        if resp.changed() {
+            self.sugg_open = Some(id);
+            self.sugg_idx = 0;
+        }
+        let open = self.sugg_open == Some(id) && !q.is_empty() && (resp.has_focus() || self.sugg_hover);
+        if !open {
+            if self.sugg_open == Some(id) && !resp.has_focus() && !self.sugg_hover {
+                self.sugg_open = None;
+            }
+            return None;
+        }
+        let key = q.to_lowercase();
+        let hits = {
+            let mut g = lock(&self.s);
+            let hits = g.suggest.get(&key).cloned();
+            if hits.is_none() && !g.suggest_busy.contains(&key) {
+                g.suggest_busy.insert(key.clone());
+                let (sc, s, ctx2, k) = (self.sc.clone(), self.s.clone(), ctx.clone(), key.clone());
+                self.rt.spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    let r = sc.search(&k).await.unwrap_or_default();
+                    let mut g = lock(&s);
+                    g.suggest_busy.remove(&k);
+                    if g.suggest.len() > 300 {
+                        g.suggest.clear();
+                    }
+                    g.suggest.insert(k, r);
+                    ctx2.request_repaint();
+                });
+            }
+            hits
+        };
+        let hits: Vec<SymbolHit> = hits.unwrap_or_default().into_iter().take(8).collect();
+        let mut picked = None;
+        if !hits.is_empty() && resp.has_focus() {
+            if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                self.sugg_idx = (self.sugg_idx + 1).min(hits.len() - 1);
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                self.sugg_idx = self.sugg_idx.saturating_sub(1);
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.sugg_open = None;
+                return None;
+            }
+        }
+        let area = egui::Area::new(egui::Id::new(("sugg", id)))
+            .order(egui::Order::Foreground)
+            .fixed_pos(resp.rect.left_bottom() + egui::vec2(0.0, 4.0))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(resp.rect.width().max(340.0));
+                    if hits.is_empty() {
+                        let busy = lock(&self.s).suggest_busy.contains(&key);
+                        ui.label(RichText::new(if busy { "Searching…" } else { "No US stock found" }).weak());
+                        return;
+                    }
+                    for (i, h) in hits.iter().enumerate() {
+                        let exch = h.ticker.split(':').next().unwrap_or("");
+                        let sel = i == self.sugg_idx;
+                        let r = ui
+                            .horizontal(|ui| {
+                                let r = ui.selectable_label(sel, RichText::new(format!("{:<6}", h.symbol)).strong().monospace());
+                                ui.label(RichText::new(&h.name).color(if sel { Color32::WHITE } else { ui.visuals().text_color() }));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(RichText::new(format!("{exch}{}", if h.kind == "fund" { " · ETF" } else { "" })).weak().small());
+                                });
+                                r
+                            })
+                            .inner;
+                        if r.clicked() {
+                            picked = Some(h.clone());
+                        }
+                        if r.hovered() {
+                            self.sugg_idx = i;
+                        }
+                    }
+                    ui.label(RichText::new("↑ ↓ to choose · Enter or click to pick · Esc to close").weak().small());
+                });
+            });
+        self.sugg_hover = area.response.contains_pointer();
+        if picked.is_none() && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            picked = hits.get(self.sugg_idx).cloned();
+        }
+        if picked.is_some() {
+            self.sugg_open = None;
+            self.sugg_hover = false;
+        }
+        picked
+    }
+
     fn spawn<F: std::future::Future<Output = ()> + Send + 'static>(&self, f: F) {
         self.rt.spawn(f);
     }
@@ -461,6 +914,8 @@ impl App {
         self.symbol = symbol.clone();
         self.tab = Tab::Analyze;
         let (sc, s, ctx, tf, sources) = (self.sc.clone(), self.s.clone(), ctx.clone(), self.tf, self.cfg().news_sources);
+        let (lc, follow) = (self.live.clone(), self.cfg().general.live_chart_follow);
+        let (tr_auto, tr_ttl) = (self.cfg().tipranks.auto_on_analyze && self.has_tr_key, self.cfg().tipranks.cache_hours);
         {
             let mut g = lock(&s);
             g.busy.research = true;
@@ -468,6 +923,13 @@ impl App {
         }
         self.spawn(async move {
             let r = research::run(&sc, &sources, &symbol, tf).await;
+            if let (Ok(r), true) = (&r, follow) {
+                let _ = live_chart_show(&lc, &r.ticker, tf, false);
+            }
+            if let (Ok(r), true) = (&r, tr_auto) {
+                let (s2, h, t, c2) = (s.clone(), sc.http().clone(), r.ticker.clone(), ctx.clone());
+                tokio::spawn(tr_fetch(s2, h, t, tr_ttl, false, c2));
+            }
             let mut g = lock(&s);
             g.busy.research = false;
             match r {
@@ -658,7 +1120,7 @@ fn stance_color(st: Stance) -> Color32 {
     match st {
         Stance::Enter => GREEN,
         Stance::Upcoming => BLUE,
-        Stance::Wait => Color32::GRAY,
+        Stance::Wait => NEUTRAL,
         Stance::StayAway => AMBER,
         Stance::Exit => RED,
     }
@@ -675,7 +1137,7 @@ fn plan_levels(p: &Plan) -> String {
 
 /// Small coloured stance tag; hover shows the full plan.
 fn plan_tag(ui: &mut egui::Ui, p: &Plan) -> egui::Response {
-    let r = ui.label(RichText::new(p.stance.label()).color(stance_color(p.stance)).strong().small());
+    let r = chip(ui, p.stance.label(), stance_color(p.stance));
     let mut tip = p.headline.clone();
     if let (Some(e), Some(s), Some(t)) = (p.entry, p.stop, p.target) {
         tip.push_str(&format!("\nEntry {e:.2} · stop {s:.2} · target {t:.2}"));
@@ -821,7 +1283,11 @@ fn apply_outcome(s: &S, ctx: &egui::Context, r: anyhow::Result<Outcome>, what: &
 async fn run_scan(sc: &Scanner, s: &S, cfg: &Arc<Mutex<Config>>, profile: &Arc<Mutex<String>>, ctx: &egui::Context) {
     let c = cfg.lock().unwrap().clone();
     let name = profile.lock().unwrap().clone();
-    let Ok((_, p)) = c.profile(Some(&name)) else { return };
+    let Ok((_, mut p)) = c.profile(Some(&name)) else { return };
+    let cat = lock(s).category.unwrap_or(Category::All);
+    if cat != Category::All && name != MY_STOCKS {
+        p.sectors = cat.tv_sectors().iter().map(|x| x.to_string()).collect();
+    }
     lock(s).busy.scan = true;
     ctx.request_repaint();
     match sc.scan(&p).await {
@@ -896,7 +1362,7 @@ async fn run_brief(sc: &Scanner, s: &S, c: &Config, ctx: &egui::Context, movers:
 fn pct(ui: &mut egui::Ui, v: Option<f64>) {
     match v {
         Some(x) => {
-            ui.label(RichText::new(format!("{x:+.2}%")).color(if x >= 0.0 { GREEN } else { RED }));
+            ui.label(RichText::new(format!("{x:+.2}%")).color(if x >= 0.0 { GREEN } else { RED }).strong());
         }
         None => {
             ui.label("-");
@@ -910,7 +1376,7 @@ fn action_color(a: Action) -> Color32 {
         Action::SellBreakdown => RED,
         Action::Avoid => AMBER,
         Action::Watch => BLUE,
-        Action::Neutral => Color32::GRAY,
+        Action::Neutral => NEUTRAL,
     }
 }
 
@@ -920,13 +1386,16 @@ fn mood_color(score: f64) -> Color32 {
     } else if score <= -12.0 {
         RED
     } else {
-        Color32::GRAY
+        NEUTRAL
     }
 }
 
 fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
-    egui::Frame::new().fill(color).corner_radius(4).inner_margin(egui::Margin::symmetric(6, 2)).show(ui, |ui| {
-        ui.label(RichText::new(text).color(Color32::BLACK).strong());
+    // Dark text on light colours, white text on deeper ones, so every badge stays readable.
+    let lum = 0.299 * color.r() as f32 + 0.587 * color.g() as f32 + 0.114 * color.b() as f32;
+    let fg = if lum > 150.0 { Color32::from_rgb(15, 20, 30) } else { Color32::WHITE };
+    egui::Frame::new().fill(color).corner_radius(10).inner_margin(egui::Margin::symmetric(9, 3)).show(ui, |ui| {
+        ui.label(RichText::new(text).color(fg).strong().size(13.0));
     });
 }
 
@@ -960,8 +1429,8 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("tvscan").strong().size(18.0).color(AMBER));
-                ui.separator();
+                ui.label(RichText::new("tvscan").strong().size(20.0).color(AMBER));
+                ui.add_space(6.0);
                 for (t, name) in [
                     (Tab::Dashboard, "Dashboard"),
                     (Tab::Movers, "Today's Movers"),
@@ -973,9 +1442,22 @@ impl eframe::App for App {
                     (Tab::Trade, "Trade (IBKR)"),
                     (Tab::Settings, "Settings"),
                 ] {
-                    ui.selectable_value(&mut self.tab, t, name);
+                    let on = self.tab == t;
+                    let txt = if on { RichText::new(name).strong().color(Color32::WHITE) } else { RichText::new(name) };
+                    if ui.selectable_label(on, txt).clicked() {
+                        self.tab = t;
+                    }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let light = self.edit.general.theme == "light";
+                    if ui.button(if light { "🌙 Dark" } else { "☀ Light" }).on_hover_text("Switch colour theme").clicked() {
+                        let t = if light { "dark" } else { "light" };
+                        self.edit.general.theme = t.into();
+                        self.cfg.lock().unwrap().general.theme = t.into();
+                        apply_theme(ctx, t);
+                        let _ = self.cfg().save_user();
+                    }
+                    ui.separator();
                     let g = lock(&self.s);
                     if let Some(c) = &g.chart {
                         let sym = c.symbol.clone().unwrap_or_else(|| "?".into());
@@ -1006,10 +1488,10 @@ impl eframe::App for App {
                     _ => {
                         let state = match (g.data_ok_at, g.error_at) {
                             (Some(_), _) if g.data_ok_at > g.error_at || g.error_at.is_none() => {
-                                RichText::new(format!("● Market data connected · updated {}", g.scan_time)).color(GREEN)
+                                RichText::new(format!("• Market data connected · updated {}", g.scan_time)).color(GREEN)
                             }
-                            (_, Some(_)) => RichText::new("● Market data not reachable: retrying").color(AMBER),
-                            _ => RichText::new("● Connecting…").weak(),
+                            (_, Some(_)) => RichText::new("• Market data not reachable: retrying").color(AMBER),
+                            _ => RichText::new("• Connecting…").weak(),
                         };
                         ui.label(state.small());
                         ui.label(RichText::new("· TradingView & Yahoo (may be delayed). Research only, not investment advice.").small().weak());
@@ -1076,7 +1558,7 @@ impl App {
         {
             let g = lock(&self.s);
             if let Some(sig) = &g.agent_signal {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
+                card(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("AI agent · TradingView chart").weak());
                         ui.label(RichText::new(&sig.symbol).strong().size(16.0));
@@ -1097,16 +1579,41 @@ impl App {
             }
         }
 
-        let (rows, new) = {
+        // Category bar: filter the scan by Tech, Mining, Retail, Health, Energy …
+        let (all_rows, new, cur_cat) = {
             let g = lock(&self.s);
-            (g.scan.clone(), g.scan_new.clone())
+            (g.scan.clone(), g.scan_new.clone(), g.category.unwrap_or(Category::All))
         };
+        let mut counts: HashMap<Category, usize> = HashMap::new();
+        for r in &all_rows {
+            *counts.entry(sectors::of_sector(&r.sector)).or_default() += 1;
+        }
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Category").weak());
+            for c in Category::LIST {
+                let on = c == cur_cat;
+                let n = if c == Category::All { all_rows.len() } else { counts.get(&c).copied().unwrap_or(0) };
+                let label = if cur_cat == Category::All || on { format!("{} {} {}", c.icon(), c.label(), n) } else { format!("{} {}", c.icon(), c.label()) };
+                let (r, g, b) = c.rgb();
+                let txt = if on { RichText::new(label).strong().color(Color32::WHITE) } else { RichText::new(label).color(Color32::from_rgb(r, g, b)) };
+                if ui.selectable_label(on, txt).on_hover_text(if c == Category::All { "Every sector".to_string() } else { format!("TradingView sectors: {}", c.tv_sectors().join(", ")) }).clicked() && !on {
+                    lock(&self.s).category = Some(c);
+                    lock(&self.s).scan_prev = None;
+                    self.rescan(ctx);
+                }
+            }
+        });
+        let rows: Vec<Row> = if cur_cat == Category::All { all_rows } else { all_rows.into_iter().filter(|r| sectors::of_sector(&r.sector) == cur_cat).collect() };
         let mine: HashSet<String> = c.my_stocks().iter().map(|t| tvscan::scanner::bare(t)).collect();
         let plans = lock(&self.s).plans.clone();
         if rows.is_empty() && *self.profile.lock().unwrap() == MY_STOCKS {
             ui.label(RichText::new("My stocks is empty: type tickers in the box above and press Add.").color(AMBER));
         }
         let mut open: Option<String> = None;
+        let mut live: Option<String> = None;
+        let mut add_mine: Option<String> = None;
+        { ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend); }
         TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
@@ -1116,24 +1623,40 @@ impl App {
             .columns(Column::auto().at_least(64.0), 9)
             .column(Column::auto().at_least(150.0))
             .column(Column::remainder())
-            .header(22.0, |mut h| {
-                for t in ["#", "Symbol", "Plan", "Price", "Chg%", "Gap%", "Volume", "RelVol", "MCap", "RSI", "Rating", "Earnings", "Entry / stop / target", "Sector / flags"] {
+            .header(26.0, |mut h| {
+                for t in ["#", "Symbol", "Plan", "Price", "Chg%", "Gap%", "Volume", "RelVol", "MCap", "RSI", "Analysts", "Earnings", "Entry / stop / target", "Category"] {
                     h.col(|ui| {
-                        ui.strong(t);
+                        ui.label(RichText::new(t).strong().weak());
                     });
                 }
             })
             .body(|body| {
-                body.rows(22.0, rows.len(), |mut row| {
+                body.rows(27.0, rows.len(), |mut row| {
                     let r = &rows[row.index()];
                     let i = row.index();
                     row.col(|ui| {
                         ui.label(format!("{}", i + 1));
                     });
                     row.col(|ui| {
-                        if ui.link(RichText::new(&r.symbol).strong()).on_hover_text(&r.name).clicked() {
+                        let resp = ui.link(RichText::new(&r.symbol).strong()).on_hover_text(format!("{}\nClick to analyze · right-click for more", r.name));
+                        if resp.clicked() {
                             open = Some(r.ticker.clone());
                         }
+                        resp.context_menu(|ui| {
+                            ui.label(RichText::new(&r.name).weak());
+                            if ui.button("🔎 Analyze").clicked() {
+                                open = Some(r.ticker.clone());
+                                ui.close_menu();
+                            }
+                            if ui.button("📈 Live TradingView chart").clicked() {
+                                live = Some(r.ticker.clone());
+                                ui.close_menu();
+                            }
+                            if !mine.contains(&r.symbol) && ui.button("＋ Add to My stocks").clicked() {
+                                add_mine = Some(r.ticker.clone());
+                                ui.close_menu();
+                            }
+                        });
                     });
                     let pl = plans.get(&r.symbol);
                     row.col(|ui| match pl {
@@ -1164,13 +1687,8 @@ impl App {
                     row.col(|ui| {
                         ui.label(num(r.rsi, 1));
                     });
-                    row.col(|ui| {
-                        let (l, _) = tvscan::display::rating_label(r.rating);
-                        ui.label(l);
-                    });
-                    row.col(|ui| {
-                        ui.label(earnings_str(r.earnings_ts));
-                    });
+                    row.col(|ui| analyst_cell(ui, r));
+                    row.col(|ui| earnings_cell(ui, r.earnings_ts, r.earnings_time));
                     row.col(|ui| {
                         if let Some(p) = pl {
                             ui.label(RichText::new(plan_levels(p)).color(stance_color(p.stance))).on_hover_text(&p.headline);
@@ -1184,11 +1702,23 @@ impl App {
                             if new.contains(&r.ticker) {
                                 badge(ui, "NEW", AMBER);
                             }
-                            ui.label(RichText::new(&r.sector).weak());
+                            category_tag(ui, &r.sector, &r.industry);
                         });
                     });
                 });
             });
+        if let Some(t) = live {
+            if let Err(e) = live_chart_show(&self.live, &t, self.tf, true) {
+                err(&self.s, ctx, format!("{e:#}"));
+            }
+        }
+        if let Some(t) = add_mine {
+            let mut l = self.cfg().watchlist;
+            if !l.contains(&t) {
+                l.push(t);
+                self.set_watchlist(l, ctx);
+            }
+        }
         if let Some(t) = open {
             self.analyze(ctx, t);
         }
@@ -1216,7 +1746,7 @@ impl App {
         let mut remove: Option<String> = None;
         let mut open: Option<String> = None;
         let mut add = false;
-        egui::Frame::group(ui.style()).show(ui, |ui| {
+        card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("My stocks").strong());
                 if list.is_empty() {
@@ -1247,8 +1777,16 @@ impl App {
                         }
                     });
                 }
-                let resp = ui.add(egui::TextEdit::singleline(&mut self.stock_input).desired_width(150.0).hint_text("add: AAPL, Anthropic, shop"));
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                let resp = ui.add(egui::TextEdit::singleline(&mut self.stock_input).desired_width(200.0).hint_text("🔍 add: AAPL, Anthropic, shop"));
+                let typed = self.stock_input.clone();
+                if let Some(h) = self.suggestions(ui, ctx, "mystocks", &typed, &resp) {
+                    // Replace the entry being typed with the picked ticker, then add.
+                    let mut parts: Vec<String> = typed.split([',', ';']).map(|x| x.trim().to_string()).collect();
+                    parts.pop();
+                    parts.push(h.ticker);
+                    self.stock_input = parts.into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", ");
+                    add = true;
+                } else if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     add = true;
                 }
                 if ui.button("Add").clicked() {
@@ -1360,7 +1898,7 @@ impl App {
             for (i, m) in rep.movers.iter().enumerate() {
                 let r = &m.row;
                 let chg = r.premarket_change_pct.filter(|p| p.abs() > 0.0).or(r.change_pct);
-                egui::Frame::group(ui.style()).show(ui, |ui| {
+                card(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(format!("{}.", i + 1)).weak());
                         if ui.link(RichText::new(&r.symbol).strong().size(16.0)).clicked() {
@@ -1387,8 +1925,8 @@ impl App {
                     egui::CollapsingHeader::new(format!("{} headlines", m.headlines.len())).id_salt(format!("mh{i}")).show(ui, |ui| {
                         for h in &m.headlines {
                             ui.horizontal_wrapped(|ui| {
-                                let col = if h.tone > 0.2 { GREEN } else if h.tone < -0.2 { RED } else { Color32::GRAY };
-                                ui.label(RichText::new("●").color(col));
+                                let col = if h.tone > 0.2 { GREEN } else if h.tone < -0.2 { RED } else { NEUTRAL };
+                                ui.label(RichText::new("•").color(col));
                                 ui.label(RichText::new(format!("{}m", h.minutes_ago)).weak());
                                 ui.label(RichText::new(h.catalyst.label()).color(BLUE).small());
                                 ui.hyperlink_to(&h.title, &h.url);
@@ -1410,8 +1948,14 @@ impl App {
     fn ui_analyze(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal(|ui| {
             ui.label("Symbol");
-            let resp = ui.add(egui::TextEdit::singleline(&mut self.symbol).desired_width(160.0).hint_text("ticker or company name"));
-            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let resp = ui.add(egui::TextEdit::singleline(&mut self.symbol).desired_width(220.0).hint_text("🔍 ticker or company name"));
+            let typed = self.symbol.clone();
+            let picked = self.suggestions(ui, ctx, "analyze", &typed, &resp);
+            let enter = picked.is_none() && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if let Some(h) = picked {
+                self.symbol = h.ticker.clone();
+                self.analyze(ctx, h.ticker);
+            }
             for tf in Timeframe::ALL {
                 ui.selectable_value(&mut self.tf, tf, tf.label());
             }
@@ -1424,7 +1968,19 @@ impl App {
                 self.analyze(ctx, chart_sym.unwrap());
             }
             let has = lock(&self.s).research.is_some();
-            if ui.add_enabled(has, egui::Button::new("Show on TradingView")).clicked() {
+            let live_on = live_chart_open(&self.live);
+            let live_btn = egui::Button::new(RichText::new(if live_on { "📈 Live chart ●" } else { "📈 Live chart" }).color(if live_on { GREEN } else { ui.visuals().text_color() }));
+            if ui
+                .add_enabled(has || !self.symbol.trim().is_empty(), live_btn)
+                .on_hover_text("Open this stock's live TradingView chart in its own window. Sign in to TradingView there once to use your subscription (live data, your layouts and indicators). The window then follows every stock you open.")
+                .clicked()
+            {
+                let t = lock(&self.s).research.as_ref().map(|r| r.ticker.clone()).unwrap_or_else(|| self.symbol.trim().to_uppercase());
+                if let Err(e) = live_chart_show(&self.live, &t, self.tf, true) {
+                    err(&self.s, ctx, format!("{e:#}"));
+                }
+            }
+            if ui.add_enabled(has, egui::Button::new("Show on TradingView")).on_hover_text("Open in your browser's TradingView tab").clicked() {
                 let t = lock(&self.s).research.as_ref().map(|r| r.ticker.clone()).unwrap_or_default();
                 let bc = self.cfg().browser;
                 std::thread::spawn(move || match browser::find_chart_tab() {
@@ -1456,6 +2012,12 @@ impl App {
         let the_plan = plan::from_signal(&sig, r.row.as_ref().and_then(|x| x.earnings_ts), &signals::Params::default());
         let mut trade_this = false;
         let mut ask = false;
+        let bkey = tvscan::scanner::bare(&r.ticker);
+        let tr_a = g.tr_assets.get(&bkey).map(|x| x.1.clone());
+        let tr_e = g.tr_earn.get(&bkey).map(|x| x.1.clone());
+        let (tr_busy, tr_err, tr_use) = (g.busy.tipranks, g.tr_err.clone(), g.tr_usage.clone());
+        let has_tr = self.has_tr_key;
+        let mut load_tr = false;
 
         egui::SidePanel::right("signal_panel").resizable(true).default_width(420.0).show_inside(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
@@ -1465,15 +2027,19 @@ impl App {
                     ui.label(RichText::new(name).weak());
                 });
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{:.2}", sig.ind.close)).size(18.0));
-                    pct(ui, Some(sig.ind.change_pct));
+                    let ch = sig.ind.change_pct;
+                    let col = if !ch.is_finite() { NEUTRAL } else if ch >= 0.0 { GREEN } else { RED };
+                    ui.label(RichText::new(px(sig.ind.close)).size(28.0).strong());
+                    if ch.is_finite() {
+                        ui.label(RichText::new(format!("{ch:+.2}%")).size(17.0).color(col).strong());
+                    }
                     ui.label(RichText::new(sig.timeframe.label()).weak());
                 });
                 ui.horizontal(|ui| {
                     badge(ui, sig.action.label(), action_color(sig.action));
                     ui.label(format!("score {:.0}/100", sig.score));
                 });
-                egui::Frame::group(ui.style()).show(ui, |ui| {
+                card(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.strong("Trade plan");
                         badge(ui, the_plan.stance.label(), stance_color(the_plan.stance));
@@ -1504,14 +2070,14 @@ impl App {
                 });
                 if let (Some(e), Some(st), Some(t)) = (sig.entry, sig.stop, sig.target) {
                     egui::Grid::new("plan").num_columns(2).show(ui, |ui| {
-                        ui.label("Entry");
-                        ui.label(RichText::new(format!("{e:.2}")).strong());
+                        ui.label(RichText::new("Entry").weak());
+                        ui.label(RichText::new(px(e)).strong().size(16.0));
                         ui.end_row();
-                        ui.label("Stop");
-                        ui.label(RichText::new(format!("{st:.2}")).color(RED));
+                        ui.label(RichText::new("Stop").weak());
+                        ui.label(RichText::new(px(st)).color(RED).strong().size(16.0));
                         ui.end_row();
-                        ui.label("Target");
-                        ui.label(RichText::new(format!("{t:.2}")).color(GREEN));
+                        ui.label(RichText::new("Target").weak());
+                        ui.label(RichText::new(px(t)).color(GREEN).strong().size(16.0));
                         ui.end_row();
                     });
                     if the_plan.stance == Stance::Enter {
@@ -1522,19 +2088,165 @@ impl App {
                         ui.label(RichText::new("Not an entry yet: wait for the trigger before trading.").weak().small());
                     }
                 }
-                ui.label(format!("Breakout above {:.2} · breakdown below {:.2}", sig.breakout_level, sig.breakdown_level));
-                ui.label(format!("Resistance {:?}", sig.resistances));
-                ui.label(format!("Support {:?}", sig.supports));
+                ui.add_space(4.0);
+                egui::Grid::new("keylv").num_columns(2).spacing([14.0, 5.0]).show(ui, |ui| {
+                    ui.label(RichText::new("Breakout above").weak());
+                    ui.label(RichText::new(px(sig.breakout_level)).color(GREEN).strong());
+                    ui.end_row();
+                    ui.label(RichText::new("Breakdown below").weak());
+                    ui.label(RichText::new(px(sig.breakdown_level)).color(RED).strong());
+                    ui.end_row();
+                    ui.label(RichText::new("Resistance").weak());
+                    ui.label(RichText::new(levels(&sig.resistances)).color(RED));
+                    ui.end_row();
+                    ui.label(RichText::new("Support").weak());
+                    ui.label(RichText::new(levels(&sig.supports)).color(GREEN));
+                    ui.end_row();
+                });
                 ui.add_space(4.0);
                 for x in &sig.reasons {
-                    ui.label(RichText::new(format!("+ {x}")).color(GREEN));
+                    ui.label(RichText::new(format!("✔ {x}")).color(GREEN));
                 }
                 for x in &sig.warnings {
-                    ui.label(RichText::new(format!("− {x}")).color(RED));
+                    ui.label(RichText::new(format!("✖ {x}")).color(RED));
                 }
                 for z in &sig.avoid_zones {
                     ui.label(RichText::new(format!("Avoid {:.2}–{:.2}: {}", z.low, z.high, z.why)).color(AMBER));
                 }
+                ui.add_space(6.0);
+                card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong("Analysts & earnings");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if tr_busy {
+                                ui.spinner();
+                            } else if has_tr {
+                                let lbl = if tr_a.is_some() { "⟳ TipRanks" } else { "Load TipRanks" };
+                                if ui.small_button(lbl).on_hover_text("Ask TipRanks for analyst ratings, Smart Score and earnings history (2 calls from your monthly allowance)").clicked() {
+                                    load_tr = true;
+                                }
+                            }
+                        });
+                    });
+                    // TradingView: always available.
+                    if let Some(row) = r.row.as_ref() {
+                        egui::Grid::new("an_tv").num_columns(2).spacing([14.0, 5.0]).show(ui, |ui| {
+                            if let Some(m) = row.analyst_mark {
+                                let l = tvscan::scanner::analyst_label(m);
+                                ui.label(RichText::new("Wall St consensus").weak());
+                                ui.label(RichText::new(format!("{l} ({m:.1} of 5)")).color(consensus_color(l)).strong()).on_hover_text("TradingView analyst consensus: 1 strong buy … 5 strong sell");
+                                ui.end_row();
+                            }
+                            if let (Some(t), Some(c)) = (row.price_target, row.close) {
+                                let up = (t / c - 1.0) * 100.0;
+                                ui.label(RichText::new("Avg price target").weak());
+                                ui.label(RichText::new(format!("{} ({up:+.1}%)", px(t))).color(if up >= 0.0 { GREEN } else { RED }));
+                                ui.end_row();
+                            }
+                            if let Some(ts) = row.earnings_ts {
+                                let when = chrono::DateTime::from_timestamp(ts, 0).map(|d| d.with_timezone(&chrono_tz::America::New_York)).map(|d| d.format("%a %d %b %Y").to_string()).unwrap_or_default();
+                                let days = (ts - chrono::Utc::now().timestamp()) as f64 / 86_400.0;
+                                let mark = match row.earnings_time { Some(-1) => "☀ ", Some(1) => "🌙 ", _ => "" };
+                                ui.label(RichText::new("Next earnings").weak());
+                                ui.label(RichText::new(format!("{when} · {mark}{} · in {:.0} days", tvscan::scanner::earnings_timing(row.earnings_time), days.max(0.0))).color(if (0.0..7.0).contains(&days) { AMBER } else { ui.visuals().text_color() }));
+                                ui.end_row();
+                            }
+                            if let Some(e) = row.eps_forecast {
+                                ui.label(RichText::new("EPS expected").weak());
+                                ui.label(format!("{e:.2}"));
+                                ui.end_row();
+                            }
+                            if let Some(v) = row.revenue_forecast {
+                                ui.label(RichText::new("Revenue expected").weak());
+                                ui.label(human(Some(v)));
+                                ui.end_row();
+                            }
+                        });
+                    }
+                    // TipRanks: on request, with attribution.
+                    if let Some(a) = &tr_a {
+                        ui.add_space(4.0);
+                        ui.separator();
+                        egui::Grid::new("an_tr").num_columns(2).spacing([14.0, 5.0]).show(ui, |ui| {
+                            if let Some(sc) = a.smart_score {
+                                ui.label(RichText::new("Smart Score").weak());
+                                let c = if sc >= 8.0 { GREEN } else if sc <= 3.0 { RED } else { NEUTRAL };
+                                ui.label(RichText::new(format!("{sc:.0} / 10")).color(c).strong().size(16.0)).on_hover_text("TipRanks' 1–10 score combining analysts, bloggers, news, hedge funds, insiders and more");
+                                ui.end_row();
+                            }
+                            if !a.consensus.is_empty() {
+                                ui.label(RichText::new("All analysts").weak());
+                                ui.label(RichText::new(&a.consensus).color(consensus_color(&a.consensus)).strong());
+                                ui.end_row();
+                            }
+                            if !a.best_consensus.is_empty() {
+                                ui.label(RichText::new("Top analysts").weak());
+                                ui.label(RichText::new(&a.best_consensus).color(consensus_color(&a.best_consensus)).strong()).on_hover_text("Consensus of the analysts with the best track record. When it differs from all analysts, that is worth noticing.");
+                                ui.end_row();
+                            }
+                            if let Some(t) = a.price_target {
+                                ui.label(RichText::new("TipRanks target").weak());
+                                ui.label(format!("{}{}", px(t), a.upside_pct.map(|u| format!(" ({u:+.1}%)")).unwrap_or_default()));
+                                ui.end_row();
+                            }
+                            signal_word(ui, "News sentiment", a.news_sentiment, "TipRanks news sentiment");
+                            signal_word(ui, "Hedge funds", a.hedge_funds, "TipRanks hedge-fund signal");
+                            signal_word(ui, "Insiders", a.insiders, "TipRanks insider signal");
+                        });
+                    }
+                    if let Some(e) = &tr_e {
+                        let (beats, n, avg) = e.beat_record();
+                        let dates: Vec<String> = e.quarters.iter().map(|q| q.report_date.clone()).collect();
+                        let mv = tipranks::typical_move(&dates, &r.bars);
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Expected outcome").strong());
+                        if let Some(x) = e.next_eps {
+                            let band = match (e.next_eps_low, e.next_eps_high) {
+                                (Some(l), Some(h)) => format!(" (range {l:.2} to {h:.2})"),
+                                _ => String::new(),
+                            };
+                            ui.label(format!("Consensus EPS {x:.2}{band}{}", if e.next_date.is_empty() { String::new() } else { format!(", report {}", e.next_date) }));
+                        }
+                        if n > 0 {
+                            let c = if beats * 2 > n { GREEN } else { RED };
+                            ui.label(RichText::new(format!("Beat EPS estimates in {beats} of the last {n} quarters{}", avg.map(|a| format!(", average surprise {a:+.1}%")).unwrap_or_default())).color(c));
+                        }
+                        if let Some((m, k)) = mv {
+                            ui.label(format!("Typical earnings move: ±{m:.1}% (average of {k} reports)")).on_hover_text("Average size of the close-to-close move across each report, from daily prices. Direction not included.");
+                        }
+                        if n > 0 {
+                            let eps: Vec<(f64, f64)> = e.quarters.iter().filter_map(|q| Some((q.eps?, q.eps_est?))).collect();
+                            if !eps.is_empty() {
+                                Plot::new("eps").height(90.0).show_axes([false, true]).allow_drag(false).allow_zoom(false).allow_scroll(false).show_grid(false).show(ui, |p| {
+                                    let est: Vec<egui_plot::Bar> = eps.iter().enumerate().map(|(i, (_, es))| egui_plot::Bar::new(i as f64 - 0.18, *es).width(0.34).fill(NEUTRAL.gamma_multiply(0.6))).collect();
+                                    let act: Vec<egui_plot::Bar> = eps.iter().enumerate().map(|(i, (a, es))| egui_plot::Bar::new(i as f64 + 0.18, *a).width(0.34).fill(if a >= es { GREEN } else { RED })).collect();
+                                    p.bar_chart(egui_plot::BarChart::new(est).name("Estimate"));
+                                    p.bar_chart(egui_plot::BarChart::new(act).name("Actual"));
+                                });
+                                ui.label(RichText::new("EPS per quarter: grey = estimate, green/red = actual beat/miss").weak().small());
+                            }
+                        }
+                        if e.next_eps.is_none() && !e.next_raw.is_empty() {
+                            for (k, v) in e.next_raw.iter().take(6) {
+                                ui.label(RichText::new(format!("{k}: {v}")).small());
+                            }
+                        }
+                    }
+                    if tr_a.is_some() || tr_e.is_some() {
+                        ui.horizontal(|ui| {
+                            let url = tr_a.as_ref().map(|a| a.url.clone()).filter(|u| !u.is_empty()).unwrap_or_else(|| format!("https://www.tipranks.com/stocks/{}/forecast", bkey.to_lowercase()));
+                            ui.hyperlink_to(RichText::new("Data by TipRanks").small(), url);
+                            if let Some(u) = &tr_use {
+                                ui.label(RichText::new(format!("· {}", usage_text(u))).weak().small());
+                            }
+                        });
+                    } else if !has_tr {
+                        ui.label(RichText::new("Add your TipRanks API key in Settings to see Smart Score, top-analyst consensus and earnings history here.").weak().small());
+                    }
+                    if let Some(e) = &tr_err {
+                        ui.label(RichText::new(e).color(AMBER).small());
+                    }
+                });
                 ui.separator();
                 ui.strong("Indicators");
                 let i = &sig.ind;
@@ -1547,10 +2259,10 @@ impl App {
                         ("ATR", i.atr, "RelVol", i.rel_volume),
                         ("BB up", i.bb_upper, "BB low", i.bb_lower),
                     ] {
-                        ui.label(a);
-                        ui.label(format!("{b:.2}"));
-                        ui.label(c);
-                        ui.label(format!("{d:.2}"));
+                        ui.label(RichText::new(a).weak());
+                        ui.label(RichText::new(px(b)).strong());
+                        ui.label(RichText::new(c).weak());
+                        ui.label(RichText::new(px(d)).strong());
                         ui.end_row();
                     }
                 });
@@ -1607,7 +2319,7 @@ impl App {
                 for n in r.news.iter().take(25) {
                     ui.horizontal_wrapped(|ui| {
                         let t = sentiment::tone(&n.title);
-                        ui.label(RichText::new("●").color(if t > 0.2 { GREEN } else if t < -0.2 { RED } else { Color32::GRAY }));
+                        ui.label(RichText::new("•").color(if t > 0.2 { GREEN } else if t < -0.2 { RED } else { NEUTRAL }));
                         let age = n.age_min();
                         ui.label(RichText::new(if age < 60 { format!("{age}m") } else if age < 1440 { format!("{}h", age / 60) } else { format!("{}d", age / 1440) }).weak());
                         ui.hyperlink_to(&n.title, n.url());
@@ -1622,6 +2334,10 @@ impl App {
             chart(ui, r);
         });
         drop(g);
+        if load_tr {
+            let (s2, h, t, c2, ttl) = (self.s.clone(), self.sc.http().clone(), bkey.clone(), ctx.clone(), self.cfg().tipranks.cache_hours);
+            self.spawn(tr_fetch(s2, h, t, ttl, true, c2));
+        }
 
         if trade_this {
             self.ticket.symbol = sig.symbol.clone();
@@ -1705,7 +2421,7 @@ impl App {
                 for n in g.news.iter().filter(|n| !mine_only || n.symbols().iter().any(|x| mine.contains(&tvscan::scanner::bare(x)))).take(300) {
                     ui.horizontal_wrapped(|ui| {
                         let t = sentiment::tone(&n.title);
-                        ui.label(RichText::new("●").color(if t > 0.2 { GREEN } else if t < -0.2 { RED } else { Color32::GRAY }));
+                        ui.label(RichText::new("•").color(if t > 0.2 { GREEN } else if t < -0.2 { RED } else { NEUTRAL }));
                         let age = n.age_min();
                         ui.label(RichText::new(if age < 60 { format!("{age}m") } else if age < 1440 { format!("{}h", age / 60) } else { format!("{}d", age / 1440) }).weak());
                         ui.label(RichText::new(sentiment::classify(&n.title).label()).color(BLUE).small());
@@ -1758,7 +2474,7 @@ impl App {
                 ui.label(format!("score {:.0}", sig.score));
             });
             let p = g.plans.get(&sig.symbol).cloned().unwrap_or_else(|| plan::from_signal(sig, None, &signals::Params::default()));
-            egui::Frame::group(ui.style()).show(ui, |ui| {
+            card(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.strong("Chart trade plan");
                     badge(ui, p.stance.label(), stance_color(p.stance));
@@ -1788,7 +2504,7 @@ impl App {
         let mut open = None;
         egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
             for (i, e) in g.agent_events.iter().enumerate() {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
+                card(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(&e.time).weak());
                         if ui.link(RichText::new(&e.symbol).strong()).clicked() {
@@ -1901,13 +2617,13 @@ impl App {
         match &status {
             Some(st) if st.authenticated => {
                 let detail = if self.edit.ibkr.mode == "tws" { format!(" · {}", st.message) } else { String::new() };
-                ui.label(RichText::new(format!("● Connected and logged in{detail}")).color(GREEN));
+                ui.label(RichText::new(format!("• Connected and logged in{detail}")).color(GREEN));
             }
             Some(_) => {
-                ui.label(RichText::new("● Gateway running, not logged in").color(AMBER));
+                ui.label(RichText::new("• Gateway running, not logged in").color(AMBER));
             }
             None => {
-                ui.label(RichText::new("● Not connected").color(Color32::GRAY));
+                ui.label(RichText::new("• Not connected").color(NEUTRAL));
             }
         }
         if !msg.is_empty() {
@@ -2112,6 +2828,7 @@ impl App {
     }
 
     fn ui_settings(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
+        let _ctx = _ctx;
         egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
             ui.heading("Claude AI");
             ui.horizontal(|ui| {
@@ -2160,6 +2877,49 @@ impl App {
                 });
                 ui.end_row();
             });
+            ui.separator();
+            ui.heading("TipRanks");
+            ui.label(RichText::new("Analyst ratings, Smart Score, stock ideas and earnings history from TipRanks' official API, with your own API key.").weak());
+            ui.horizontal(|ui| {
+                ui.label("TipRanks API key");
+                ui.add(egui::TextEdit::singleline(&mut self.tr_key_input).password(true).desired_width(320.0).hint_text(if self.has_tr_key { "saved — enter a new one to replace" } else { "tr_live_…" }));
+                if ui.button("Save to Keychain").clicked() {
+                    match tipranks::keychain_set(&self.tr_key_input) {
+                        Ok(_) => {
+                            self.settings_msg = "TipRanks key saved in your macOS Keychain.".into();
+                            self.tr_key_input.clear();
+                        }
+                        Err(e) => self.settings_msg = format!("Could not save key: {e}"),
+                    }
+                    self.has_tr_key = tipranks::api_key().is_some();
+                    if self.has_tr_key {
+                        let (s2, h, c2) = (self.s.clone(), self.sc.http().clone(), _ctx.clone());
+                        self.spawn(tr_usage(s2, h, c2));
+                    }
+                }
+                if self.has_tr_key && ui.button("Remove").clicked() {
+                    let _ = tipranks::keychain_set("");
+                    self.has_tr_key = tipranks::api_key().is_some();
+                }
+                ui.hyperlink_to("Get a key", tipranks::KEYS_URL);
+            });
+            {
+                let g = lock(&self.s);
+                if let Some(u) = &g.tr_usage {
+                    ui.label(RichText::new(format!("✓ {}", usage_text(u))).color(GREEN));
+                } else if self.has_tr_key {
+                    ui.label(RichText::new("✓ Key saved. Usage shows here after the first call.").weak());
+                }
+                if let Some(e) = &g.tr_err {
+                    ui.label(RichText::new(e).color(AMBER));
+                }
+            }
+            ui.checkbox(&mut self.edit.tipranks.auto_on_analyze, "Load TipRanks data automatically when I open a stock (2 calls per stock)");
+            ui.horizontal(|ui| {
+                ui.label("Keep answers in memory for");
+                ui.add(egui::DragValue::new(&mut self.edit.tipranks.cache_hours).range(0.5..=24.0).speed(0.5).suffix(" h"));
+            });
+            ui.label(RichText::new("Premium and Ultimate subscribers get a free monthly allowance (about 100–200 calls); paid API plans allow more. Per TipRanks' API terms, tvscan shows the data with attribution, keeps it in memory only, and never feeds it to the agents' learning.").weak().small());
             ui.separator();
             ui.heading("Daily movers scan");
             egui::Grid::new("daily").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
@@ -2236,11 +2996,22 @@ fn chart(ui: &mut egui::Ui, r: &Research) {
         .map(|(i, b)| {
             let up = b.c >= b.o;
             let col = if up { GREEN } else { RED };
-            BoxElem::new(i as f64, BoxSpread::new(b.l, b.o.min(b.c), b.c, b.o.max(b.c), b.h))
+            let mid = (b.o + b.c) / 2.0;
+            BoxElem::new(i as f64, BoxSpread::new(b.l, b.o.min(b.c), mid, b.o.max(b.c), b.h))
                 .whisker_width(0.0)
-                .box_width(0.7)
+                .box_width(0.72)
                 .fill(col)
-                .stroke(egui::Stroke::new(1.0_f32, col))
+                .stroke(egui::Stroke::new(1.2_f32, col))
+                .name(format!(
+                    "{}\nO {}  H {}\nL {}  C {}",
+                    chrono::DateTime::from_timestamp(b.t, 0)
+                        .map(|d| d.with_timezone(&chrono_tz::America::New_York).format("%a %b %d %Y %H:%M").to_string())
+                        .unwrap_or_default(),
+                    px(b.o),
+                    px(b.h),
+                    px(b.l),
+                    px(b.c)
+                ))
         })
         .collect();
     let series = |v: &[f64]| -> PlotPoints {
@@ -2252,15 +3023,49 @@ fn chart(ui: &mut egui::Ui, r: &Research) {
     let ymin = bars.iter().map(|b| b.l).fold(f64::MAX, f64::min);
     let ymax = bars.iter().map(|b| b.h).fold(f64::MIN, f64::max);
 
-    ui.label(RichText::new(format!(
-        "{} · {} · last {} bars · candles, EMA 20/50/200, Bollinger Bands, breakout/breakdown levels, support/resistance, avoid zones",
-        r.ticker,
-        sig.timeframe.label(),
-        bars.len()
-    )).weak());
-    let h = ui.available_height() - 140.0;
+    let dark = ui.visuals().dark_mode;
+    let last = bars.last().map(|b| b.c).unwrap_or(f64::NAN);
+    let first = bars.first().map(|b| b.c).unwrap_or(f64::NAN);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(&r.ticker).strong().size(17.0));
+        ui.label(RichText::new(px(last)).strong().size(17.0));
+        if first.is_finite() && first > 0.0 && last.is_finite() {
+            let ch = (last / first - 1.0) * 100.0;
+            ui.label(RichText::new(format!("{ch:+.1}% over {} bars", bars.len())).color(if ch >= 0.0 { GREEN } else { RED }));
+        }
+        ui.label(RichText::new(format!("· {} · hover a candle for open/high/low/close · drag to pan, scroll to zoom, double-click to reset", sig.timeframe.label())).weak().small());
+    });
+    let grid_alpha = if dark { 1.0 } else { 0.8 };
+    let ema20 = Color32::from_rgb(242, 163, 43);
+    let ema50 = BLUE;
+    let ema200 = VIOLET;
+    let bb = if dark { Color32::from_rgba_unmultiplied(150, 165, 190, 110) } else { Color32::from_rgba_unmultiplied(90, 105, 130, 130) };
+    let label_times = times.clone();
+    // Colour key instead of a legend box, so nothing covers the candles.
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        for (name, c) in [("EMA 20", ema20), ("EMA 50", ema50), ("EMA 200", ema200), ("Bollinger", bb), ("Breakout", GREEN), ("Breakdown", RED), ("Avoid zone", AMBER)] {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 3.0), egui::Sense::hover());
+            ui.painter().rect_filled(rect, 1.0, c);
+            ui.label(RichText::new(name).small().weak());
+            ui.add_space(8.0);
+        }
+    });
+    let h = ui.available_height() - 150.0;
     Plot::new("price")
-        .legend(Legend::default())
+        .y_axis_position(egui_plot::HPlacement::Right)
+        .y_axis_formatter(|m, _| format!("{:.2}", m.value))
+        .grid_spacing(egui::Rangef::new(26.0, 220.0))
+        .show_grid([false, true])
+        .label_formatter(move |name, v| {
+            if !name.is_empty() && name.contains('\n') {
+                return name.to_string();
+            }
+            let i = v.x.round() as usize;
+            let when = label_times.get(i).and_then(|t| chrono::DateTime::from_timestamp(*t, 0)).map(|d| d.with_timezone(&chrono_tz::America::New_York).format("%b %d %Y").to_string()).unwrap_or_default();
+            if name.is_empty() { format!("{when}\n{:.2}", v.y) } else { format!("{name}\n{when}  {:.2}", v.y) }
+        })
+        .set_margin_fraction(egui::vec2(0.02, 0.06))
         .height(h.max(240.0))
         .x_axis_formatter(move |m, _r| {
             let i = m.value.round() as usize;
@@ -2277,41 +3082,62 @@ fn chart(ui: &mut egui::Ui, r: &Research) {
                     continue;
                 }
                 let pts = vec![[0.0, z.low], [last_x + 3.0, z.low], [last_x + 3.0, z.high], [0.0, z.high]];
-                p.polygon(Polygon::new(PlotPoints::from(pts)).fill_color(Color32::from_rgba_unmultiplied(230, 160, 40, 28)).stroke(egui::Stroke::NONE).name("Avoid zone"));
+                p.polygon(Polygon::new(PlotPoints::from(pts)).fill_color(if dark { Color32::from_rgba_premultiplied(26, 18, 5, 20) } else { Color32::from_rgba_unmultiplied(242, 163, 43, 18) }).stroke(egui::Stroke::NONE).name("Avoid zone"));
             }
-            p.box_plot(BoxPlot::new(candles).name("Price"));
-            p.line(Line::new(series(&r.series.ema20)).color(Color32::from_rgb(255, 165, 0)).name("EMA20"));
-            p.line(Line::new(series(&r.series.ema50)).color(BLUE).name("EMA50"));
-            p.line(Line::new(series(&r.series.ema200)).color(Color32::from_rgb(170, 110, 230)).name("EMA200"));
-            p.line(Line::new(series(&r.series.bb_upper)).color(Color32::from_gray(110)).style(LineStyle::dashed_dense()).name("Bollinger"));
-            p.line(Line::new(series(&r.series.bb_lower)).color(Color32::from_gray(110)).style(LineStyle::dashed_dense()).name("Bollinger"));
-            p.hline(HLine::new(sig.breakout_level).color(GREEN).width(1.5_f32).name(format!("Breakout {:.2}", sig.breakout_level)));
-            p.hline(HLine::new(sig.breakdown_level).color(RED).width(1.5_f32).name(format!("Breakdown {:.2}", sig.breakdown_level)));
+            p.line(Line::new(series(&r.series.bb_upper)).color(bb).width(1.0_f32).style(LineStyle::dashed_dense()).name("Bollinger"));
+            p.line(Line::new(series(&r.series.bb_lower)).color(bb).width(1.0_f32).style(LineStyle::dashed_dense()).name("Bollinger"));
             for x in &sig.resistances {
-                p.hline(HLine::new(*x).color(Color32::from_rgba_unmultiplied(220, 68, 68, 120)).style(LineStyle::dotted_dense()).name("Resistance"));
+                p.hline(HLine::new(*x).color(Color32::from_rgba_unmultiplied(239, 83, 80, 110)).style(LineStyle::dotted_dense()).name("Resistance"));
             }
             for x in &sig.supports {
-                p.hline(HLine::new(*x).color(Color32::from_rgba_unmultiplied(38, 166, 91, 120)).style(LineStyle::dotted_dense()).name("Support"));
+                p.hline(HLine::new(*x).color(Color32::from_rgba_unmultiplied(22, 178, 130, 110)).style(LineStyle::dotted_dense()).name("Support"));
+            }
+            p.box_plot(BoxPlot::new(candles).name("Price").element_formatter(Box::new(|e, _| e.name.clone())));
+            p.line(Line::new(series(&r.series.ema20)).color(ema20).width(1.6_f32).name("EMA 20"));
+            p.line(Line::new(series(&r.series.ema50)).color(ema50).width(1.6_f32).name("EMA 50"));
+            p.line(Line::new(series(&r.series.ema200)).color(ema200).width(1.8_f32).name("EMA 200"));
+            p.hline(HLine::new(sig.breakout_level).color(GREEN).width(1.4_f32).style(LineStyle::dashed_loose()).name(format!("Breakout {}", px(sig.breakout_level))));
+            p.hline(HLine::new(sig.breakdown_level).color(RED).width(1.4_f32).style(LineStyle::dashed_loose()).name(format!("Breakdown {}", px(sig.breakdown_level))));
+            if last.is_finite() {
+                let lc = if last >= first { GREEN } else { RED };
+                p.hline(HLine::new(last).color(lc.gamma_multiply(0.7)).width(1.0_f32).name(format!("Last {}", px(last))));
             }
             if let (Some(e), Some(st), Some(t)) = (sig.entry, sig.stop, sig.target) {
-                p.hline(HLine::new(e).color(Color32::WHITE).style(LineStyle::dashed_loose()).name(format!("Entry {e:.2}")));
+                let ec = if dark { Color32::from_rgb(230, 235, 245) } else { Color32::from_rgb(30, 36, 50) };
+                p.hline(HLine::new(e).color(ec).width(1.4_f32).style(LineStyle::dashed_loose()).name(format!("Entry {e:.2}")));
                 p.hline(HLine::new(st).color(RED).style(LineStyle::dashed_loose()).name(format!("Stop {st:.2}")));
                 p.hline(HLine::new(t).color(GREEN).style(LineStyle::dashed_loose()).name(format!("Target {t:.2}")));
             }
         });
     // RSI pane
+    let rsi_now = r.series.rsi.last().copied().unwrap_or(f64::NAN);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("RSI 14").weak());
+        let (c, w) = if !rsi_now.is_finite() { (NEUTRAL, "") } else if rsi_now >= 70.0 { (RED, "overbought") } else if rsi_now <= 30.0 { (GREEN, "oversold") } else { (NEUTRAL, "neutral") };
+        ui.label(RichText::new(px(rsi_now)).strong().color(c));
+        ui.label(RichText::new(w).color(c).small());
+    });
+    let band = if dark { Color32::from_rgba_premultiplied(16, 12, 26, 18) } else { Color32::from_rgba_unmultiplied(167, 128, 245, 26) };
+    let guide = if dark { Color32::from_gray(95) } else { Color32::from_gray(150) };
+    let span = bars.len() as f64 + 3.0;
     Plot::new("rsi")
-        .height(110.0)
+        .height(115.0)
         .include_y(0.0)
         .include_y(100.0)
         .show_x(false)
         .allow_drag(false)
         .allow_zoom(false)
+        .y_axis_position(egui_plot::HPlacement::Right)
+        .show_axes([false, true])
+        .show_grid(false)
         .show(ui, |p| {
-            p.line(Line::new(series(&r.series.rsi)).color(Color32::from_rgb(200, 200, 90)).name("RSI 14"));
-            p.hline(HLine::new(70.0).color(Color32::from_gray(90)).style(LineStyle::dotted_dense()));
-            p.hline(HLine::new(30.0).color(Color32::from_gray(90)).style(LineStyle::dotted_dense()));
+            p.polygon(Polygon::new(PlotPoints::from(vec![[-1.0, 30.0], [span, 30.0], [span, 70.0], [-1.0, 70.0]])).fill_color(band).stroke(egui::Stroke::NONE));
+            p.hline(HLine::new(70.0).color(RED.gamma_multiply(0.6)).style(LineStyle::dashed_dense()));
+            p.hline(HLine::new(50.0).color(guide).style(LineStyle::dotted_dense()));
+            p.hline(HLine::new(30.0).color(GREEN.gamma_multiply(0.6)).style(LineStyle::dashed_dense()));
+            p.line(Line::new(series(&r.series.rsi)).color(VIOLET).width(1.6_f32).name("RSI 14"));
         });
+    let _ = grid_alpha;
 }
 
 // ───────────────────────────── agent pool & learning ─────────────────────────────
@@ -2344,7 +3170,7 @@ fn vote_bar(ui: &mut egui::Ui, v: f64) {
         egui::Rect::from_min_max(egui::pos2(mid + w, rect.top()), egui::pos2(mid, rect.bottom()))
     };
     p.rect_filled(r, 2.0, if v >= 0.0 { GREEN } else { RED });
-    p.line_segment([egui::pos2(mid, rect.top()), egui::pos2(mid, rect.bottom())], egui::Stroke::new(1.0_f32, Color32::GRAY));
+    p.line_segment([egui::pos2(mid, rect.top()), egui::pos2(mid, rect.bottom())], egui::Stroke::new(1.0_f32, NEUTRAL));
 }
 
 impl App {
@@ -2445,7 +3271,7 @@ impl App {
                 ui.label(RichText::new("None yet. The pool only proposes when the agents agree and the Risk Manager finds nothing wrong, so quiet days are normal.").weak());
             }
             for e in &proposals {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
+                card(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         badge(ui, &e.side, if e.side == "LONG" { GREEN } else { RED });
                         if ui.link(RichText::new(&e.symbol).strong().size(16.0)).clicked() {
