@@ -1,0 +1,305 @@
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// Built-in profile that scans exactly the stocks you added ("My stocks").
+pub const MY_STOCKS: &str = "my_stocks";
+
+pub const EXAMPLE_CONFIG: &str = include_str!("../tvscan.example.toml");
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Config {
+    #[serde(default)]
+    pub general: General,
+    #[serde(default)]
+    pub browser: BrowserCfg,
+    #[serde(default)]
+    pub claude: ClaudeCfg,
+    #[serde(default)]
+    pub profiles: BTreeMap<String, Profile>,
+    #[serde(default)]
+    pub levels: Vec<Level>,
+    #[serde(default)]
+    pub ai: AiCfg,
+    #[serde(default)]
+    pub daily: DailyCfg,
+    #[serde(default)]
+    pub ibkr: crate::ibkr::IbkrCfg,
+    #[serde(default)]
+    pub pool: crate::pool::PoolCfg,
+    #[serde(default = "crate::feeds::default_sources")]
+    pub news_sources: Vec<crate::feeds::Source>,
+    /// "My stocks": tickers you typed in yourself. Scanned on the dashboard (profile
+    /// "my_stocks"), planned, included in movers, news and the agent pool.
+    #[serde(default)]
+    pub watchlist: Vec<String>,
+}
+
+impl Config {
+    /// My stocks plus the agent pool's own watchlist, without duplicates.
+    pub fn my_stocks(&self) -> Vec<String> {
+        let mut out: Vec<String> = vec![];
+        for t in self.watchlist.iter().chain(self.pool.watchlist.iter()) {
+            let b = crate::scanner::bare(t);
+            if !b.is_empty() && !out.iter().any(|o| crate::scanner::bare(o) == b) {
+                out.push(t.trim().to_ascii_uppercase());
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct AiCfg {
+    /// Claude model id
+    pub model: String,
+    /// low | medium | high | xhigh | max
+    pub effort: String,
+    /// Let Claude search the web for investor sentiment
+    pub web_search: bool,
+    /// Installed Claude skill added to the AI analyst's instructions ("" = none)
+    pub skill: String,
+    /// Background agent: watch the TradingView chart and signal on changes
+    pub auto_agent: bool,
+    /// How often the agent re-checks the chart symbol (minutes)
+    pub agent_interval_min: u64,
+    /// Also run a Claude analysis automatically when the agent sees a BUY/SELL signal
+    pub agent_uses_claude: bool,
+}
+
+impl Default for AiCfg {
+    fn default() -> Self {
+        Self {
+            model: crate::ai::DEFAULT_MODEL.into(),
+            effort: "medium".into(),
+            web_search: true,
+            skill: "tradingview-breakout-alerts".into(),
+            auto_agent: true,
+            agent_interval_min: 2,
+            agent_uses_claude: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct DailyCfg {
+    /// Run the "can move today" scan automatically every weekday
+    pub enabled: bool,
+    /// Time in New York (HH:MM)
+    pub time_et: String,
+    pub universe: Vec<String>,
+    pub max_results: usize,
+    /// Ask Claude for a morning brief after the scan
+    pub ai_brief: bool,
+}
+
+impl Default for DailyCfg {
+    fn default() -> Self {
+        Self { enabled: true, time_et: "08:45".into(), universe: vec!["sp500".into(), "ndx100".into()], max_results: 30, ai_brief: false }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct General {
+    pub default_profile: String,
+    pub refresh_secs: u64,
+    pub market_news: bool,
+    pub news_limit: usize,
+    pub news_lookback_min: i64,
+    pub news_top_symbols: usize,
+    pub notify: bool,
+    pub show_chart: bool,
+}
+
+impl Default for General {
+    fn default() -> Self {
+        Self {
+            default_profile: "most_active".into(),
+            refresh_secs: 30,
+            market_news: true,
+            news_limit: 8,
+            news_lookback_min: 120,
+            news_top_symbols: 10,
+            notify: true,
+            show_chart: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct BrowserCfg {
+    pub auto_open: bool,
+    pub browser: String,
+    pub chart_url: String,
+    pub read_js: bool,
+}
+
+impl Default for BrowserCfg {
+    fn default() -> Self {
+        Self {
+            auto_open: true,
+            browser: "auto".into(),
+            chart_url: "https://www.tradingview.com/chart/".into(),
+            read_js: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ClaudeCfg {
+    pub bin: String,
+    pub skill_dirs: Vec<String>,
+    pub default_skill: String,
+    pub extra_args: Vec<String>,
+    pub prompt_template: String,
+}
+
+impl Default for ClaudeCfg {
+    fn default() -> Self {
+        Self {
+            bin: String::new(),
+            skill_dirs: vec![],
+            default_skill: "tradingview-breakout-alerts".into(),
+            extra_args: vec![],
+            prompt_template: "Use the skill provided in your system prompt to analyse {symbol}.\n\
+                Live scanner snapshot and headlines:\n{context}\n\
+                Give a concise, actionable read: trend, key levels, catalysts, invalidation."
+                .into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct Profile {
+    pub description: String,
+    pub universe: Vec<String>,
+    pub symbols: Vec<String>,
+    pub min_price: Option<f64>,
+    pub max_price: Option<f64>,
+    pub min_volume: Option<f64>,
+    pub min_avg_volume: Option<f64>,
+    pub min_rel_volume: Option<f64>,
+    pub min_change_pct: Option<f64>,
+    pub max_change_pct: Option<f64>,
+    pub min_abs_change_pct: Option<f64>,
+    pub min_gap_pct: Option<f64>,
+    pub max_gap_pct: Option<f64>,
+    pub min_premarket_change_pct: Option<f64>,
+    pub max_premarket_change_pct: Option<f64>,
+    pub min_market_cap_b: Option<f64>,
+    pub max_market_cap_b: Option<f64>,
+    pub min_pe: Option<f64>,
+    pub max_pe: Option<f64>,
+    pub min_rsi: Option<f64>,
+    pub max_rsi: Option<f64>,
+    pub above_sma50: Option<bool>,
+    pub above_sma200: Option<bool>,
+    pub above_ema20: Option<bool>,
+    pub within_pct_of_52w_high: Option<f64>,
+    pub within_pct_of_52w_low: Option<f64>,
+    pub earnings_within_days: Option<u32>,
+    pub min_rating: Option<f64>,
+    pub max_rating: Option<f64>,
+    pub sectors: Vec<String>,
+    pub exclude: Vec<String>,
+    pub sort_by: Option<String>,
+    pub sort_desc: Option<bool>,
+    pub limit: Option<usize>,
+    pub extra_filters: Vec<RawFilter>,
+    pub extra_columns: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RawFilter {
+    pub left: String,
+    pub operation: String,
+    pub right: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Level {
+    pub symbol: String,
+    pub above: Option<f64>,
+    pub below: Option<f64>,
+    #[serde(default)]
+    pub note: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        toml::from_str(EXAMPLE_CONFIG).expect("built-in config is valid")
+    }
+}
+
+impl Config {
+    /// Save to ~/.config/tvscan/config.toml (used by the desktop app's Settings).
+    pub fn save_user(&self) -> Result<PathBuf> {
+        let p = Self::user_path().context("no home directory")?;
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        std::fs::write(&p, toml::to_string_pretty(self)?)?;
+        Ok(p)
+    }
+
+    /// ~/.config/tvscan (models, journal, agent weights live here too).
+    pub fn data_dir() -> Option<PathBuf> {
+        dirs::home_dir().map(|h| h.join(".config").join("tvscan"))
+    }
+
+    pub fn user_path() -> Option<PathBuf> {
+        dirs::home_dir().map(|h| h.join(".config").join("tvscan").join("config.toml"))
+    }
+
+    /// Load config: explicit path > ./tvscan.toml > ~/.config/tvscan/config.toml > built-in.
+    pub fn load(explicit: Option<&Path>) -> Result<(Self, String)> {
+        if let Some(p) = explicit {
+            return Ok((Self::from_file(p)?, p.display().to_string()));
+        }
+        let local = PathBuf::from("tvscan.toml");
+        if local.exists() {
+            return Ok((Self::from_file(&local)?, local.display().to_string()));
+        }
+        if let Some(user) = Self::user_path() {
+            if user.exists() {
+                return Ok((Self::from_file(&user)?, user.display().to_string()));
+            }
+        }
+        let cfg: Config = toml::from_str(EXAMPLE_CONFIG).context("built-in config is invalid")?;
+        Ok((cfg, "built-in defaults".into()))
+    }
+
+    fn from_file(p: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
+        toml::from_str(&text).with_context(|| format!("parsing {}", p.display()))
+    }
+
+    pub fn profile(&self, name: Option<&str>) -> Result<(String, Profile)> {
+        let name = name.unwrap_or(&self.general.default_profile).to_string();
+        if name == MY_STOCKS && !self.profiles.contains_key(MY_STOCKS) {
+            let syms = self.my_stocks();
+            if syms.is_empty() {
+                bail!("My stocks is empty: add tickers on the dashboard, with `tvscan stocks add AAPL MSFT`, or as watchlist = [\"AAPL\"] in the config");
+            }
+            let limit = Some(syms.len().max(1));
+            return Ok((
+                name,
+                Profile { description: "Stocks you added yourself".into(), universe: vec!["custom".into()], symbols: syms, sort_by: Some("change".into()), sort_desc: Some(true), limit, ..Default::default() },
+            ));
+        }
+        match self.profiles.get(&name) {
+            Some(p) => Ok((name, p.clone())),
+            None => {
+                let names: Vec<_> = self.profiles.keys().cloned().collect();
+                bail!("profile '{name}' not found. Available: {}", names.join(", "))
+            }
+        }
+    }
+}

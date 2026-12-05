@@ -1,0 +1,187 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# tvscan configuration
+#
+# tvscan looks for its config in this order:
+#   1. --config <path>
+#   2. ./tvscan.toml
+#   3. ~/.config/tvscan/config.toml
+#   4. built-in defaults (this file)
+#
+# Create your own copy with:  tvscan init
+# ─────────────────────────────────────────────────────────────────────────────
+
+[general]
+default_profile = "most_active"   # profile used when --profile is not given
+refresh_secs    = 30              # watch-mode refresh interval
+market_news     = true            # show market-wide headlines in watch mode
+news_limit      = 8               # how many headlines to show
+news_lookback_min = 120           # a stock counts as "in the news" if a headline is newer than this
+news_top_symbols = 10             # also pull headlines for the top N scan results each refresh
+notify          = true            # macOS notification + terminal bell on alerts
+show_chart      = true            # read the open TradingView chart each refresh in watch mode
+watchlist       = []              # My stocks, e.g. ["AAPL", "NVDA", "MSFT"]; also: tvscan stocks add AAPL
+
+[browser]
+auto_open = true                  # open TradingView if no chart tab is found
+# "auto" = first running browser that has a TradingView tab, else the default browser.
+# Or one of: "Google Chrome", "Brave Browser", "Microsoft Edge", "Arc", "Safari"
+browser   = "auto"
+chart_url = "https://www.tradingview.com/chart/"
+# Read the chart legend (OHLC / indicator values) with JavaScript.
+# Chrome/Brave/Edge: View > Developer > "Allow JavaScript from Apple Events" must be ticked.
+read_js   = false
+
+[claude]
+# Path to the Claude Code CLI. Empty = auto-detect (PATH, ~/.claude/local, Claude desktop app).
+bin = ""
+# Extra folders that contain skills (each skill is a folder with a SKILL.md).
+# ~/.claude/skills, ~/.claude/plugins and the Claude desktop app's plugin folders are always searched.
+skill_dirs = []
+default_skill = "tradingview-breakout-alerts"
+# Extra CLI args passed to `claude`, e.g. ["--model", "claude-opus-5-5"]
+extra_args = []
+# {symbol} and {context} are replaced. {context} = live scanner snapshot + headlines as JSON.
+prompt_template = """
+Use the skill provided in your system prompt to analyse {symbol}.
+Here is a live snapshot from my scanner (TradingView data) and the latest headlines:
+{context}
+Give me a concise, actionable read: trend, key levels, catalysts, and what would invalidate the idea.
+"""
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Scan profiles. Every field is optional. Run one with:  tvscan scan -p <name>
+#
+#   universe          ["sp500", "ndx100", "dow30", "all", "custom"]  (union of the lists)
+#   symbols           tickers used when universe contains "custom", e.g. ["AAPL", "NVDA"]
+#   min_price / max_price
+#   min_volume        today's volume
+#   min_avg_volume    10-day average volume
+#   min_rel_volume    relative volume vs 10-day average (1.5 = 150%)
+#   min_change_pct / max_change_pct      today's % change
+#   min_abs_change_pct                   |% change| >= this (big movers either way)
+#   min_gap_pct / max_gap_pct            opening gap %
+#   min_premarket_change_pct / max_premarket_change_pct
+#   min_market_cap_b / max_market_cap_b  in billions USD
+#   min_pe / max_pe
+#   min_rsi / max_rsi                    RSI(14), daily
+#   above_sma50 / above_sma200 / above_ema20   true = price above, false = below
+#   within_pct_of_52w_high               e.g. 5 = within 5% of the 52-week high
+#   within_pct_of_52w_low
+#   earnings_within_days                 next earnings date within N days
+#   min_rating / max_rating              TradingView technical rating, -1 (strong sell) .. 1 (strong buy)
+#   sectors           only these sectors (TradingView names, e.g. "Electronic Technology")
+#   exclude           tickers to drop
+#   sort_by           volume | change | abs_change | rel_volume | gap | market_cap | rsi | price | earnings | rating
+#                     or any TradingView scanner field name
+#   sort_desc         true / false
+#   limit             rows to show
+#   extra_filters     raw TradingView scanner filters, for anything not covered above:
+#                     { left = "<field>", operation = "greater|less|egreater|eless|equal|nequal|in_range|not_in_range|crosses_above|crosses_below", right = <value | "<other field>"> }
+#   extra_columns     extra TradingView fields shown at the end of the table
+# ─────────────────────────────────────────────────────────────────────────────
+
+[profiles.most_active]
+description    = "Most active S&P 500 + NASDAQ-100 names by volume"
+universe       = ["sp500", "ndx100"]
+min_price      = 5
+min_volume     = 2_000_000
+sort_by        = "volume"
+limit          = 25
+
+[profiles.movers]
+description        = "Biggest % movers (up or down) with real volume"
+universe           = ["sp500", "ndx100"]
+min_abs_change_pct = 2.5
+min_rel_volume     = 1.2
+sort_by            = "abs_change"
+limit              = 25
+
+[profiles.gappers]
+description  = "Gapping up on heavy relative volume"
+universe     = ["sp500", "ndx100"]
+min_gap_pct  = 2
+min_rel_volume = 1.5
+sort_by      = "gap"
+limit        = 20
+
+[profiles.breakout]
+description            = "Uptrend stocks pressing the 52-week high"
+universe               = ["sp500", "ndx100"]
+min_price              = 20
+above_sma50            = true
+above_sma200           = true
+within_pct_of_52w_high = 3
+min_rel_volume         = 1.0
+min_rsi                = 55
+max_rsi                = 80
+sort_by                = "rel_volume"
+limit                  = 20
+
+[profiles.oversold]
+description  = "Oversold large caps above the 200-day (bounce candidates)"
+universe     = ["sp500", "ndx100"]
+max_rsi      = 32
+above_sma200 = true
+min_market_cap_b = 20
+sort_by      = "rsi"
+sort_desc    = false
+limit        = 20
+
+[profiles.earnings]
+description          = "Reporting earnings in the next 7 days"
+universe             = ["sp500", "ndx100"]
+earnings_within_days = 7
+sort_by              = "earnings"
+sort_desc            = false
+limit                = 40
+
+[profiles.my_watchlist]
+description = "My own tickers"
+universe    = ["custom"]
+symbols     = ["AAPL", "MSFT", "NVDA", "TSLA", "AMZN", "META", "GOOGL", "AMD"]
+sort_by     = "change"
+limit       = 50
+# Example of a raw TradingView filter: only names whose close is above VWAP
+# extra_filters = [{ left = "close", operation = "greater", right = "VWAP" }]
+extra_columns = ["VWAP", "ATR"]
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Price levels. Watch mode alerts (once) when a level is crossed.
+# ─────────────────────────────────────────────────────────────────────────────
+# [[levels]]
+# symbol = "NVDA"
+# above  = 160.0
+# note   = "Breakout over resistance"
+#
+# [[levels]]
+# symbol = "TSLA"
+# below  = 400.0
+# note   = "Lost support"
+
+# ── Multi-agent pool (desktop app "Agents" tab, `tvscan pool`) ──────────────
+# Scout → Technician + Quant (ML) + News Analyst vote → Risk Manager → proposal.
+# The Learner grades every call after 10 trading days, re-weights the voting
+# agents by their track record and retrains the ML model. Nothing is traded
+# automatically: proposals go to the Trade tab for you to review.
+[pool]
+enabled = true
+workers = 6            # shared worker slots (minimum 5)
+interval_min = 15      # minutes between cycles
+max_candidates = 12
+threshold = 0.30       # combined confidence needed for a proposal (0..1)
+account_size = 25000   # for position sizing
+risk_pct = 0.5         # % of account risked per trade (stop = 1 ATR)
+max_position_pct = 20
+max_open = 5
+use_claude = false     # Claude "Strategist" writes a thesis per proposal (API credits)
+retrain_days = 7
+train_symbols = 150
+watchlist = []         # e.g. ["NVDA", "AAPL"]
+
+# ── Interactive Brokers (Trade tab) ─────────────────────────────────────────
+[ibkr]
+mode = "tws"              # "tws" = IB Gateway / TWS socket API, "web" = Client Portal Gateway
+tws_host = "127.0.0.1"
+tws_port = 4002           # 4001 Gateway live, 4002 Gateway paper, 7496 TWS live, 7497 TWS paper (auto-detected)
+tws_client_id = 77        # must differ from other programs on the same gateway
+url = "https://localhost:5000/v1/api"   # Client Portal Gateway, for mode = "web"

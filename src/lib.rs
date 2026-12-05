@@ -1,0 +1,22 @@
+//! tvscan core library: shared by the `tvscan` CLI and the `tvscan-app` desktop app.
+pub mod ai;
+pub mod backtest;
+pub mod bars;
+pub mod browser;
+pub mod config;
+pub mod display;
+pub mod feeds;
+pub mod ibkr;
+pub mod indicators;
+pub mod ml;
+pub mod movers;
+pub mod research;
+pub mod news;
+pub mod patterns;
+pub mod plan;
+pub mod pool;
+pub mod scanner;
+pub mod tws;
+pub mod sentiment;
+pub mod signals;
+pub mod skills;

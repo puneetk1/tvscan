@@ -1,0 +1,1044 @@
+use tvscan::{ai, bars, browser, config, display, ml, movers, news, pool, research, scanner, signals, skills};
+
+use anyhow::{bail, Context, Result};
+use clap::{Args, Parser, Subcommand};
+use colored::Colorize;
+use config::{Config, Profile};
+use scanner::{Row, Scanner};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+#[derive(Parser)]
+#[command(name = "tvscan", version, about = "TradingView chart reader + S&P 500 / NASDAQ-100 scanner with Claude skills")]
+struct Cli {
+    /// Path to a config file (default: ./tvscan.toml, then ~/.config/tvscan/config.toml)
+    #[arg(short, long, global = true)]
+    config: Option<PathBuf>,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Write a starter config file you can edit
+    Init {
+        /// Write to ~/.config/tvscan/config.toml instead of ./tvscan.toml
+        #[arg(long)]
+        global: bool,
+        /// Overwrite an existing file
+        #[arg(long)]
+        force: bool,
+    },
+    /// Run a scan once and print the results
+    Scan {
+        #[command(flatten)]
+        o: Overrides,
+        /// Print JSON instead of a table
+        #[arg(long)]
+        json: bool,
+        /// Save results to a .csv or .json file
+        #[arg(long)]
+        export: Option<PathBuf>,
+    },
+    /// Live dashboard: chart + scan + news + level alerts, refreshed continuously
+    Watch {
+        #[command(flatten)]
+        o: Overrides,
+        /// Refresh interval in seconds (overrides config)
+        #[arg(short, long)]
+        interval: Option<u64>,
+        /// Don't read the TradingView chart
+        #[arg(long)]
+        no_chart: bool,
+        /// Don't show market news
+        #[arg(long)]
+        no_news: bool,
+        /// Load the #1 result into the TradingView chart on every refresh
+        #[arg(long)]
+        follow: bool,
+        /// Append each refresh's results to a .csv or .json file
+        #[arg(long)]
+        export: Option<PathBuf>,
+    },
+    /// Read the TradingView chart open in your browser (opens it if needed)
+    Chart {
+        /// Switch the chart to this symbol (e.g. NVDA or NASDAQ:NVDA)
+        #[arg(long)]
+        set: Option<String>,
+        /// Keep reading the chart every N seconds
+        #[arg(long)]
+        watch: Option<u64>,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show market headlines, or headlines for one symbol
+    News {
+        /// Symbol, e.g. AAPL or NASDAQ:AAPL
+        symbol: Option<String>,
+        #[arg(short = 'n', long, default_value_t = 15)]
+        limit: usize,
+        /// Show article links
+        #[arg(long)]
+        links: bool,
+    },
+    /// List scan profiles from the config
+    Profiles,
+    /// List Claude skills installed on this computer
+    Skills {
+        /// Only skills whose name/description contains this text
+        filter: Option<String>,
+    },
+    /// Breakout signal for one stock: indicators, levels, BUY/SELL/WATCH/AVOID
+    Signal {
+        /// Symbol, or "chart" for whatever the TradingView chart shows
+        #[arg(default_value = "chart")]
+        symbol: String,
+        /// Timeframe: 1D, 1H, 15m, 5m
+        #[arg(short, long, default_value = "1D")]
+        tf: String,
+        /// Print a Pine Script you can paste into TradingView
+        #[arg(long)]
+        pine: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stocks that can move today: earnings, deals, news, unusual activity, investor mood
+    Movers {
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+        /// Also ask Claude for a morning brief
+        #[arg(long)]
+        ai: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// AI analysis of a stock with Claude (signal + news + analysts + web search + a skill)
+    Analyze {
+        /// Symbol to analyse, or "chart" for whatever the TradingView chart shows
+        #[arg(default_value = "chart")]
+        symbol: String,
+        /// Skill name (default from config), e.g. trader-news, tradingview-breakout-alerts
+        #[arg(short, long)]
+        skill: Option<String>,
+        /// Extra instructions added to the prompt
+        #[arg(short, long)]
+        ask: Option<String>,
+        /// Show the command and prompt without running Claude
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Train the Quant agent's ML model (random forest, walk-forward validated)
+    Train {
+        /// How many liquid S&P 500 / NASDAQ-100 stocks to learn from (default from config)
+        #[arg(short = 'n', long)]
+        symbols: Option<usize>,
+    },
+    /// Show the saved model's out-of-sample results and backtest
+    Backtest,
+    /// Run the multi-agent pool: Scout, Technician, Quant, News Analyst, Risk Manager, Learner
+    Pool {
+        /// Keep running every [pool] interval_min minutes
+        #[arg(long)]
+        watch: bool,
+        /// Also show candidates that were not proposed, with the reasons
+        #[arg(short, long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Learner: grade past calls, re-weight agents, show the track record
+    Learn {
+        /// Also retrain the ML model now
+        #[arg(long)]
+        retrain: bool,
+    },
+    /// Manage "My stocks", the tickers you add yourself (scan them with `-p my_stocks`)
+    Stocks {
+        #[command(subcommand)]
+        action: Option<StocksCmd>,
+    },
+    /// Trade plan per stock: ENTER, UPCOMING, WAIT, STAY AWAY or EXIT, with entry/stop/target
+    Plan {
+        /// Tickers (default: My stocks)
+        symbols: Vec<String>,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum StocksCmd {
+    /// List My stocks
+    List,
+    /// Add tickers, e.g. `tvscan stocks add AAPL MSFT NVDA`
+    Add { symbols: Vec<String> },
+    /// Remove tickers
+    Remove { symbols: Vec<String> },
+    /// Remove all
+    Clear,
+}
+
+/// Quick command-line tweaks on top of a profile.
+#[derive(Args, Clone, Default)]
+struct Overrides {
+    /// Profile name from the config
+    #[arg(short, long)]
+    profile: Option<String>,
+    /// Comma list: sp500,ndx100,dow30,all
+    #[arg(long, value_delimiter = ',')]
+    universe: Option<Vec<String>>,
+    /// Comma list of tickers to scan instead of an index
+    #[arg(long, value_delimiter = ',')]
+    symbols: Option<Vec<String>>,
+    #[arg(long)]
+    min_price: Option<f64>,
+    #[arg(long)]
+    max_price: Option<f64>,
+    #[arg(long)]
+    min_volume: Option<f64>,
+    #[arg(long)]
+    min_rel_volume: Option<f64>,
+    /// Minimum % change today (negative allowed)
+    #[arg(long, allow_hyphen_values = true)]
+    min_change: Option<f64>,
+    #[arg(long, allow_hyphen_values = true)]
+    max_change: Option<f64>,
+    #[arg(long)]
+    min_gap: Option<f64>,
+    #[arg(long)]
+    min_rsi: Option<f64>,
+    #[arg(long)]
+    max_rsi: Option<f64>,
+    /// Minimum market cap in billions
+    #[arg(long)]
+    min_mcap: Option<f64>,
+    /// Earnings within N days
+    #[arg(long)]
+    earnings_days: Option<u32>,
+    /// Within N% of the 52-week high
+    #[arg(long)]
+    near_high: Option<f64>,
+    /// Sort: volume|change|abs_change|rel_volume|gap|market_cap|rsi|price|earnings|rating
+    #[arg(long)]
+    sort: Option<String>,
+    /// Sort ascending
+    #[arg(long)]
+    asc: bool,
+    #[arg(short = 'l', long)]
+    limit: Option<usize>,
+}
+
+impl Overrides {
+    fn apply(&self, cfg: &Config) -> Result<(String, Profile)> {
+        let (name, mut p) = cfg.profile(self.profile.as_deref())?;
+        if let Some(u) = &self.universe {
+            p.universe = u.clone();
+        }
+        if let Some(s) = &self.symbols {
+            p.symbols = s.clone();
+            p.universe = vec!["custom".into()];
+        }
+        macro_rules! set {
+            ($($f:ident => $t:ident),*) => { $( if self.$f.is_some() { p.$t = self.$f; } )* };
+        }
+        set!(min_price => min_price, max_price => max_price, min_volume => min_volume,
+             min_rel_volume => min_rel_volume, min_change => min_change_pct, max_change => max_change_pct,
+             min_gap => min_gap_pct, min_rsi => min_rsi, max_rsi => max_rsi, min_mcap => min_market_cap_b,
+             near_high => within_pct_of_52w_high, limit => limit);
+        if self.earnings_days.is_some() {
+            p.earnings_within_days = self.earnings_days;
+        }
+        if let Some(s) = &self.sort {
+            p.sort_by = Some(s.clone());
+        }
+        if self.asc {
+            p.sort_desc = Some(false);
+        }
+        Ok((name, p))
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    if let Err(e) = run().await {
+        eprintln!("{} {e:#}", "error:".red().bold());
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<()> {
+    let cli = Cli::parse();
+    if let Cmd::Init { global, force } = &cli.cmd {
+        return init(*global, *force);
+    }
+    let (cfg, source) = Config::load(cli.config.as_deref())?;
+
+    match cli.cmd {
+        Cmd::Init { .. } => unreachable!(),
+        Cmd::Profiles => {
+            println!("{} {}\n", "config:".dimmed(), source);
+            for (n, p) in &cfg.profiles {
+                let mark = if *n == cfg.general.default_profile { "*" } else { " " };
+                println!("{mark} {:<16} {}", n.bold(), p.description);
+            }
+        }
+        Cmd::Scan { o, json, export } => {
+            let (name, p) = o.apply(&cfg)?;
+            let sc = Scanner::new()?;
+            let t0 = Instant::now();
+            let (matched, rows) = sc.scan(&p).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else {
+                println!(
+                    "{} {}  {} matches, showing {}  ({} ms)",
+                    "scan".bold(),
+                    name.cyan(),
+                    matched,
+                    rows.len(),
+                    t0.elapsed().as_millis()
+                );
+                println!("{}", display::rows_table(&rows, None));
+            }
+            if let Some(path) = export {
+                export_rows(&path, &rows, false)?;
+                eprintln!("saved {}", path.display());
+            }
+        }
+        Cmd::Watch { o, interval, no_chart, no_news, follow, export } => {
+            watch(&cfg, o, interval, no_chart, no_news, follow, export).await?;
+        }
+        Cmd::Chart { set, watch, json } => chart_cmd(&cfg, set, watch, json).await?,
+        Cmd::News { symbol, limit, links } => {
+            let sc = Scanner::new()?;
+            let items = match &symbol {
+                Some(s) => news::symbol(sc.http(), &resolve_ticker(&sc, s).await).await?,
+                None => news::market(sc.http()).await?,
+            };
+            if items.is_empty() {
+                println!("no headlines");
+            }
+            display::print_news(&items, limit, links);
+        }
+        Cmd::Skills { filter } => {
+            let all = skills::discover(&cfg.claude);
+            let f = filter.map(|s| s.to_lowercase());
+            let mut n = 0;
+            for s in all.iter().filter(|s| {
+                f.as_ref().map(|f| s.name.to_lowercase().contains(f) || s.description.to_lowercase().contains(f)).unwrap_or(true)
+            }) {
+                n += 1;
+                println!("{}  {}", s.name.bold().cyan(), display::truncate(&s.description, 110));
+                println!("    {}", s.path.display().to_string().dimmed());
+            }
+            println!(
+                "\n{n} skills. Claude CLI: {}",
+                skills::claude_bin(&cfg.claude).map(|p| p.display().to_string()).unwrap_or_else(|| "NOT FOUND".red().to_string())
+            );
+        }
+        Cmd::Analyze { symbol, skill, ask, dry_run } => analyze(&cfg, &symbol, skill, ask, dry_run).await?,
+        Cmd::Signal { symbol, tf, pine, json } => signal_cmd(&cfg, &symbol, &tf, pine, json).await?,
+        Cmd::Movers { limit, ai, json } => movers_cmd(&cfg, limit, ai, json).await?,
+        Cmd::Train { symbols } => train_cmd(&cfg, symbols).await?,
+        Cmd::Backtest => match ml::Model::load() {
+            Some(m) => print_report(&m.report),
+            None => bail!("no model yet: run `tvscan train` first"),
+        },
+        Cmd::Pool { watch, all, json } => pool_cmd(&cfg, watch, all, json).await?,
+        Cmd::Learn { retrain } => learn_cmd(&cfg, retrain).await?,
+        Cmd::Stocks { action } => stocks_cmd(cfg, &source, action.unwrap_or(StocksCmd::List))?,
+        Cmd::Plan { symbols, json } => plan_cmd(&cfg, symbols, json).await?,
+    }
+    Ok(())
+}
+
+fn stocks_cmd(mut cfg: Config, source: &str, action: StocksCmd) -> Result<()> {
+    let before = cfg.watchlist.clone();
+    match action {
+        StocksCmd::List => {}
+        StocksCmd::Add { symbols } => {
+            for t in tvscan::plan::parse_list(&symbols.join(" ")) {
+                if !cfg.watchlist.iter().any(|w| scanner::bare(w) == scanner::bare(&t)) {
+                    cfg.watchlist.push(t);
+                }
+            }
+        }
+        StocksCmd::Remove { symbols } => {
+            let gone: Vec<String> = tvscan::plan::parse_list(&symbols.join(" ")).iter().map(|t| scanner::bare(t)).collect();
+            cfg.watchlist.retain(|w| !gone.contains(&scanner::bare(w)));
+        }
+        StocksCmd::Clear => cfg.watchlist.clear(),
+    }
+    if cfg.watchlist != before {
+        let path = if std::path::Path::new(source).is_file() { PathBuf::from(source) } else { Config::user_path().context("no home directory")? };
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        std::fs::write(&path, toml::to_string_pretty(&cfg)?)?;
+        eprintln!("{} {}", "saved".dimmed(), path.display());
+    }
+    let list = cfg.my_stocks();
+    if list.is_empty() {
+        println!("My stocks is empty. Add some: tvscan stocks add AAPL MSFT NVDA");
+    } else {
+        println!("My stocks ({}): {}", list.len(), list.join(", "));
+        println!("{}", "Scan them: tvscan scan -p my_stocks · plans: tvscan plan".dimmed());
+    }
+    Ok(())
+}
+
+async fn plan_cmd(cfg: &Config, symbols: Vec<String>, json: bool) -> Result<()> {
+    use tvscan::plan::Stance;
+    let list = if symbols.is_empty() { cfg.my_stocks() } else { tvscan::plan::parse_list(&symbols.join(" ")) };
+    if list.is_empty() {
+        bail!("no symbols: pass some (tvscan plan AAPL MSFT) or add My stocks (tvscan stocks add AAPL)");
+    }
+    let sc = Scanner::new()?;
+    let quotes = sc.quotes(&list).await.unwrap_or_default();
+    let earnings: HashMap<String, i64> = quotes.iter().filter_map(|r| r.earnings_ts.map(|e| (scanner::bare(&r.ticker), e))).collect();
+    let tickers: Vec<String> = list
+        .iter()
+        .map(|t| quotes.iter().find(|r| scanner::bare(&r.ticker) == scanner::bare(t)).map(|r| r.ticker.clone()).unwrap_or_else(|| t.clone()))
+        .collect();
+    let (plans, errors) = tvscan::plan::for_tickers(&sc, &tickers, &earnings).await;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&plans)?);
+        return Ok(());
+    }
+    for p in &plans {
+        let tag = format!("{:<9}", p.stance.label());
+        let tag = match p.stance {
+            Stance::Enter => tag.green().bold(),
+            Stance::Upcoming => tag.cyan().bold(),
+            Stance::Exit => tag.red().bold(),
+            Stance::StayAway => tag.yellow().bold(),
+            Stance::Wait => tag.dimmed(),
+        };
+        println!("{tag} {:<7} {:>9.2}  {}", p.symbol.bold(), p.close, p.headline);
+        let mut levels = vec![];
+        if let (Some(e), Some(s), Some(t)) = (p.entry, p.stop, p.target) {
+            levels.push(format!("entry {e:.2} · stop {s:.2} · target {t:.2}"));
+        }
+        if let Some(d) = p.to_trigger_pct {
+            if p.stance != Stance::Enter {
+                levels.push(if p.stance == Stance::StayAway { format!("needs {:+.1}% to reclaim", d) } else { format!("trigger {:+.1}% away", d) });
+            }
+        }
+        levels.push(format!("holders exit below {:.2}", p.exit_below));
+        if let Some(d) = p.earnings_days {
+            levels.push(format!("earnings in {d:.0}d"));
+        }
+        println!("{:>18} {}", "", levels.join(" · ").dimmed());
+    }
+    for (t, e) in errors {
+        eprintln!("{} {t}: {e}", "skipped".yellow());
+    }
+    eprintln!("{}", "Plans use daily bars and the rule-based signal engine. Not investment advice; you place every trade.".dimmed());
+    Ok(())
+}
+
+fn init(global: bool, force: bool) -> Result<()> {
+    let path = if global { Config::user_path().context("no home dir")? } else { PathBuf::from("tvscan.toml") };
+    if path.exists() && !force {
+        bail!("{} already exists (use --force to overwrite)", path.display());
+    }
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(dir)?;
+        }
+    }
+    std::fs::write(&path, config::EXAMPLE_CONFIG)?;
+    println!("wrote {} — edit it to customise profiles, levels and Claude settings", path.display());
+    Ok(())
+}
+
+/// Bare "AAPL" -> "NASDAQ:AAPL" using the scanner; falls back to input.
+async fn resolve_ticker(sc: &Scanner, s: &str) -> String {
+    match sc.resolve(s).await {
+        Ok(h) => h.ticker,
+        Err(_) => s.to_uppercase(),
+    }
+}
+
+async fn read_chart_blocking(cfg: &Config) -> Option<browser::ChartInfo> {
+    let bc = cfg.browser.clone();
+    tokio::task::spawn_blocking(move || browser::find_chart_tab().map(|t| browser::read_chart(&bc, t)))
+        .await
+        .ok()
+        .flatten()
+}
+
+async fn chart_cmd(cfg: &Config, set: Option<String>, every: Option<u64>, json: bool) -> Result<()> {
+    let sc = Scanner::new()?;
+    let tab = browser::ensure_chart(&cfg.browser).await?;
+    if let Some(sym) = set {
+        let t = resolve_ticker(&sc, &sym).await;
+        browser::set_symbol(&cfg.browser, &tab, &t)?;
+        println!("chart -> {t}");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+    let mut last = String::new();
+    loop {
+        let Some(info) = read_chart_blocking(cfg).await else {
+            println!("chart tab closed");
+            return Ok(());
+        };
+        let key = format!("{:?}{:?}", info.symbol, info.price);
+        if key != last {
+            last = key;
+            let snap = match &info.symbol {
+                Some(s) => sc.quotes(&[s.clone()]).await.ok().and_then(|v| v.into_iter().next()),
+                None => None,
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "chart": info, "snapshot": snap }))?);
+            } else {
+                display::print_chart(&info, snap.as_ref());
+                if every.is_none() {
+                    if let Some(r) = &snap {
+                        let items = news::symbol(sc.http(), &r.ticker).await.unwrap_or_default();
+                        if !items.is_empty() {
+                            println!("\n{}", "Latest headlines".bold());
+                            display::print_news(&items, 6, false);
+                        }
+                    }
+                }
+            }
+        }
+        match every {
+            Some(s) => tokio::time::sleep(Duration::from_secs(s.max(1))).await,
+            None => return Ok(()),
+        }
+    }
+}
+
+fn notify(enabled: bool, msg: &str) {
+    if !enabled {
+        return;
+    }
+    print!("\x07");
+    let m = msg.replace('\\', "").replace('"', "'");
+    let _ = std::process::Command::new("osascript")
+        .arg("-e")
+        .arg(format!(r#"display notification "{m}" with title "tvscan""#))
+        .spawn();
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn watch(
+    cfg: &Config,
+    o: Overrides,
+    interval: Option<u64>,
+    no_chart: bool,
+    no_news: bool,
+    follow: bool,
+    export: Option<PathBuf>,
+) -> Result<()> {
+    let (pname, profile) = o.apply(cfg)?;
+    let sc = Scanner::new()?;
+    let every = Duration::from_secs(interval.unwrap_or(cfg.general.refresh_secs).max(5));
+    let show_chart = cfg.general.show_chart && !no_chart;
+    let show_news = cfg.general.market_news && !no_news;
+
+    if show_chart {
+        if let Err(e) = browser::ensure_chart(&cfg.browser).await {
+            eprintln!("{} {e}", "chart:".yellow());
+        }
+    }
+
+    let level_syms: Vec<String> = cfg.levels.iter().map(|l| l.symbol.to_uppercase()).collect();
+    let mut prev: Option<HashSet<String>> = None;
+    let mut level_hit: HashMap<usize, bool> = HashMap::new();
+    let mut seen_news: HashSet<String> = HashSet::new();
+    let mut first = true;
+    let mut alerts_log: Vec<String> = Vec::new();
+    let mut last_follow = String::new();
+
+    loop {
+        let t0 = Instant::now();
+        let scan_f = sc.scan(&profile);
+        let news_f = async { if show_news { news::market(sc.http()).await.unwrap_or_default() } else { vec![] } };
+        let lvl_f = async {
+            if level_syms.is_empty() { vec![] } else { sc.quotes(&level_syms).await.unwrap_or_default() }
+        };
+        let chart_f = async { if show_chart { read_chart_blocking(cfg).await } else { None } };
+        let (scan_r, mut news_items, lvl_rows, chart) = tokio::join!(scan_f, news_f, lvl_f, chart_f);
+        // Headlines for the top results (the "news moving the most active names" feed).
+        if show_news && cfg.general.news_top_symbols > 0 {
+            if let Ok((_, rows)) = &scan_r {
+                let top: Vec<String> = rows.iter().take(cfg.general.news_top_symbols).map(|r| r.ticker.clone()).collect();
+                let extra = news::for_symbols(sc.http(), &top).await;
+                let ids: HashSet<String> = news_items.iter().map(|n| n.id.clone()).collect();
+                news_items.extend(extra.into_iter().filter(|n| !ids.contains(&n.id)));
+                news_items.sort_by(|a, b| b.published.cmp(&a.published));
+            }
+        }
+        let elapsed = t0.elapsed();
+
+        let now = chrono::Local::now();
+        let mut fresh_alerts: Vec<String> = Vec::new();
+
+        let (matched, rows) = match scan_r {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("{} {e:#} — retrying", "scan failed:".red());
+                tokio::select! { _ = tokio::time::sleep(every) => continue, _ = tokio::signal::ctrl_c() => break }
+            }
+        };
+        let current: HashSet<String> = rows.iter().map(|r| r.ticker.clone()).collect();
+        let new: HashSet<String> = match &prev {
+            Some(p) => current.difference(p).cloned().collect(),
+            None => HashSet::new(),
+        };
+        for t in &new {
+            if let Some(r) = rows.iter().find(|r| &r.ticker == t) {
+                fresh_alerts.push(format!("{} entered {} ({} {:+.2}%)", r.symbol, pname, display::num(r.close, 2), r.change_pct.unwrap_or(0.0)));
+            }
+        }
+
+        // News: which scanned tickers have fresh headlines; alert on new ones.
+        let lookback = cfg.general.news_lookback_min;
+        let mut news_syms: HashSet<String> = HashSet::new();
+        for n in &news_items {
+            let recent = n.age_min() <= lookback;
+            for s in n.symbols() {
+                if current.contains(&s) {
+                    if recent {
+                        news_syms.insert(s.clone());
+                    }
+                    if !first && recent && !seen_news.contains(&n.id) {
+                        fresh_alerts.push(format!("NEWS {}: {}", scanner::bare(&s), n.title));
+                    }
+                }
+            }
+        }
+        seen_news.extend(news_items.iter().map(|n| n.id.clone()));
+
+        // Levels
+        for (i, l) in cfg.levels.iter().enumerate() {
+            let sym = l.symbol.to_uppercase();
+            let Some(r) = lvl_rows.iter().find(|r| r.symbol == scanner::bare(&sym) || r.ticker == sym) else { continue };
+            let Some(px) = r.close else { continue };
+            let hit = l.above.map(|a| px >= a).unwrap_or(false) || l.below.map(|b| px <= b).unwrap_or(false);
+            let was = level_hit.insert(i, hit).unwrap_or(false);
+            if hit && !was {
+                let lvl = l.above.map(|a| format!("above {a}")).or(l.below.map(|b| format!("below {b}"))).unwrap_or_default();
+                fresh_alerts.push(format!("LEVEL {} {} @ {:.2} {}", r.symbol, lvl, px, l.note));
+            }
+        }
+
+        if follow {
+            if let (Some(top), Some(c)) = (rows.first(), &chart) {
+                if top.ticker != last_follow {
+                    last_follow = top.ticker.clone();
+                    let _ = browser::set_symbol(&cfg.browser, &c.tab, &top.ticker);
+                }
+            }
+        }
+
+        // ── render ──
+        print!("\x1B[2J\x1B[H");
+        println!(
+            "{}  {}  {} — {}   {} matches · {} shown · {} ms · every {}s · Ctrl-C to quit",
+            "tvscan".bold().yellow(),
+            now.format("%H:%M:%S"),
+            pname.cyan().bold(),
+            profile.description.dimmed(),
+            matched,
+            rows.len(),
+            elapsed.as_millis(),
+            every.as_secs()
+        );
+        if let Some(c) = &chart {
+            let snap = c.symbol.as_ref().and_then(|s| {
+                let b = scanner::bare(s);
+                rows.iter().chain(lvl_rows.iter()).find(|r| r.symbol == b).cloned()
+            });
+            display::print_chart(c, snap.as_ref());
+        } else if show_chart {
+            println!("{}", "CHART  no TradingView tab found".dimmed());
+        }
+        println!("{}", display::rows_table(&rows, Some(display::Flags { new: &new, news: &news_syms })));
+
+        for a in &fresh_alerts {
+            alerts_log.push(format!("{} {a}", now.format("%H:%M:%S")));
+        }
+        if !fresh_alerts.is_empty() {
+            notify(cfg.general.notify, &fresh_alerts.join(" · "));
+        }
+        let start = alerts_log.len().saturating_sub(6);
+        if !alerts_log.is_empty() {
+            println!("{}", "Alerts".bold().red());
+            for a in &alerts_log[start..] {
+                println!("  {a}");
+            }
+        }
+        if show_news && !news_items.is_empty() {
+            println!("{}", "Market news".bold());
+            display::print_news(&news_items, cfg.general.news_limit, false);
+        }
+
+        if let Some(path) = &export {
+            if let Err(e) = export_rows(path, &rows, true) {
+                eprintln!("export failed: {e}");
+            }
+        }
+
+        prev = Some(current);
+        first = false;
+        tokio::select! {
+            _ = tokio::time::sleep(every) => {}
+            _ = tokio::signal::ctrl_c() => break,
+        }
+    }
+    println!("\nbye");
+    Ok(())
+}
+
+fn csv_escape(s: &str) -> String {
+    if s.contains([',', '"', '\n']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+fn export_rows(path: &PathBuf, rows: &[Row], append: bool) -> Result<()> {
+    use std::io::Write;
+    let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let is_json = path.extension().map(|e| e == "json").unwrap_or(false);
+    if is_json {
+        // JSON: one object per line when appending (JSON Lines), pretty array otherwise.
+        if append {
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+            writeln!(f, "{}", serde_json::to_string(&serde_json::json!({ "time": ts, "rows": rows }))?)?;
+        } else {
+            std::fs::write(path, serde_json::to_string_pretty(rows)?)?;
+        }
+        return Ok(());
+    }
+    let exists = path.exists();
+    let mut f = std::fs::OpenOptions::new().create(true).write(true).append(append).truncate(!append).open(path)?;
+    if !append || !exists {
+        writeln!(f, "time,ticker,symbol,name,close,change_pct,gap_pct,volume,rel_volume,market_cap,rsi,sma50,sma200,high_52w,atr,rating,earnings,sector")?;
+    }
+    let o = |v: Option<f64>| v.map(|x| x.to_string()).unwrap_or_default();
+    for r in rows {
+        writeln!(
+            f,
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            ts,
+            r.ticker,
+            r.symbol,
+            csv_escape(&r.name),
+            o(r.close),
+            o(r.change_pct),
+            o(r.gap_pct),
+            o(r.volume),
+            o(r.rel_volume),
+            o(r.market_cap),
+            o(r.rsi),
+            o(r.sma50),
+            o(r.sma200),
+            o(r.high_52w),
+            o(r.atr),
+            o(r.rating),
+            r.earnings_ts.and_then(|t| chrono::DateTime::from_timestamp(t, 0)).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default(),
+            csv_escape(&r.sector)
+        )?;
+    }
+    Ok(())
+}
+
+pub fn parse_tf(s: &str) -> bars::Timeframe {
+    match s.to_ascii_lowercase().as_str() {
+        "1h" | "60" | "h" => bars::Timeframe::Hour1,
+        "15m" | "15" => bars::Timeframe::Min15,
+        "5m" | "5" => bars::Timeframe::Min5,
+        _ => bars::Timeframe::Daily,
+    }
+}
+
+async fn resolve_symbol(cfg: &Config, symbol: &str) -> Result<String> {
+    if symbol.eq_ignore_ascii_case("chart") {
+        let tab = browser::ensure_chart(&cfg.browser).await?;
+        let info = browser::read_chart(&cfg.browser, tab);
+        info.symbol.context("could not read a symbol from the TradingView chart")
+    } else {
+        Ok(symbol.to_uppercase())
+    }
+}
+
+async fn signal_cmd(cfg: &Config, symbol: &str, tf: &str, pine: bool, json: bool) -> Result<()> {
+    let sc = Scanner::new()?;
+    let sym = resolve_symbol(cfg, symbol).await?;
+    let r = research::run(&sc, &cfg.news_sources, &sym, parse_tf(tf)).await?;
+    let s = &r.signal;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&r.context())?);
+        return Ok(());
+    }
+    if pine {
+        println!("{}", signals::pine_script(s, &signals::Params::default()));
+        return Ok(());
+    }
+    let act = match s.action {
+        signals::Action::BuyBreakout => s.action.label().black().on_green().bold(),
+        signals::Action::SellBreakdown => s.action.label().white().on_red().bold(),
+        signals::Action::Avoid => s.action.label().black().on_yellow().bold(),
+        _ => s.action.label().bold(),
+    };
+    println!("{} {}  {}  score {:.0}/100   close {:.2} ({:+.2}%)", r.ticker.bold(), s.timeframe.label(), act, s.score, s.ind.close, s.ind.change_pct);
+    if let (Some(e), Some(st), Some(t)) = (s.entry, s.stop, s.target) {
+        println!("  plan: entry {e:.2}  stop {st:.2}  target {t:.2}");
+    }
+    println!("  breakout above {:.2} · breakdown below {:.2}", s.breakout_level, s.breakdown_level);
+    println!("  resistance {:?}  support {:?}", s.resistances, s.supports);
+    let i = &s.ind;
+    println!(
+        "  EMA20 {:.2} EMA50 {:.2} EMA200 {:.2} · RSI {:.0} · MACD {:.2}/{:.2} · ADX {:.0} · CHOP {:.0} · ATR {:.2} · relvol {:.2}",
+        i.ema20, i.ema50, i.ema200, i.rsi, i.macd, i.macd_signal, i.adx, i.chop, i.atr, i.rel_volume
+    );
+    for x in &s.reasons {
+        println!("  {} {x}", "+".green());
+    }
+    for x in &s.warnings {
+        println!("  {} {x}", "-".red());
+    }
+    for z in &s.avoid_zones {
+        println!("  {} {:.2}–{:.2}: {}", "avoid".yellow(), z.low, z.high, z.why);
+    }
+    println!("  investor mood: {} ({:+.0}) — {}", r.mood.label.bold(), r.mood.score, r.mood.summary);
+    Ok(())
+}
+
+async fn movers_cmd(cfg: &Config, limit: usize, with_ai: bool, json: bool) -> Result<()> {
+    let sc = Scanner::new()?;
+    let t0 = Instant::now();
+    let opt = movers::Options { universe: cfg.daily.universe.clone(), max_results: limit, news_hours: 18, always: cfg.my_stocks() };
+    let rep = movers::scan(&sc, &cfg.news_sources, &opt).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rep)?);
+    } else {
+        println!("{} {} stocks that can move today ({} ms)", "movers".bold(), rep.movers.len(), t0.elapsed().as_millis());
+        for (i, m) in rep.movers.iter().enumerate() {
+            let chg = m.row.premarket_change_pct.filter(|p| p.abs() > 0.0).or(m.row.change_pct).unwrap_or(0.0);
+            let c = format!("{chg:+.1}%");
+            let c = if chg >= 0.0 { c.green() } else { c.red() };
+            println!(
+                "{:>2}. {:<6} {:>8} {}  [{}]  score {:.0}  mood {} ({:+.0})",
+                i + 1, m.row.symbol.bold(), display::num(m.row.close, 2), c, m.primary.label().cyan(), m.score, m.mood.label, m.mood.score
+            );
+            println!("      {}", m.why.join(" · ").dimmed());
+            for h in m.headlines.iter().take(2) {
+                println!("      • {} {}", display::truncate(&h.title, 100), format!("({})", h.source).dimmed());
+            }
+        }
+        for e in &rep.source_errors {
+            eprintln!("{} {e}", "news source:".yellow());
+        }
+    }
+    if with_ai {
+        let brief = ai::movers_brief(sc.http(), &ai_opts(cfg), &serde_json::to_value(&rep.movers)?).await?;
+        println!("\n{}", brief.text);
+    }
+    Ok(())
+}
+
+pub fn ai_opts(cfg: &Config) -> ai::AiOptions {
+    ai::AiOptions { model: cfg.ai.model.clone(), effort: cfg.ai.effort.clone(), web_search: cfg.ai.web_search }
+}
+
+async fn analyze(cfg: &Config, symbol: &str, skill: Option<String>, ask: Option<String>, dry_run: bool) -> Result<()> {
+    let sc = Scanner::new()?;
+    let sym = resolve_symbol(cfg, symbol).await?;
+    let r = research::run(&sc, &cfg.news_sources, &sym, bars::Timeframe::Daily).await?;
+    let all = skills::discover(&cfg.claude);
+    let want = skill.unwrap_or_else(|| if cfg.ai.skill.is_empty() { cfg.claude.default_skill.clone() } else { cfg.ai.skill.clone() });
+    let sk = skills::find(&all, &want);
+    let body = match sk {
+        Some(s) => Some((s.name.clone(), s.body()?)),
+        None => None,
+    };
+    let question = ask.unwrap_or_else(|| format!("Analyse {} for a breakout trade today.", r.ticker));
+    if dry_run {
+        println!("skill: {}\nquestion: {question}\n{}", body.as_ref().map(|b| b.0.as_str()).unwrap_or("none"), serde_json::to_string_pretty(&r.context())?);
+        return Ok(());
+    }
+    eprintln!("{} {} with Claude{} …", "analyze".bold(), r.ticker.cyan(), body.as_ref().map(|b| format!(" + skill {}", b.0)).unwrap_or_default());
+    let rep = ai::analyze(sc.http(), &ai_opts(cfg), body.as_ref().map(|(n, b)| (n.as_str(), b.as_str())), &r.context(), &question).await?;
+    println!("{}", rep.text);
+    if !rep.sources.is_empty() {
+        println!("\nSources:");
+        for s in &rep.sources {
+            println!("  {s}");
+        }
+    }
+    eprintln!("{}", format!("[{} · {} in / {} out tokens]", rep.model, rep.input_tokens, rep.output_tokens).dimmed());
+    Ok(())
+}
+
+// ───────────────────────────── agents & ML ─────────────────────────────
+
+async fn train_cmd(cfg: &Config, symbols: Option<usize>) -> Result<()> {
+    let sc = Scanner::new()?;
+    let n = symbols.unwrap_or(cfg.pool.train_symbols);
+    let t0 = Instant::now();
+    let tickers = pool::training_universe(&sc, &cfg.daily.universe, n).await?;
+    eprintln!("Training on 5 years of daily bars for {} stocks…", tickers.len());
+    let m = ml::train_from_market(sc.http(), &tickers, &ml::ForestParams::default(), |d, t| {
+        if d % 25 == 0 || d == t {
+            eprintln!("  downloaded {d}/{t}");
+        }
+    })
+    .await?;
+    let p = m.save()?;
+    print_report(&m.report);
+    println!("\nSaved {} ({:.0}s)", p.display(), t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
+fn print_report(r: &ml::TrainReport) {
+    let d = |t: i64| chrono::DateTime::from_timestamp(t, 0).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default();
+    println!("{}", "Model (random forest, 2:1 ATR triple barrier, 10 bars)".bold());
+    println!(
+        "  {} labelled bars from {} stocks · trained on {} · tested on {} unseen bars ({} → {})",
+        r.samples, r.symbols, r.train_samples, r.test_samples, d(r.test_from), d(r.test_to)
+    );
+    for (name, s) in [("Long ", &r.long), ("Short", &r.short)] {
+        println!(
+            "  {name}: AUC {:.3} · base hit rate {:.1}% · model's top 10% hit {:.1}% · avg R top 10% {:+.3} vs all {:+.3}",
+            s.auc, s.base_rate * 100.0, s.top_decile_hit_rate * 100.0, s.top_decile_avg_r, s.all_avg_r
+        );
+    }
+    if !r.folds.is_empty() {
+        println!("\n{}", "Walk-forward: each year tested on a model trained only on earlier data".bold());
+        println!("  {:<26} {:>9} {:>10} {:>14} {:>14} {:>14}", "Test period", "Long AUC", "Short AUC", "Rules R/trade", "ML top10% R", "Rules+ML R");
+        for f in &r.folds {
+            println!(
+                "  {:<26} {:>9.3} {:>10.3} {:>+14.3} {:>+14.3} {:>+14.3}",
+                format!("{} → {}", d(f.test_from), d(f.test_to)), f.long_auc, f.short_auc, f.rules_long_r, f.ml_top_long_r, f.rules_ml_long_r
+            );
+        }
+        let (al, as_) = r.mean_auc();
+        println!("  {:<26} {:>9.3} {:>10.3}", "Average", al, as_);
+        println!();
+    }
+    println!("  Most useful features: {}", r.top_features.iter().take(8).map(|(f, v)| format!("{f} {:.0}%", v * 100.0)).collect::<Vec<_>>().join(", "));
+    println!("\n{}", "Out-of-sample backtest, latest test year (R per trade, after costs)".bold());
+    println!("  {:<24} {:<6} {:>7} {:>8} {:>8} {:>9} {:>7} {:>8}", "Strategy", "Side", "Trades", "Win %", "Avg R", "Total R", "PF", "Max DD");
+    for b in &r.backtest {
+        let avg = format!("{:+.3}", b.avg_r);
+        let avg = if b.avg_r > 0.0 { avg.green() } else { avg.red() };
+        println!(
+            "  {:<24} {:<6} {:>7} {:>7.1}% {:>8} {:>9.1} {:>7.2} {:>8.1}",
+            b.name, b.side, b.trades, b.win_rate * 100.0, avg, b.total_r, b.profit_factor, b.max_drawdown_r
+        );
+    }
+    for n in &r.notes {
+        println!("  {}", n.dimmed());
+    }
+}
+
+fn print_entry(e: &pool::Entry) {
+    let side = if e.side == "LONG" { e.side.green().bold() } else { e.side.red().bold() };
+    if e.proposed {
+        println!(
+            "{} {} {}  conf {:.2}  {} sh @ {:.2}  stop {:.2}  target {:.2}  risk ${:.0}",
+            "PROPOSAL".yellow().bold(), side, e.symbol.bold(), e.confidence, e.shares, e.entry, e.stop, e.target, e.risk_usd
+        );
+    } else {
+        println!("{} {} {}  conf {:.2}  ({})", "pass".dimmed(), side, e.symbol, e.confidence, e.vetoes.join("; ").dimmed());
+    }
+    for v in &e.votes {
+        println!("    {:<13} {:+.2}  {}", v.role.label(), v.score, v.note.dimmed());
+    }
+    if let Some(t) = &e.thesis {
+        println!("    Strategist (Claude): {}", e.claude_verdict.clone().unwrap_or_default());
+        for l in t.lines().take(8) {
+            println!("      {l}");
+        }
+    }
+}
+
+async fn pool_cmd(cfg: &Config, watch: bool, all: bool, json: bool) -> Result<()> {
+    let sc = Scanner::new()?;
+    let p = pool::Pool::new(sc, &cfg.pool);
+    if p.model.read().map(|m| m.is_none()).unwrap_or(true) {
+        eprintln!("{}", "No ML model yet: the Quant agent will abstain. Run `tvscan train` once (about a minute).".yellow());
+    }
+    loop {
+        let chart = tokio::task::spawn_blocking({
+            let bc = cfg.browser.clone();
+            move || browser::find_chart_tab().map(|t| browser::read_chart(&bc, t)).and_then(|c| c.symbol)
+        })
+        .await
+        .ok()
+        .flatten();
+        let t0 = Instant::now();
+        let mut es = p.cycle(cfg, chart).await;
+        es.sort_by(|a, b| b.proposed.cmp(&a.proposed).then(b.confidence.abs().partial_cmp(&a.confidence.abs()).unwrap()));
+        if json {
+            println!("{}", serde_json::to_string_pretty(&es)?);
+        } else {
+            let w = p.journal.lock().unwrap().weights.clone();
+            println!(
+                "{} {} evaluated in {:.1}s · weights: {}",
+                "agent pool".bold(),
+                es.len(),
+                t0.elapsed().as_secs_f64(),
+                w.iter().map(|(r, v)| format!("{} {v:.2}", r.label())).collect::<Vec<_>>().join(", ")
+            );
+            let shown: Vec<&pool::Entry> = es.iter().filter(|e| all || e.proposed).collect();
+            if shown.is_empty() {
+                println!("No proposals this cycle. Use --all to see why each candidate was passed.");
+            }
+            for e in shown {
+                print_entry(e);
+            }
+            println!("{}", "Proposals are suggestions. Nothing is traded: review one in the app's Trade tab.".dimmed());
+        }
+        if !watch {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_secs(cfg.pool.interval_min.max(1) * 60)).await;
+    }
+}
+
+async fn learn_cmd(cfg: &Config, retrain: bool) -> Result<()> {
+    let p = pool::Pool::new(Scanner::new()?, &cfg.pool);
+    let n = p.learn().await?;
+    println!("Graded {n} new calls.");
+    {
+        let j = p.journal.lock().unwrap();
+        let graded: Vec<&pool::Entry> = j.entries.iter().filter(|e| e.outcome.is_some()).collect();
+        let props: Vec<&&pool::Entry> = graded.iter().filter(|e| e.proposed).collect();
+        let r: f64 = props.iter().map(|e| {
+            let o = e.outcome.as_ref().unwrap();
+            if e.side == "LONG" { o.r_long } else { o.r_short }
+        }).sum();
+        println!(
+            "Journal: {} evaluations, {} graded, {} graded proposals, total {:+.1}R ({:+.2}R each)",
+            j.entries.len(), graded.len(), props.len(), r, if props.is_empty() { 0.0 } else { r / props.len() as f64 }
+        );
+        for role in pool::Role::VOTERS {
+            let s = j.stats.get(&role).cloned().unwrap_or_default();
+            println!(
+                "  {:<13} weight {:.2} · {} graded votes · {:.0}% right · {:+.2}R avg",
+                role.label(), j.weight(role), s.calls,
+                if s.calls > 0 { s.correct as f64 / s.calls as f64 * 100.0 } else { 0.0 },
+                if s.calls > 0 { s.sum_r / s.calls as f64 } else { 0.0 }
+            );
+        }
+    }
+    if retrain || p.model_stale(&cfg.pool) {
+        p.retrain(cfg).await?;
+        if let Some(m) = p.model.read().unwrap().as_ref() {
+            print_report(&m.report);
+        }
+    }
+    Ok(())
+}

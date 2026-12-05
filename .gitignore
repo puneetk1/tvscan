@@ -1,0 +1,6 @@
+/target
+/tvscan.toml
+*.csv
+*.log
+.DS_Store
+dist/

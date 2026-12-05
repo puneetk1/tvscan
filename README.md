@@ -1,0 +1,624 @@
+# tvscan
+
+A fast market scanner and trading assistant for US stocks, written in Rust. You can use it as a **Mac desktop app** (`tvscan.app`) or as a **command-line tool** (`tvscan`). It:
+
+- **Reads the TradingView chart open in your browser** (Chrome, Brave, Edge, Arc or Safari on macOS), or opens TradingView for you if no chart is open.
+- **Runs a pool of six cooperating agents** (Scout, Technician, Quant, News Analyst, Risk Manager, Learner) on a shared pool of worker slots. They vote on each candidate, the Risk Manager sizes and vetoes trades, and the Learner grades every call afterwards and shifts weight to the agents that were right.
+- **Learns with machine learning:** a random-forest model trained on 5 years of S&P 500 / NASDAQ-100 history, validated walk-forward on three years it never saw, with S&P 500 regime and relative-strength features, backtested against the rule-based strategy, and retrained weekly.
+- **Runs an AI agent on that chart.** It pulls the price history, applies EMA 20/50/200, RSI, MACD, ADX, Choppiness, Bollinger Bands, ATR and volume, and signals **breakouts to buy, breakdowns to sell, setups to watch and areas to avoid**. Each signal comes with an entry, stop and target.
+- **Analyses any stock you pick:** a candlestick chart with indicators, support/resistance and avoid zones, the signal, headlines, analyst consensus, investor mood, and an optional write-up from Claude.
+- **Finds the stocks that can move today**, every weekday before the open, because of **earnings, deals, analyst calls, regulatory news, guidance or unusual volume**. For each one it shows **what investors currently think**: headline tone, analyst ratings and targets, and the move.
+- **Keeps scanning the S&P 500 and NASDAQ-100** (or the Dow 30, the whole US market, or your own list) for the most active stocks, movers, gappers, breakouts, oversold names and upcoming earnings.
+- **Takes news from any source you add:** TradingView, Yahoo Finance, CNBC, MarketWatch and Nasdaq are built in, and you can add any RSS/Atom feed.
+- **Uses your installed Claude skills**, such as `tradingview-breakout-alerts`, `trader-news` or `intraday-trading-playbook`, through the Claude API (with web search) or the Claude Code CLI.
+- **Trades through Interactive Brokers, only when you ask.** It connects to the IBKR Client Portal Gateway, shows PAPER or LIVE for the account, and sends limit/market and bracket orders only after you review and confirm each one. The agent never trades on its own.
+- **Can be customised**: price, volume, relative volume, % change, gap, market cap, P/E, RSI, moving averages, 52-week high/low, earnings dates, sectors, technical rating, plus any raw TradingView screener filter.
+
+One scan of the S&P 500 + NASDAQ-100 (about 517 stocks) takes about 300 ms. The daily movers scan, with news and analyst data, takes about 5 s.
+
+> Market data comes from TradingView's public screener/news endpoints and Yahoo Finance, which are unofficial and may change. Prices can be delayed. Signals are rule-based and Claude can be wrong: this is a research tool, not investment advice.
+
+---
+
+## Contents
+
+1. [Desktop app](#desktop-app)
+1. [Agent pool and machine learning](#agent-pool-and-machine-learning)
+2. [Install](#install)
+3. [Quick start](#quick-start)
+4. [Commands](#commands)
+5. [Breakout signals](#breakout-signals)
+6. [Today's movers and investor mood](#todays-movers-and-investor-mood)
+7. [News sources](#news-sources)
+8. [Claude AI analysis](#claude-ai-analysis)
+8. [My stocks and trade plans](#my-stocks-and-trade-plans)
+9. [Trading with Interactive Brokers](#trading-with-interactive-brokers)
+10. [Customising scans](#customising-scans)
+11. [Price-level alerts](#price-level-alerts)
+12. [Reading the TradingView chart](#reading-the-tradingview-chart)
+13. [Using Claude skills](#using-claude-skills)
+14. [Exporting results](#exporting-results)
+15. [Troubleshooting](#troubleshooting)
+16. [Project layout](#project-layout)
+
+---
+
+## Desktop app
+
+### Install it
+
+Build the app and the disk image (needs Rust, see [Install](#install)):
+
+```bash
+./scripts/bundle-mac.sh             # makes dist/tvscan.app and dist/tvscan-0.1.0.dmg
+./scripts/bundle-mac.sh --install   # also copies tvscan.app into /Applications
+```
+
+Or open `dist/tvscan-0.1.0.dmg` and drag **tvscan** onto **Applications**. The app is ad-hoc signed, not notarised. If macOS refuses to open it the first time, right-click it, choose **Open**, then **Open** again. The first time it reads your browser, macOS asks whether tvscan may control Chrome/Safari: click **OK**.
+
+### What's in it
+
+| Tab | What you get |
+|---|---|
+| **Dashboard** | Live scanner table (choose a profile, refreshes every 30 s, `NEW` badge for names that just entered), plus the AI agent's current signal for your TradingView chart. Click any symbol to analyse it. |
+| **Today's Movers** | Stocks likely to move today and why: catalyst (Earnings, Deal/M&A, Analyst, Regulatory, Guidance…), pre-market move, gap, relative volume, investor mood, and headlines with links. Runs on its own every weekday at 08:45 New York time. **✨ AI morning brief** asks Claude for a ranked summary. |
+| **Analyze** | Type any symbol and choose 1D / 1H / 15m / 5m. You get candles with EMA 20/50/200 and Bollinger Bands, breakout and breakdown lines, support/resistance, shaded avoid zones, entry/stop/target, and an RSI pane. Alongside: the signal and the reasons for it, an indicator table, investor mood, analysts, headlines, and **✨ AI analysis**, where you can ask your own question. **Show on TradingView** switches your browser chart, **Copy Pine Script** gives you the same levels as a TradingView indicator, and **Trade this plan** fills in the order ticket. |
+| **News** | Turn sources on or off, add any RSS/Atom feed (a URL with `{symbol}` becomes a per-stock feed), and read market or per-stock headlines tagged by catalyst and tone. |
+| **AI Agent** | Turn the chart agent on or off and set how often it checks, optionally ask Claude to confirm each BUY/SELL, and see the signal log. A macOS notification fires when a BUY or SELL signal appears. |
+| **Agent Pool** | The six agents with their status, jobs and voting weights; today's proposals with each agent's vote, size, entry/stop/target and (optionally) Claude's thesis; the candidates the pool passed on and why; **Review trade** fills the order ticket. Settings for interval, threshold, account size, risk per trade and watchlist. |
+| **Learning** | The ML model's out-of-sample scores, the backtest table and equity curves (rules vs ML vs rules + ML), feature importance, each agent's track record and every graded call. **Retrain model now** and **Grade past calls** buttons. |
+| **Trade (IBKR)** | Connect to the gateway, pick an account (PAPER or LIVE MONEY badge), fill an order ticket (limit/market, optional stop-loss and take-profit bracket, DAY/GTC), review it and confirm. Also shows positions and open orders, with cancel. |
+| **Settings** | Anthropic API key (stored in your macOS Keychain), model, effort, web search, the default Claude skill, daily scan time, refresh rate, notifications, browser. |
+
+Settings are saved to `~/.config/tvscan/config.toml`, the same file the CLI uses.
+
+---
+
+## Agent pool and machine learning
+
+### The agents
+
+| Agent | Job |
+|---|---|
+| **Scout** | Picks up to 12 candidates per cycle: the symbol on your TradingView chart, your watchlist, today's movers and the breakout scan. |
+| **Technician** | Rule-based read: breakout/breakdown, EMA trend, RSI, MACD, ADX/Choppiness, Bollinger, **Parabolic SAR** (0.02/0.2) flips and **candlestick patterns** (abandoned baby, morning/evening star, engulfing, hammer, shooting star). Votes −1 (short) to +1 (long). |
+| **Quant (ML)** | Random-forest probability that a 2:1 long or short works from here, compared with the base rate and scaled by how well the model ranked unseen data (a weak model gets a quiet vote). |
+| **News Analyst** | Catalysts and investor mood: headline tone, analyst consensus, the move; fresh, important catalysts (earnings, deals) count more. |
+| **Risk Manager** | Combines the votes using the learned weights. Vetoes when confidence is below the threshold, the chart says avoid, the agents disagree, earnings are within 3 days, volume is thin, ATR is above 8% of price, too many proposals are open, or the backtest says that side (e.g. shorts) has been losing. Sizes the position: risk per trade ÷ 1 ATR stop, capped at the max position. |
+| **Learner** | Every hour, grades calls whose 10-day window has ended (did +2 ATR come before −1 ATR?), updates each voter's weight with multiplicative weights (agents that were right gain weight, wrong ones lose it, within 0.2–3.0), and retrains the model when it is older than `retrain_days`. |
+
+A Claude **Strategist** can also write a thesis for each proposal, reading the votes and model probabilities (`use_claude = true`). The agents share `workers` (default 6, minimum 5) concurrent slots, so they run in parallel without hammering the data sources. Every evaluation is journaled in `~/.config/tvscan/journal.json`, and the model is saved in `~/.config/tvscan/models/daily.json`.
+
+**The pool proposes; you decide.** A proposal never becomes an order unless you open it with **Review trade** and confirm it on the Trade tab.
+
+### How the model learns
+
+1. **Data**: 5 years of daily bars for the 150 most liquid S&P 500 / NASDAQ-100 stocks (~150,000 labelled bars).
+2. **Features**: 30 per bar. From the stock's own chart (24): distances to EMA 20/50/200 and to the 20-bar high/low in ATR units, returns over 1/5/20 days, RSI, MACD histogram, ADX, Choppiness, Bollinger %B and width, relative volume, ATR %, gap, Parabolic SAR state and bars since the last flip, candlestick pattern flags. From the market (6, using SPY): the S&P 500's 20-day return, its distance from its 200-day EMA, its volatility (ATR %), and the stock's strength against it over 5, 20 and 60 days. Everything is scaled by ATR or price so a $20 stock and a $900 stock look alike.
+3. **Labels** (triple barrier): from the close, is +2 ATR hit before −1 ATR within 10 bars? Longs and shorts are labelled separately.
+4. **Model**: a random forest (80 trees, depth 7, quantile-binned features), written in plain Rust. Training takes about 10 seconds and gives the same model for the same data.
+5. **Validation**: walk-forward over three separate test years. Each is scored by a model trained only on earlier data, with an embargo gap so labels can't leak. The Quant's voting strength uses the AUC **averaged over the three years**, so one lucky year can't make it loud. The deployed model is then refit on everything.
+6. **Backtest** on the latest unseen year, in R after 0.05% cost per side: every bar, rule-based breakouts, rules only when SPY is above its 200-day EMA, the ML top 10%, and rules filtered by ML, for both longs and shorts.
+
+Results on 150 stocks (December 2026), each year tested on a model that never saw it:
+
+| Test year | Long AUC | Short AUC | Rules: breakout, R/trade | ML top 10% long, R/trade | Rules + ML filter, R/trade |
+|---|---|---|---|---|---|
+| Oct 2023 – Nov 2024 | 0.517 | 0.553 | +0.31 | +0.32 | +0.27 |
+| Nov 2024 – Nov 2025 | 0.516 | 0.533 | +0.18 | +0.15 | +0.34 |
+| Nov 2025 – Nov 2026 | 0.543 | 0.537 | +0.17 | +0.21 | +0.18 |
+| **Average** | **0.525** | **0.541** | | | |
+
+Adding the market features raised long AUC in all three years, but only by 0.007 to 0.022. They did not make trading results consistently better. In the latest year alone the model looked much better (AUC 0.543, ML top 10% +0.21R against +0.14R without market features). The year before, its top 10% did worse (+0.15R against +0.23R). That is why the report shows every year and the Quant uses the average. The market features are now the model's top three, so it is partly timing the S&P 500 rather than picking stocks.
+
+What this means:
+- **The model on its own is weak.** It averages an AUC of 0.525, where 0.5 is a coin flip. Daily stock direction is hard to predict, and anyone claiming 70% win rates from SAR or candlestick agents should show their out-of-sample data.
+- **The pool uses it as one vote among several**, mainly as a filter on rule-based breakouts.
+- **A simple "only buy breakouts when SPY is above its 200-day EMA" rule did not help in any test year**, so the Risk Manager doesn't use it.
+- **Shorts are blocked.** They lost money in the latest year, so the Risk Manager blocks them until a short strategy shows a profit out-of-sample.
+- **Candlestick patterns did almost nothing.** SAR flips were mildly useful, and candlestick patterns (including the abandoned baby, which is rare on liquid daily charts) were nearly useless.
+
+These numbers change with every retrain and market regime. Past results do not guarantee future ones.
+
+```bash
+tvscan train            # ~10 s: download, train, report, save
+tvscan backtest         # show the report again
+tvscan pool --all       # one cycle, every candidate and why
+tvscan learn            # grade calls, update weights, show the track record
+```
+
+### Why not reinforcement learning or an LSTM?
+
+Both need far more data than one market's daily bars to beat a well-validated simpler model, and both overfit easily: a backtest that looks great and then fails live. The design here learns in two safer ways. Supervised learning (the forest) is refreshed weekly and judged only on data it never saw. A bandit-style weight update learns which agents to trust from their real, graded calls. Both can be measured in the Learning tab.
+
+---
+
+## Install
+
+### 1. Install Rust (one time)
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+```
+
+Open a new terminal afterwards, or run `source "$HOME/.cargo/env"`.
+
+### 2. Build tvscan
+
+```bash
+git clone https://github.com/<you>/tvscan.git
+cd tvscan
+cargo build --release
+```
+
+The binary is `target/release/tvscan`. To run it from anywhere, install it:
+
+```bash
+cargo install --path .
+```
+
+This puts `tvscan` in `~/.cargo/bin`, which is already on your PATH.
+
+### 3. Build the Mac app (optional)
+
+```bash
+./scripts/bundle-mac.sh --install
+```
+
+### 4. Sign in to Claude (optional, for the AI features)
+
+```bash
+ant auth login   # or set ANTHROPIC_API_KEY, or paste a key into the app's Settings tab
+```
+
+`ant auth login` signs in through your browser with a Claude Console account, so you don't need to create an API key. If Claude Code warns that its own `/login` is expiring or has ended, run `/login` in Claude Code before you go on. Without any credentials, tvscan falls back to the Claude Code CLI (`claude -p`) if it is installed and logged in.
+
+---
+
+## Quick start
+
+```bash
+tvscan init                     # writes ./tvscan.toml with all options documented
+tvscan scan                     # most active S&P 500 + NASDAQ-100 stocks
+tvscan scan -p movers           # biggest % movers on heavy volume
+tvscan watch -p movers          # live dashboard: chart + scan + news + alerts
+tvscan chart                    # what is on my TradingView chart right now?
+tvscan signal chart             # BUY/SELL/WATCH/AVOID for the chart's symbol, with levels
+tvscan signal NVDA -t 1H --pine # 1-hour signal + a Pine Script for TradingView
+tvscan movers                   # stocks that can move today, with catalysts and investor mood
+tvscan analyze NVDA             # Claude's take: signal + news + analysts + web search + a skill
+open /Applications/tvscan.app   # the desktop app
+```
+
+Example output:
+
+```
+scan movers  31 matches, showing 4  (318 ms)
+┌───┬────────┬────────┬─────────┬─────────┬────────┬────────┬────────┬──────┬─────────────┬──────────┬───────────────────┬───────────┐
+│ # ┆ Symbol ┆ Price  ┆ Chg%    ┆ Gap%    ┆ Volume ┆ RelVol ┆ MCap   ┆ RSI  ┆ Rating      ┆ Earnings ┆ Sector            ┆ Flags     │
+╞═══╪════════╪════════╪═════════╪═════════╪════════╪════════╪════════╪══════╪═════════════╪══════════╪═══════════════════╪═══════════╡
+│ 1 ┆ BIIB   ┆ 308.25 ┆ +18.71% ┆  +5.86% ┆   5.8M ┆   4.92 ┆ 45.57B ┆ 76.9 ┆ Strong Buy  ┆ Feb 17   ┆ Health Technology ┆ NEWS 52wH │
+│ 2 ┆ FFIV   ┆ 391.90 ┆ +18.14% ┆  +7.32% ┆   2.9M ┆   3.81 ┆ 22.31B ┆ 66.0 ┆ Buy         ┆ Jan 26   ┆ Technology Svcs   ┆ NEWS      │
+│ 3 ┆ DXCM   ┆  71.54 ┆ -15.92% ┆ -13.84% ┆  17.7M ┆   4.86 ┆ 26.68B ┆ 33.2 ┆ Strong Sell ┆ Feb 11   ┆ Health Technology ┆ NEWS      │
+└───┴────────┴────────┴─────────┴─────────┴────────┴────────┴────────┴──────┴─────────────┴──────────┴───────────────────┴───────────┘
+```
+
+**Fits your window:** the table never wraps. In a narrow terminal it hides the least important columns first (Sector, then extra columns, Earnings, MCap, Gap%, Rating, RSI, Volume, RelVol). # / Symbol / Price / Chg% always stay. Set `TVSCAN_WIDTH=200` to force a width.
+
+**Flags column:** `NEW` = just entered the scan (watch mode), `NEWS` = headline in the last `news_lookback_min` minutes, `EARN` = earnings within 7 days, `52wH` = within 2% of the 52-week high.
+
+---
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `tvscan init [--global] [--force]` | Write a starter config to `./tvscan.toml` (or `~/.config/tvscan/config.toml` with `--global`). |
+| `tvscan profiles` | List your scan profiles (`*` marks the default). |
+| `tvscan scan [-p PROFILE] [flags]` | Run one scan and print a table. `--json` prints JSON, `--export file.csv/json` saves it. |
+| `tvscan watch [-p PROFILE] [-i SECS] [flags]` | Live dashboard that refreshes every N seconds: the chart, scan results, alerts and news. Press Ctrl-C to quit. |
+| `tvscan chart` | Find the TradingView chart tab (or open one) and print its symbol, price, indicators and the latest headlines. |
+| `tvscan chart --set NVDA` | Switch the chart to another symbol. |
+| `tvscan chart --watch 5` | Print the chart again every time it changes (checks every 5 s). |
+| `tvscan news [SYMBOL] [-n 20] [--links]` | Market headlines, or headlines for one symbol. |
+| `tvscan skills [FILTER]` | List the Claude skills installed on this computer and where the Claude CLI is. |
+| `tvscan pool [--all] [--watch] [--json]` | Run the agent pool once (or every `interval_min` with `--watch`) and print proposals with every agent's vote. `--all` also shows passed candidates and why. |
+| `tvscan train [-n 150]` | Train the Quant agent's random forest on 5 years of daily bars, print the out-of-sample report and backtest, save the model. |
+| `tvscan backtest` | Show the saved model's out-of-sample report and backtest again. |
+| `tvscan learn [--retrain]` | Grade past calls, update agent weights, print the track record; retrains the model if it is stale or with `--retrain`. |
+| `tvscan signal [SYMBOL\|chart] [-t 1D\|1H\|15m\|5m] [--pine] [--json]` | Breakout signal: indicators, breakout/breakdown levels, support/resistance, avoid zones, entry/stop/target. `--pine` prints a TradingView Pine Script. |
+| `tvscan movers [-n 20] [--ai] [--json]` | Stocks that can move today (earnings, deals, news, unusual activity) with investor mood. `--ai` adds Claude's morning brief. |
+| `tvscan stocks [add\|remove\|clear] [SYMBOLS]` | Show or change **My stocks**, your own list of tickers (commas or spaces: `tvscan stocks add AAPL nvda, MSFT`). |
+| `tvscan plan [SYMBOLS] [--json]` | Trade plan for My stocks (or the symbols given): ENTER, UPCOMING, WAIT, STAY AWAY or EXIT, with entry, stop, target and trigger levels. |
+| `tvscan analyze [SYMBOL\|chart] [-s SKILL] [-a "extra ask"] [--dry-run]` | Claude analysis of a stock (signal + headlines + analysts + web search + a skill). Prints a `VERDICT: BUY/SELL/WAIT/AVOID` and the reasons. |
+
+Every command takes `-c/--config <file>`. Run `tvscan <command> --help` to see every flag.
+
+### Watch-mode flags
+
+| Flag | Meaning |
+|---|---|
+| `-i, --interval 15` | Refresh every 15 s (minimum 5). |
+| `--no-chart` | Don't read the browser. |
+| `--no-news` | Hide news. |
+| `--follow` | Load the #1 result into your TradingView chart on each refresh. |
+| `--export log.csv` | Append every refresh to a CSV file (or JSON Lines for `.json`). |
+
+### Quick filter flags (work with `scan` and `watch`)
+
+These override the selected profile for this run only:
+
+```
+--universe sp500,ndx100      --symbols AAPL,NVDA,TSLA
+--min-price 10               --max-price 500
+--min-volume 1000000         --min-rel-volume 1.5
+--min-change 3               --max-change -3        (negative allowed)
+--min-gap 2                  --min-mcap 50          (billions)
+--min-rsi 50                 --max-rsi 70
+--earnings-days 5            --near-high 3          (within 3% of the 52-week high)
+--sort abs_change            --asc                  -l 30
+```
+
+Examples:
+
+```bash
+# NASDAQ-100 names up more than 3% today, best first
+tvscan scan --universe ndx100 --min-change 3 --sort change
+
+# Large caps down more than 4% on 2x volume
+tvscan scan --min-mcap 100 --max-change -4 --min-rel-volume 2 --sort change --asc
+
+# S&P 500 names reporting in the next 3 days, refreshed every minute
+tvscan watch --universe sp500 --earnings-days 3 --sort earnings --asc -i 60
+
+# My own list
+tvscan watch --symbols AAPL,MSFT,NVDA,TSLA,AMD -i 10
+```
+
+---
+
+## Breakout signals
+
+`tvscan signal` (and the Analyze tab and the agent) work from daily, 1-hour, 15-minute or 5-minute bars:
+
+| Indicator | Used for |
+|---|---|
+| EMA 20 / 50 / 200 | Trend direction and stacking. Price far above EMA20 (more than 3 ATR) means **extended**. |
+| 20-bar high / low | **Breakout** level (close above the prior 20-bar high) and **breakdown** level. |
+| Relative volume | A breakout needs at least 1.5x the 20-bar average volume. |
+| RSI 14 | Momentum. 50–75 supports a breakout; overbought readings count against it. |
+| MACD 12/26/9 | Momentum confirmation. |
+| ADX 14 and Choppiness 14 | Trending or choppy. CHOP above 61.8 means range-bound, so avoid breakouts. |
+| Bollinger Bands 20/2 | Squeeze and stretch. |
+| ATR 14 | Stop distance and the "extended" test. |
+| Pivots | Clustered support and resistance levels. |
+
+The signal is one of **BUY BREAKOUT**, **SELL BREAKDOWN**, **WATCH** (close to triggering), **AVOID** (overbought, extended more than 3 ATR above EMA20, choppy, or earnings within 3 days) or **NEUTRAL**. It comes with a 0–100 score, the reasons, entry/stop/target (stop 1 ATR under the breakout level, or just under EMA20 when that is tighter; target at 2R), and **avoid zones** shown as shaded bands on the chart.
+
+---
+
+## Today's movers and investor mood
+
+`tvscan movers` and the **Today's Movers** tab scan the S&P 500 + NASDAQ-100 for:
+
+- **Earnings** reported in the last day or due in the next 36 hours
+- **Deals** (M&A, buyouts, spin-offs), **analyst** upgrades/downgrades/targets, **regulatory or legal** news (FDA, SEC, DOJ, lawsuits, tariffs), **guidance**, **product/contract** wins, insider and macro news
+- **Unusual activity:** pre-market move, gap, % change and relative volume
+
+Each stock gets a score, a main catalyst, the reasons, recent headlines and an **investor mood** from −100 to +100 (Bearish → Mixed → Bullish). The mood blends headline tone (45%), the analyst consensus from TradingView (35%: buy/hold/sell counts and the average target) and the move itself (20%). Ask Claude (the `--ai` flag or **✨ AI morning brief**) for a ranked brief that also searches the web for what investors are saying.
+
+In `[daily]` in the config you set the automatic run time (`time_et = "08:45"`, New York time, weekdays), the universe, how many results, and whether to request the AI brief automatically.
+
+---
+
+## News sources
+
+Built in: **TradingView** (market and per-symbol), **Yahoo Finance** per-stock RSS, **CNBC**, **MarketWatch**, **Nasdaq**. Add more in the app's News tab, or in the config:
+
+```toml
+[[news_sources]]
+name = "Reuters Business"
+kind = "rss"                 # "tradingview" or "rss" (RSS and Atom both work)
+url = "https://example.com/business/rss"
+enabled = true
+
+[[news_sources]]
+name = "Yahoo Finance (per stock)"
+kind = "rss"
+url = "https://feeds.finance.yahoo.com/rss/2.0/headline?s={symbol}&region=US&lang=en-US"   # {symbol} = per-stock feed
+enabled = true
+```
+
+Tickers in headlines are detected (`$NVDA`, `(NVDA)`, `NASDAQ: NVDA`…) and matched to your scan universe. When you look up one stock, market-wide feeds only contribute headlines that name it.
+
+---
+
+## Claude AI analysis
+
+AI features call the Claude API directly (model `claude-opus-5-5` with adaptive thinking and the web search tool). tvscan sends Claude a compact JSON snapshot: quote, signal, indicators, levels, the last 10 bars, headlines, analyst consensus and mood. If a skill is set, it also sends that skill's `SKILL.md`. Claude answers with `VERDICT: BUY | SELL | WAIT | AVOID`, then the setup, levels, the catalyst, what investors think, the risks and a plan, with links to its sources.
+
+Credentials, in the order tvscan looks for them:
+
+1. `ANTHROPIC_API_KEY`
+2. a key saved in the macOS Keychain from the app's Settings tab (service `tvscan`)
+3. `ant auth login` (browser sign-in)
+4. otherwise the Claude Code CLI (`claude -p`), if installed and logged in
+
+```toml
+[ai]
+model = "claude-opus-5-5"
+effort = "medium"               # low | medium | high | xhigh | max
+web_search = true
+skill = "tradingview-breakout-alerts"
+auto_agent = true               # run the chart agent in the app
+agent_interval_min = 2
+agent_uses_claude = false       # ask Claude to confirm each BUY/SELL the agent finds (uses API credits)
+```
+
+---
+
+## My stocks and trade plans
+
+Add your own tickers on the Dashboard (the **My stocks** strip: type `AAPL, NVDA msft` and press Enter) or with `tvscan stocks add`. They are saved in `[general] watchlist` in your config. Your stocks then:
+
+- show in the scan table with a **MINE** badge, and **Scan only these** (or profile **My stocks**, `tvscan scan -p my_stocks`) scans just them;
+- always appear in **Today's Movers** with a **MY STOCK** badge, even on a quiet day;
+- get their own headlines on the **News** tab (**My stocks headlines**, **Only My stocks**);
+- are watched by the agent pool's Scout.
+
+Every stock in the app gets a **trade plan** from its daily chart, refreshed in the background:
+
+| Plan | Meaning |
+|---|---|
+| **ENTER** | A breakout fired: entry, stop and target are shown. |
+| **UPCOMING** | A setup is forming (near the breakout level, a squeeze, earnings in 3–10 days). Shows the trigger price and how far away it is. |
+| **WAIT** | Nothing to do yet. |
+| **STAY AWAY** | Earnings within 2 days, choppy, overextended, thin volume, a downtrend, or already below support. Says what has to change. |
+| **EXIT** | Broke down: holders should get out below the level shown. |
+
+Hover a plan tag for the full plan. The Analyze tab shows it in a box, and **Trade this plan** appears only on an ENTER. The plans are rules, not advice.
+
+---
+
+## Trading with Interactive Brokers
+
+tvscan connects to **IB Gateway** or **Trader Workstation (TWS)** through their socket API (the default), or to the **Client Portal Gateway** web server.
+
+### IB Gateway / TWS (recommended)
+
+1. Start IB Gateway (the **Trade (IBKR)** tab has a **Start IB Gateway** button) and log in there with your own username and password. Use a **paper** login first. tvscan never sees your password.
+2. In IB Gateway, go to **Configure > Settings > API > Settings**: tick **Enable ActiveX and Socket Clients**, keep `127.0.0.1` in **Trusted IPs**, and untick **Read-Only API** if you want to place orders.
+3. tvscan checks ports 4001 (Gateway live), 4002 (Gateway paper), 7496 (TWS live) and 7497 (TWS paper) every 20 seconds and connects to whichever is open. You can also set host, port and client id on the tab (`[ibkr] tws_host`, `tws_port`, `tws_client_id`). The client id (default 77) must differ from other programs on the same gateway.
+4. Your accounts, positions and open orders appear. `DU…` accounts are marked **PAPER**, anything else **LIVE MONEY**.
+5. Fill in the ticket, or click **Trade this plan** on the Analyze tab, then **Review order…**. Check the summary, tick the confirmation box and click **Place order**.
+
+### Client Portal Gateway (web)
+
+Pick **Client Portal Gateway (web)** on the Trade tab (or `[ibkr] mode = "web"`). Download it from IBKR, start it with `bin/run.sh root/conf.yaml`, log in at <https://localhost:5000>, then click **Connect / refresh**. On a Mac, AirPlay Receiver also uses port 5000: turn it off in System Settings > General > AirDrop & Handoff, or change the gateway's `listenPort`.
+
+Bracket orders send the entry plus a take-profit limit and a stop-loss as children, cancelling each other.
+
+**tvscan never places an order on its own.** The AI agent and Claude only suggest trades.
+
+---
+
+## Customising scans
+
+`tvscan init` writes a fully commented `tvscan.toml`. tvscan looks for its config in this order:
+
+1. `--config <path>`
+2. `./tvscan.toml`
+3. `~/.config/tvscan/config.toml`
+4. built-in defaults (the same file as [`tvscan.example.toml`](tvscan.example.toml))
+
+### A profile
+
+```toml
+[profiles.momentum]
+description          = "Strong trend, heavy volume, near highs"
+universe             = ["sp500", "ndx100"]   # sp500 | ndx100 | dow30 | all | custom
+min_price            = 20
+max_price            = 1000
+min_volume           = 1_000_000
+min_rel_volume       = 1.5        # 1.5x the 10-day average
+min_change_pct       = 1
+min_market_cap_b     = 10         # $10B+
+above_sma50          = true
+above_sma200         = true
+min_rsi              = 55
+max_rsi              = 80
+within_pct_of_52w_high = 5
+earnings_within_days = 30
+min_rating           = 0.1        # TradingView technical rating: Buy or better
+sectors              = ["Electronic Technology", "Technology Services"]
+exclude              = ["TSLA"]
+sort_by              = "rel_volume"
+sort_desc            = true
+limit                = 25
+extra_columns        = ["VWAP", "ATR", "Perf.W"]
+```
+
+Run it with `tvscan scan -p momentum` or `tvscan watch -p momentum`. Set `default_profile = "momentum"` under `[general]` to make it the default.
+
+### All filter fields
+
+| Field | Meaning |
+|---|---|
+| `universe` | Any of `sp500`, `ndx100`, `dow30`, `all` (every US stock), `custom` (uses `symbols`). Several lists are combined. |
+| `symbols` | Your tickers, for `custom`. |
+| `min_price`, `max_price` | Last price. |
+| `min_volume`, `min_avg_volume` | Today's volume / 10-day average volume. |
+| `min_rel_volume` | Today's volume ÷ the 10-day average. |
+| `min_change_pct`, `max_change_pct` | Today's % change. |
+| `min_abs_change_pct` | Moved at least this much, up or down. |
+| `min_gap_pct`, `max_gap_pct` | Opening gap %. |
+| `min_premarket_change_pct`, `max_premarket_change_pct` | Pre-market % change. |
+| `min_market_cap_b`, `max_market_cap_b` | Market cap in billions of dollars. |
+| `min_pe`, `max_pe` | P/E (TTM). |
+| `min_rsi`, `max_rsi` | Daily RSI(14). |
+| `above_sma50`, `above_sma200`, `above_ema20` | `true` = price above the average, `false` = below. |
+| `within_pct_of_52w_high`, `within_pct_of_52w_low` | Distance from the 52-week extremes. |
+| `earnings_within_days` | Next earnings date between today and N days out. |
+| `min_rating`, `max_rating` | TradingView technical rating, from -1 (strong sell) to +1 (strong buy). |
+| `sectors`, `exclude` | Include only these sectors / drop these tickers. |
+| `sort_by` | `volume`, `change`, `abs_change`, `rel_volume`, `gap`, `market_cap`, `rsi`, `price`, `earnings`, `rating`, `premarket`, or any TradingView field. |
+| `sort_desc`, `limit` | Sort direction and number of rows. |
+| `extra_filters` | Raw TradingView screener filters (see below). |
+| `extra_columns` | Extra TradingView fields to show as columns. |
+
+### Anything else: raw TradingView filters
+
+Any field from TradingView's stock screener works in `extra_filters`:
+
+```toml
+extra_filters = [
+  { left = "close",       operation = "greater",       right = "VWAP" },        # above VWAP
+  { left = "MACD.macd",   operation = "crosses_above", right = "MACD.signal" }, # MACD bullish cross
+  { left = "Perf.W",      operation = "greater",       right = 5 },             # up 5%+ this week
+  { left = "dividend_yield_recent", operation = "egreater", right = 2 },
+]
+```
+
+Operations: `greater`, `egreater` (>=), `less`, `eless` (<=), `equal`, `nequal`, `in_range`, `not_in_range`, `crosses`, `crosses_above`, `crosses_below`. `right` can be a number, a list or another field name.
+
+Useful field names: `close`, `open`, `high`, `low`, `volume`, `VWAP`, `ATR`, `ADX`, `RSI`, `RSI7`, `Stoch.K`, `MACD.macd`, `MACD.signal`, `EMA5/10/20/50/100/200`, `SMA5…SMA200`, `BB.upper`, `BB.lower`, `Perf.W`, `Perf.1M`, `Perf.3M`, `Perf.YTD`, `Volatility.D`, `beta_1_year`, `price_earnings_ttm`, `earnings_per_share_diluted_ttm`, `dividend_yield_recent`, `float_shares_outstanding`, `Recommend.All`, `Recommend.MA`, `Recommend.Other`.
+
+---
+
+## Price-level alerts
+
+Add levels to the config. Watch mode checks them on every refresh and alerts once when each level is crossed:
+
+```toml
+[[levels]]
+symbol = "NVDA"
+above  = 160.0
+note   = "Breakout over resistance"
+
+[[levels]]
+symbol = "TSLA"
+below  = 400.0
+note   = "Lost support"
+```
+
+Alerts show in the **Alerts** panel and, if `notify = true`, as a macOS notification with a terminal bell. The watch dashboard also alerts when:
+
+- a stock **enters** the scan (`NEW`), and
+- a **new headline** appears for a stock in the scan.
+
+---
+
+## Reading the TradingView chart
+
+`tvscan chart` and `tvscan watch` use AppleScript to look through the tabs of running browsers (Chrome, Brave, Edge, Arc, Safari) for a `tradingview.com/chart` page. If none is open and `auto_open = true`, it opens `chart_url` in the browser set in `[browser]` (or your default browser) and waits for the tab.
+
+From the tab title it reads the **symbol, exchange, last price and % change** (for example `SNDK 101.12 ▲ +12.27% NASDAQ`). It then adds the full scanner snapshot (volume, relative volume, RSI, SMA50/200, 52-week high, ATR, rating, earnings date) and the latest headlines.
+
+**First run:** macOS asks whether your terminal may control the browser. Click **OK**. If you clicked "Don't Allow", turn it back on in **System Settings → Privacy & Security → Automation**.
+
+**Optional: read the chart legend (OHLC and indicator values).** Set `read_js = true` under `[browser]`, then:
+
+- Chrome / Brave / Edge: menu **View → Developer → Allow JavaScript from Apple Events**
+- Safari: **Settings → Advanced → Show features for web developers**, then **Develop → Allow JavaScript from Apple Events**
+
+---
+
+## Using Claude skills
+
+tvscan finds every installed skill (any folder with a `SKILL.md`) in:
+
+- `~/.claude/skills` and `~/.claude/plugins` (Claude Code)
+- `~/Library/Application Support/Claude/local-agent-mode-sessions` (skills and plugins added in the Claude desktop app)
+- `./.claude/skills` and any folders in `[claude] skill_dirs`
+
+```bash
+tvscan skills                     # list them
+tvscan skills trader              # filter
+```
+
+`tvscan analyze` (and **✨ AI analysis** in the app) gathers the signal, the latest headlines, the analyst consensus and the investor mood for the symbol, adds the skill's `SKILL.md` to Claude's system prompt, and calls the Claude API (see [Claude AI analysis](#claude-ai-analysis)), or the Claude Code CLI if no API credentials are set.
+
+```bash
+tvscan analyze chart                                  # whatever is on your chart, default skill
+tvscan analyze NVDA -s trader-news                    # why is it moving?
+tvscan analyze AAPL -s trader-analyst                 # earnings breakdown
+tvscan analyze TSLA -s tradingview-breakout-alerts -a "Also suggest alert levels"
+tvscan analyze MSFT -s intraday-trading-playbook --dry-run   # show the prompt only
+```
+
+Settings (in `tvscan.toml`):
+
+```toml
+[claude]
+bin = ""                                   # empty = auto-detect
+default_skill = "tradingview-breakout-alerts"
+extra_args = ["--model", "claude-opus-5-5"]  # any extra `claude` CLI flags
+prompt_template = """ ... {symbol} ... {context} ... """
+```
+
+The CLI must be logged in. If you see `Not logged in · Please run /login`, run `claude` once in a terminal and type `/login`, or set `ANTHROPIC_API_KEY`. If the CLI isn't on your PATH, tvscan uses the copy bundled with the Claude desktop app; set `bin` to use a different one.
+
+---
+
+## Exporting results
+
+```bash
+tvscan scan -p breakout --export breakout.csv        # one snapshot
+tvscan scan -p breakout --json > breakout.json
+tvscan watch -p movers --export movers-log.csv       # appends every refresh, with a timestamp
+tvscan watch -p movers --export movers-log.json      # JSON Lines, one refresh per line
+```
+
+---
+
+## Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| `could not read Google Chrome tabs` | Allow your terminal under System Settings → Privacy & Security → Automation. |
+| Chart symbol is wrong | tvscan reads the tab title. Make sure the chart tab is the first TradingView chart tab, or close the others. |
+| `scanner error` | TradingView may be rate-limiting you. Use a longer `-i` interval. Check field names in `extra_filters`. |
+| Empty scan | Filters are too strict, or the market is closed and fields like `gap` or `premarket_change` are empty. |
+| `Claude Code CLI not found` | Install it (see [Install](#install)) or set `[claude] bin`. |
+| `Not logged in` from Claude | Run `ant auth login` (or set `ANTHROPIC_API_KEY`, or save a key in the app's Settings). The CLI fallback needs `claude` then `/login`. |
+| "tvscan can't be opened" | Right-click tvscan.app, choose **Open**, then **Open**. |
+| Agent shows no chart | Open a chart on tradingview.com. Allow tvscan under System Settings → Privacy & Security → Automation. |
+| IBKR "Not connected" | Start the Client Portal Gateway and log in at https://localhost:5000 first. |
+| IBKR orders rejected | Check the account has trading permissions for US stocks and market data; try a paper account. |
+
+---
+
+## Project layout
+
+```
+scripts/bundle-mac.sh   builds tvscan.app and the .dmg
+src/
+  bin/tvscan-app.rs  desktop app (egui): tabs, background agent, daily scheduler, IBKR
+  main.rs      CLI, watch loop, alerts, export
+  bars.rs      Yahoo price history (1D / 1H / 15m / 5m)
+  indicators.rs EMA, RSI, MACD, ATR, ADX, CHOP, Bollinger, pivots
+  signals.rs   breakout/breakdown signal, levels, avoid zones, Pine Script export
+  movers.rs    daily "can move today" scan
+  sentiment.rs catalyst tagging, headline tone, analyst consensus, investor mood
+  feeds.rs     news sources (TradingView + RSS/Atom)
+  research.rs  everything about one stock, fetched concurrently
+  ai.rs        Claude API client (+ Keychain, ant sign-in, CLI fallback)
+  ibkr.rs      IBKR Client Portal Gateway client
+  pool.rs      six-agent pool, worker slots, journal, Learner (weights + grading)
+  ml.rs        features, triple-barrier labels, random forest, walk-forward training
+  backtest.rs  out-of-sample strategy comparison
+  patterns.rs  Parabolic SAR and candlestick patterns
+  config.rs    config file + profile model
+  scanner.rs   TradingView screener client and filter builder
+  news.rs      TradingView headlines
+  browser.rs   find/open/read the TradingView chart (AppleScript)
+  skills.rs    Claude skill discovery + Claude Code CLI runner
+  display.rs   tables and formatting
+tvscan.example.toml   documented default config (also built into the binary)
+```
+
+Run the tests with `cargo test`.
+
+## License
+
+MIT

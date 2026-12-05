@@ -1,0 +1,47 @@
+[package]
+name = "tvscan"
+version = "0.1.0"
+edition = "2021"
+description = "Fast TradingView chart reader + S&P 500 / NASDAQ-100 market scanner with Claude skills integration"
+license = "MIT"
+readme = "README.md"
+
+[lib]
+name = "tvscan"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tvscan"
+path = "src/main.rs"
+
+[[bin]]
+name = "tvscan-app"
+path = "src/bin/tvscan-app.rs"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive"] }
+colored = "2"
+comfy-table = "7"
+dirs = "5"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "process", "signal", "io-util"] }
+toml = "0.8"
+walkdir = "2"
+feed-rs = "2"
+keyring = { version = "3", features = ["apple-native"] }
+chrono-tz = "0.10"
+eframe = "0.31"
+egui_plot = "0.31"
+egui_extras = "0.31"
+ibapi = "6.1"
+futures = "0.3.34"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
