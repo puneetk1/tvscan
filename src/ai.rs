@@ -17,7 +17,7 @@ pub enum Credential {
     Bearer(String),
 }
 
-/// API key from $ANTHROPIC_API_KEY, then the macOS Keychain, then an `ant auth login` profile.
+/// API key from $ANTHROPIC_API_KEY, then the Keychain / Credential Manager, then an `ant auth login` profile.
 pub fn credential() -> Option<Credential> {
     if let Ok(k) = std::env::var("ANTHROPIC_API_KEY") {
         if !k.trim().is_empty() {
@@ -27,7 +27,7 @@ pub fn credential() -> Option<Credential> {
     if let Some(k) = keychain_get() {
         return Some(Credential::ApiKey(k));
     }
-    let out = std::process::Command::new("ant").args(["auth", "print-credentials", "--access-token"]).output().ok()?;
+    let out = crate::platform::no_window(&mut std::process::Command::new("ant")).args(["auth", "print-credentials", "--access-token"]).output().ok()?;
     let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (out.status.success() && !tok.is_empty()).then_some(Credential::Bearer(tok))
 }
@@ -176,7 +176,7 @@ async fn call_cli(system: &str, user: &str) -> Result<AiReport> {
     let bin = crate::skills::claude_bin(&cfg).context(
         "No Claude credentials. Add an Anthropic API key in Settings (or run `ant auth login`), or install and log in to the Claude Code CLI.",
     )?;
-    let out = tokio::process::Command::new(bin)
+    let out = crate::platform::no_window_tokio(&mut tokio::process::Command::new(bin))
         .args(["-p", user, "--append-system-prompt", system])
         .stdin(std::process::Stdio::null())
         .output()

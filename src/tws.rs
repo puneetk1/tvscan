@@ -64,8 +64,34 @@ pub async fn detect(cfg: &IbkrCfg) -> Option<u16> {
     None
 }
 
+/// A readable name for an installed gateway ("IB Gateway 10.30", "TWS").
+pub fn app_name(p: &std::path::Path) -> String {
+    let stem = p.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    match stem.to_ascii_lowercase().as_str() {
+        "ibgateway" => "IB Gateway".into(),
+        "tws" => "TWS".into(),
+        _ => stem,
+    }
+}
+
 /// Where IB Gateway / TWS is installed (newest first), for the "Start IB Gateway" button.
 pub fn find_apps() -> Vec<std::path::PathBuf> {
+    if cfg!(windows) {
+        // IBKR's Windows installers use C:\Jts\ibgateway\<version>\ibgateway.exe and C:\Jts\<version>\tws.exe.
+        let mut out = vec![];
+        for e in walkdir::WalkDir::new("C:\\Jts").max_depth(3).into_iter().flatten() {
+            let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if n == "ibgateway.exe" || n == "tws.exe" {
+                out.push(e.path().to_path_buf());
+            }
+        }
+        // Gateway before TWS, newest version first.
+        out.sort_by(|a, b| {
+            let gw = |p: &std::path::PathBuf| p.to_string_lossy().to_ascii_lowercase().contains("ibgateway");
+            gw(b).cmp(&gw(a)).then(b.cmp(a))
+        });
+        return out;
+    }
     let mut roots = vec![std::path::PathBuf::from("/Applications")];
     if let Some(h) = dirs::home_dir() {
         roots.push(h.join("Applications"));

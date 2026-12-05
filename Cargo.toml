@@ -36,7 +36,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "proce
 toml = "0.8"
 walkdir = "2"
 feed-rs = "2"
-keyring = { version = "3", features = ["apple-native"] }
+keyring = { version = "3", features = ["apple-native", "windows-native"] }
 chrono-tz = "0.10"
 eframe = "0.31"
 egui_plot = "0.31"

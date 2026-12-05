@@ -1,4 +1,7 @@
-//! tvscan desktop app (macOS): live scanner, daily movers, chart analysis with breakout
+// No console window behind the app on Windows.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+//! tvscan desktop app (macOS and Windows): live scanner, daily movers, chart analysis with breakout
 //! signals, Claude AI analyst, news sources, background chart agent and IBKR trading.
 
 use eframe::egui::{self, Color32, RichText};
@@ -256,7 +259,7 @@ fn live_chart_show(lc: &Lc, ticker: &str, tf: Timeframe, open: bool) -> anyhow::
     if !open {
         return Ok(());
     }
-    let exe = std::env::current_exe()?.with_file_name("tvscan-chart");
+    let exe = std::env::current_exe()?.with_file_name(tvscan::platform::exe_name("tvscan-chart"));
     let mut child = std::process::Command::new(&exe)
         .arg(ticker)
         .arg(tv_interval(tf))
@@ -2862,7 +2865,7 @@ impl App {
     }
 
     fn ui_alpaca_connect(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.label(RichText::new("Create API keys in your Alpaca dashboard (Paper trading keys are separate from live ones). They are stored in your macOS Keychain.").weak());
+        ui.label(RichText::new(format!("Create API keys in your Alpaca dashboard (Paper trading keys are separate from live ones). They are stored in your {}.", tvscan::platform::KEY_STORE)).weak());
         ui.horizontal(|ui| {
             let before = self.edit.broker.alpaca_paper;
             ui.selectable_value(&mut self.edit.broker.alpaca_paper, true, "Paper (simulated)");
@@ -2881,7 +2884,7 @@ impl App {
             ui.add(egui::TextEdit::singleline(&mut self.alp_key_input).desired_width(200.0).hint_text(if has { "saved" } else { "PK…" }));
             ui.label("Secret");
             ui.add(egui::TextEdit::singleline(&mut self.alp_secret_input).password(true).desired_width(260.0).hint_text(if has { "saved" } else { "secret key" }));
-            if ui.button("Save to Keychain").clicked() {
+            if ui.button(format!("Save to {}", tvscan::platform::KEY_STORE_SHORT)).clicked() {
                 match alpaca::save_keys(paper, &self.alp_key_input, &self.alp_secret_input) {
                     Ok(_) => {
                         self.alp_key_input.clear();
@@ -2969,9 +2972,9 @@ impl App {
                 }
                 let apps = tws::find_apps();
                 if let Some(app) = apps.first() {
-                    let name = app.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    let name = tws::app_name(app);
                     if ui.button(format!("Start {name}")).on_hover_text(app.display().to_string()).clicked() {
-                        let _ = std::process::Command::new("open").arg(app).spawn();
+                        let _ = tvscan::platform::launch(app);
                         lock(&self.s).ib_msg = format!("Starting {name}: log in there; tvscan connects automatically once its API is up.");
                     }
                 } else {
@@ -3259,10 +3262,10 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label("Anthropic API key");
                 ui.add(egui::TextEdit::singleline(&mut self.api_key_input).password(true).desired_width(320.0).hint_text(if self.has_key { "saved — enter a new one to replace" } else { "sk-ant-…" }));
-                if ui.button("Save to Keychain").clicked() {
+                if ui.button(format!("Save to {}", tvscan::platform::KEY_STORE_SHORT)).clicked() {
                     match ai::keychain_set(&self.api_key_input) {
                         Ok(_) => {
-                            self.settings_msg = "API key saved in your macOS Keychain.".into();
+                            self.settings_msg = format!("API key saved in your {}.", tvscan::platform::KEY_STORE);
                             self.api_key_input.clear();
                         }
                         Err(e) => self.settings_msg = format!("Could not save key: {e}"),
@@ -3275,7 +3278,7 @@ impl App {
                 }
             });
             ui.label(RichText::new(if self.has_key {
-                "✓ Claude credentials found (env, Keychain or `ant auth login`)."
+                "✓ Claude credentials found (env, saved key or `ant auth login`)."
             } else {
                 "No API credentials: AI features will use the Claude Code CLI if it is installed and logged in. Get a key at console.anthropic.com, or run `ant auth login`."
             }).weak());
@@ -3308,10 +3311,10 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label("TipRanks API key");
                 ui.add(egui::TextEdit::singleline(&mut self.tr_key_input).password(true).desired_width(320.0).hint_text(if self.has_tr_key { "saved — enter a new one to replace" } else { "tr_live_…" }));
-                if ui.button("Save to Keychain").clicked() {
+                if ui.button(format!("Save to {}", tvscan::platform::KEY_STORE_SHORT)).clicked() {
                     match tipranks::keychain_set(&self.tr_key_input) {
                         Ok(_) => {
-                            self.settings_msg = "TipRanks key saved in your macOS Keychain.".into();
+                            self.settings_msg = format!("TipRanks key saved in your {}.", tvscan::platform::KEY_STORE);
                             self.tr_key_input.clear();
                         }
                         Err(e) => self.settings_msg = format!("Could not save key: {e}"),
@@ -3368,21 +3371,25 @@ impl App {
                 ui.add(egui::DragValue::new(&mut self.edit.general.refresh_secs).range(10..=3600).suffix(" s"));
                 ui.end_row();
                 ui.label("Notifications");
-                ui.checkbox(&mut self.edit.general.notify, "macOS notifications for new scan hits and signals");
+                ui.checkbox(&mut self.edit.general.notify, "Desktop notifications for new scan hits and signals");
                 ui.end_row();
                 ui.label("TradingView");
                 ui.checkbox(&mut self.edit.browser.auto_open, "Open TradingView automatically if no chart is open");
                 ui.end_row();
                 ui.label("Browser");
+                if !cfg!(target_os = "macos") {
+                    ui.label(RichText::new("Your default browser").weak());
+                } else {
                 egui::ComboBox::from_id_salt("browser").selected_text(&self.edit.browser.browser).show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.edit.browser.browser, "auto".to_string(), "auto");
                     for b in browser::BROWSERS {
                         ui.selectable_value(&mut self.edit.browser.browser, b.to_string(), *b);
                     }
                 });
+                }
                 ui.end_row();
             });
-            ui.label(RichText::new("Scan profiles, filters and price-level alerts are edited in ~/.config/tvscan/config.toml (see the README).").weak());
+            ui.label(RichText::new(format!("Scan profiles, filters and price-level alerts are edited in {} (see the README).", tvscan::config::Config::user_path().map(|p| p.display().to_string()).unwrap_or_else(|| "~/.config/tvscan/config.toml".into()))).weak());
             ui.separator();
             if ui.button(RichText::new("Save settings").strong()).clicked() {
                 let mut c = self.cfg();

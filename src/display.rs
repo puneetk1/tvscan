@@ -254,11 +254,7 @@ pub fn print_chart(c: &ChartInfo, snap: Option<&Row>) {
     }
 }
 
-/// macOS notification banner (best effort).
+/// Desktop notification banner (best effort).
 pub fn notify(title: &str, msg: &str) {
-    let clean = |s: &str| s.replace('\\', "").replace('"', "'");
-    let _ = std::process::Command::new("osascript")
-        .arg("-e")
-        .arg(format!(r#"display notification "{}" with title "{}""#, clean(msg), clean(title)))
-        .spawn();
+    crate::platform::notify(title, msg);
 }

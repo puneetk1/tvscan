@@ -17,6 +17,7 @@ pub mod patterns;
 pub mod plan;
 pub mod pool;
 pub mod scanner;
+pub mod platform;
 pub mod sectors;
 pub mod tws;
 pub mod sentiment;

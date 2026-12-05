@@ -520,11 +520,7 @@ fn notify(enabled: bool, msg: &str) {
         return;
     }
     print!("\x07");
-    let m = msg.replace('\\', "").replace('"', "'");
-    let _ = std::process::Command::new("osascript")
-        .arg("-e")
-        .arg(format!(r#"display notification "{m}" with title "tvscan""#))
-        .spawn();
+    tvscan::platform::notify("tvscan", msg);
 }
 
 #[allow(clippy::too_many_arguments)]

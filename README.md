@@ -1,8 +1,8 @@
 # tvscan
 
-A fast market scanner and trading assistant for US stocks, written in Rust. You can use it as a **Mac desktop app** (`tvscan.app`) or as a **command-line tool** (`tvscan`). It:
+A fast market scanner and trading assistant for US stocks, written in Rust. You can use it as a **desktop app for Mac and Windows** or as a **command-line tool** (`tvscan`). **[Download the latest version](https://github.com/puneetk1/tvscan/releases/latest)**: the Windows installer (`…-windows-x64-setup.exe`), a Windows `.zip`, or the Mac `.dmg`. It:
 
-- **Reads the TradingView chart open in your browser** (Chrome, Brave, Edge, Arc or Safari on macOS), or opens TradingView for you if no chart is open.
+- **Reads the TradingView chart open in your browser** (Chrome, Brave, Edge, Arc or Safari on macOS), or opens TradingView for you if no chart is open. On Windows it opens TradingView in your default browser and shows TradingView's live chart in its own window.
 - **Runs a pool of six cooperating agents** (Scout, Technician, Quant, News Analyst, Risk Manager, Learner) on a shared pool of worker slots. They vote on each candidate, the Risk Manager sizes and vetoes trades, and the Learner grades every call afterwards and shifts weight to the agents that were right.
 - **Learns with machine learning:** a random-forest model trained on 5 years of S&P 500 / NASDAQ-100 history, validated walk-forward on three years it never saw, with S&P 500 regime and relative-strength features, backtested against the rule-based strategy, and retrained weekly.
 - **Runs an AI agent on that chart.** It pulls the price history, applies EMA 20/50/200, RSI, MACD, ADX, Choppiness, Bollinger Bands, ATR and volume, and signals **breakouts to buy, breakdowns to sell, setups to watch and areas to avoid**. Each signal comes with an entry, stop and target.
@@ -47,9 +47,21 @@ One scan of the S&P 500 + NASDAQ-100 (about 517 stocks) takes about 300 ms. The 
 
 ## Desktop app
 
-### Install it
+### Install on Windows
 
-Build the app and the disk image (needs Rust, see [Install](#install)):
+1. Download `tvscan-<version>-windows-x64-setup.exe` from the [latest release](https://github.com/puneetk1/tvscan/releases/latest) and run it. It installs for your user only and needs no admin rights. Or download the `.zip`, unzip it anywhere and run `tvscan-app.exe`.
+2. The app isn't code-signed, so Windows SmartScreen may say *Windows protected your PC*. Click **More info**, then **Run anyway**.
+3. Start **tvscan** from the Start menu.
+
+Works on Windows 10 and 11 (64-bit). The live chart window uses Microsoft Edge WebView2, which Windows 11 includes; on Windows 10 install the [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) if the chart window stays blank. API keys are saved in **Windows Credential Manager**, settings in `%USERPROFILE%\.config\tvscan\config.toml`. **Start IB Gateway** finds IB Gateway or TWS installed under `C:\Jts`.
+
+Differences from the Mac version: tvscan can't read or switch a chart tab already open in your browser (that uses AppleScript on the Mac). Use **📈 Live chart** instead, which works the same on both.
+
+To build it yourself on Windows, install [Rust](https://rustup.rs) (with the Visual Studio C++ build tools it offers) and run `.\scripts\package-windows.ps1`. It writes the `.zip` to `dist\`, and the installer too if [Inno Setup](https://jrsoftware.org/isinfo.php) is installed.
+
+### Install on Mac
+
+Download the `.dmg` from the [latest release](https://github.com/puneetk1/tvscan/releases/latest) (Apple silicon), or build the app and the disk image (needs Rust, see [Install](#install)):
 
 ```bash
 ./scripts/bundle-mac.sh             # makes dist/tvscan.app and dist/tvscan-0.1.0.dmg
@@ -66,12 +78,12 @@ Or open `dist/tvscan-0.1.0.dmg` and drag **tvscan** onto **Applications**. The a
 | **Today's Movers** | Stocks likely to move today and why: catalyst (Earnings, Deal/M&A, Analyst, Regulatory, Guidance…), pre-market move, gap, relative volume, investor mood, and headlines with links. Runs on its own every weekday at 08:45 New York time. **✨ AI morning brief** asks Claude for a ranked summary. |
 | **Analyze** | Type a ticker or a company name: suggestions appear as you type (↑/↓ and Enter to pick). Choose 1D / 1H / 15m / 5m. You get candles with EMA 20/50/200 and Bollinger Bands, breakout and breakdown lines, support/resistance, shaded avoid zones, entry/stop/target, and an RSI pane. Alongside: the signal and the reasons for it, an indicator table, investor mood, analysts, headlines, and **✨ AI analysis**, where you can ask your own question. **Show on TradingView** switches your browser chart, **Copy Pine Script** gives you the same levels as a TradingView indicator, and **Trade this plan** fills in the order ticket. **📈 Live chart** opens TradingView's own live chart in a separate window (sign in to TradingView there once to use your subscription); it follows the stock you analyse. The **Analysts & earnings** card shows the consensus, average target, next earnings date and time, expected EPS and revenue, and, with a TipRanks key, the Smart Score, top-analyst view, beat record and typical earnings move. |
 | **News** | Turn sources on or off, add any RSS/Atom feed (a URL with `{symbol}` becomes a per-stock feed), and read market or per-stock headlines tagged by catalyst and tone. |
-| **AI Agent** | Turn the chart agent on or off and set how often it checks, optionally ask Claude to confirm each BUY/SELL, and see the signal log. A macOS notification fires when a BUY or SELL signal appears. |
+| **AI Agent** | Turn the chart agent on or off and set how often it checks, optionally ask Claude to confirm each BUY/SELL, and see the signal log. A desktop notification fires when a BUY or SELL signal appears. |
 | **Stock Ideas** | TipRanks' top-rated, trending and top Smart Score stocks, filtered by category. Needs a TipRanks API key. |
 | **Agent Pool** | A live activity feed of what each agent fetched, read, voted, decided and learned (filter by agent or kind), cards showing what each agent is doing right now, its trust weight, jobs and errors, and counters of everything fetched since start; today's proposals with each agent's vote, size, entry/stop/target and (optionally) Claude's thesis; the candidates the pool passed on and why; **Review trade** fills the order ticket. Settings for interval, threshold, account size, risk per trade and watchlist. |
 | **Learning** | "Is it getting better at picking stocks?": hit rate, last-20 hit rate, average R and AUC over time, each agent's trust weight over time, and the latest lessons. Below that, the ML model's out-of-sample scores, the backtest table and equity curves (rules vs ML vs rules + ML), feature importance, each agent's track record and every graded call. **Retrain model now** and **Grade past calls** buttons. |
 | **Trade** | Choose a broker: Interactive Brokers, Alpaca (paper or live) or another broker. For IBKR, connect to the gateway, pick an account (PAPER or LIVE MONEY badge), fill an order ticket (limit/market, optional stop-loss and take-profit bracket, DAY/GTC), review it and confirm. Also shows positions and open orders, with cancel. |
-| **Settings** | ☀ Light / 🌙 Dark theme (also in the top bar), TipRanks API key, Anthropic API key (stored in your macOS Keychain), model, effort, web search, the default Claude skill, daily scan time, refresh rate, notifications, browser. |
+| **Settings** | ☀ Light / 🌙 Dark theme (also in the top bar), TipRanks API key, Anthropic API key (stored in your macOS Keychain or Windows Credential Manager), model, effort, web search, the default Claude skill, daily scan time, refresh rate, notifications, browser. |
 
 Settings are saved to `~/.config/tvscan/config.toml`, the same file the CLI uses.
 
@@ -149,7 +161,7 @@ Open a new terminal afterwards, or run `source "$HOME/.cargo/env"`.
 ### 2. Build tvscan
 
 ```bash
-git clone https://github.com/<you>/tvscan.git
+git clone https://github.com/puneetk1/tvscan.git
 cd tvscan
 cargo build --release
 ```
@@ -162,11 +174,13 @@ cargo install --path .
 
 This puts `tvscan` in `~/.cargo/bin`, which is already on your PATH.
 
-### 3. Build the Mac app (optional)
+### 3. Build the desktop app (optional)
 
 ```bash
 ./scripts/bundle-mac.sh --install
 ```
+
+On Windows, in PowerShell: `.\scripts\package-windows.ps1` (see [Install on Windows](#install-on-windows)).
 
 ### 4. Sign in to Claude (optional, for the AI features)
 
@@ -343,7 +357,7 @@ AI features call the Claude API directly (model `claude-opus-5-5` with adaptive 
 Credentials, in the order tvscan looks for them:
 
 1. `ANTHROPIC_API_KEY`
-2. a key saved in the macOS Keychain from the app's Settings tab (service `tvscan`)
+2. a key saved in the macOS Keychain / Windows Credential Manager from the app's Settings tab (service `tvscan`)
 3. `ant auth login` (browser sign-in)
 4. otherwise the Claude Code CLI (`claude -p`), if installed and logged in
 
@@ -409,7 +423,7 @@ Bracket orders send the entry plus a take-profit limit and a stop-loss as childr
 
 On the **Trade** tab, pick the broker at the top.
 
-- **Alpaca**: create API keys in your Alpaca dashboard (paper keys first), paste the key ID and secret on the Trade tab and click **Save to Keychain**. They go into your macOS Keychain (or set `ALPACA_KEY_ID` / `ALPACA_SECRET_KEY`). Switch between **Paper** and **Live** with the toggle; each has its own keys. You see the account, positions and open orders, and orders go through the same review and confirm step as IBKR. A stop-loss plus a take-profit is sent as a bracket order; just one of them as a one-triggers-other order.
+- **Alpaca**: create API keys in your Alpaca dashboard (paper keys first), paste the key ID and secret on the Trade tab and click **Save to Keychain** (**Save to Credential Manager** on Windows). They go into your macOS Keychain or Windows Credential Manager (or set `ALPACA_KEY_ID` / `ALPACA_SECRET_KEY`). Switch between **Paper** and **Live** with the toggle; each has its own keys. You see the account, positions and open orders, and orders go through the same review and confirm step as IBKR. A stop-loss plus a take-profit is sent as a bracket order; just one of them as a one-triggers-other order.
 - **Other brokers** (Schwab, Fidelity, E*TRADE, Robinhood, Webull, moomoo, tastytrade, Tradier, Firstrade, or any URL): tvscan has no API connection to these. It builds and checks the order, copies it to the clipboard and opens the broker's site, where you place it yourself.
 
 Saved in `[broker]` in the config file (`kind = "ibkr" | "alpaca" | "other"`).
@@ -529,7 +543,7 @@ below  = 400.0
 note   = "Lost support"
 ```
 
-Alerts show in the **Alerts** panel and, if `notify = true`, as a macOS notification with a terminal bell. The watch dashboard also alerts when:
+Alerts show in the **Alerts** panel and, if `notify = true`, as a desktop notification with a terminal bell. The watch dashboard also alerts when:
 
 - a stock **enters** the scan (`NEW`), and
 - a **new headline** appears for a stock in the scan.
@@ -620,6 +634,8 @@ tvscan watch -p movers --export movers-log.json      # JSON Lines, one refresh p
 
 ```
 scripts/bundle-mac.sh   builds tvscan.app and the .dmg
+scripts/package-windows.ps1  builds the Windows .zip and installer (packaging/windows/tvscan.iss)
+.github/workflows/build.yml  builds Windows and Mac on GitHub; a v* tag publishes a release
 src/
   bin/tvscan-app.rs  desktop app (egui): tabs, background agent, daily scheduler, brokers
   bin/tvscan-chart.rs live TradingView chart window (WebView helper)
@@ -633,6 +649,7 @@ src/
   research.rs  everything about one stock, fetched concurrently
   ai.rs        Claude API client (+ Keychain, ant sign-in, CLI fallback)
   ibkr.rs      IBKR Client Portal Gateway client
+  platform.rs  macOS / Windows differences (links, notifications, key storage)
   alpaca.rs    Alpaca trading API client, other-broker list
   tipranks.rs  TipRanks API client (analysts, earnings, stock ideas)
   sectors.rs   friendly categories built on TradingView sectors

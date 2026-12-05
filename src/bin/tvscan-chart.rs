@@ -1,3 +1,6 @@
+// No console window behind the chart on Windows.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 //! Live TradingView chart window for tvscan.
 //!
 //! Opens tradingview.com/chart in a native web view, so you sign in once with your own
@@ -59,7 +62,11 @@ fn main() -> wry::Result<()> {
         .with_inner_size(LogicalSize::new(1280.0, 820.0))
         .build(&event_loop)
         .expect("chart window");
-    let webview = WebViewBuilder::new().with_url(chart_url(&first, &interval)).build(&window)?;
+    // Keep the browser profile (your TradingView sign-in) in a folder we can write to: on
+    // Windows the default is next to the .exe, which is read-only under Program Files.
+    let data_dir = dirs::data_local_dir().map(|d| d.join("tvscan").join("chart-webview"));
+    let mut web_context = wry::WebContext::new(data_dir);
+    let webview = WebViewBuilder::new_with_web_context(&mut web_context).with_url(chart_url(&first, &interval)).build(&window)?;
 
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;

@@ -1,4 +1,7 @@
-//! Find / open / read the TradingView chart in a running browser (macOS, via AppleScript).
+//! Find / open / read the TradingView chart in a running browser.
+//!
+//! Reading and switching an open chart tab uses AppleScript, so it works on macOS only. On
+//! Windows tvscan opens TradingView in your default browser and uses its own live chart window.
 
 use crate::config::BrowserCfg;
 use anyhow::{bail, Context, Result};
@@ -27,6 +30,9 @@ pub struct ChartInfo {
 }
 
 fn osascript(script: &str) -> Result<String> {
+    if !cfg!(target_os = "macos") {
+        bail!("reading the browser's chart tab works on macOS only");
+    }
     let out = Command::new("osascript").arg("-e").arg(script).output().context("running osascript")?;
     if !out.status.success() {
         bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
@@ -35,6 +41,9 @@ fn osascript(script: &str) -> Result<String> {
 }
 
 fn is_running(app: &str) -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
     Command::new("pgrep")
         .args(["-xq", app])
         .status()
@@ -103,16 +112,7 @@ pub fn find_chart_tab() -> Option<Tab> {
 /// Open TradingView in the configured browser (or the default one).
 pub fn open_chart(cfg: &BrowserCfg, symbol: Option<&str>) -> Result<()> {
     let url = chart_url(&cfg.chart_url, symbol);
-    let mut cmd = Command::new("open");
-    if cfg.browser != "auto" && !cfg.browser.is_empty() {
-        cmd.args(["-a", &cfg.browser]);
-    }
-    cmd.arg(&url);
-    let st = cmd.status().context("running `open`")?;
-    if !st.success() {
-        bail!("could not open {url}");
-    }
-    Ok(())
+    crate::platform::open_url(&url, &cfg.browser).with_context(|| format!("could not open {url}"))
 }
 
 fn chart_url(base: &str, symbol: Option<&str>) -> String {
@@ -135,6 +135,9 @@ pub async fn ensure_chart(cfg: &BrowserCfg) -> Result<Tab> {
     }
     eprintln!("No TradingView chart open - opening {} ...", cfg.chart_url);
     open_chart(cfg, None)?;
+    if !cfg!(target_os = "macos") {
+        bail!("opened TradingView in your browser; reading the chart tab back works on macOS only");
+    }
     for _ in 0..20 {
         tokio::time::sleep(Duration::from_secs(1)).await;
         if let Some(t) = find_chart_tab() {
@@ -148,6 +151,9 @@ pub async fn ensure_chart(cfg: &BrowserCfg) -> Result<Tab> {
 pub fn set_symbol(cfg: &BrowserCfg, tab: &Tab, symbol: &str) -> Result<()> {
     let base = tab.url.split('?').next().unwrap_or(&cfg.chart_url);
     let url = chart_url(base, Some(symbol));
+    if !cfg!(target_os = "macos") {
+        return crate::platform::open_url(&url, &cfg.browser).context("could not open the chart");
+    }
     let script = format!(
         r#"tell application "{}" to set URL of tab {} of window {} to "{}""#,
         tab.browser,

@@ -113,16 +113,19 @@ pub fn claude_bin(cfg: &ClaudeCfg) -> Option<PathBuf> {
         let p = expand(&cfg.bin);
         return p.exists().then_some(p);
     }
-    if let Ok(path) = std::env::var("PATH") {
-        for d in path.split(':') {
-            let p = Path::new(d).join("claude");
-            if p.is_file() {
-                return Some(p);
+    let names: &[&str] = if cfg!(windows) { &["claude.exe", "claude.cmd"] } else { &["claude"] };
+    if let Some(path) = std::env::var_os("PATH") {
+        for d in std::env::split_paths(&path) {
+            for n in names {
+                let p = d.join(n);
+                if p.is_file() {
+                    return Some(p);
+                }
             }
         }
     }
     let home = dirs::home_dir()?;
-    for c in [".claude/local/claude", ".local/bin/claude", ".npm-global/bin/claude"] {
+    for c in [".claude/local/claude", ".local/bin/claude", ".npm-global/bin/claude", ".local/bin/claude.exe", "AppData/Roaming/npm/claude.cmd"] {
         let p = home.join(c);
         if p.is_file() {
             return Some(p);
@@ -166,7 +169,7 @@ pub async fn run(cfg: &ClaudeCfg, skill: &Skill, prompt: &str, dry_run: bool) ->
         return Ok(());
     }
 
-    let mut child = tokio::process::Command::new(&bin)
+    let mut child = crate::platform::no_window_tokio(&mut tokio::process::Command::new(&bin))
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
