@@ -171,6 +171,17 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<StocksCmd>,
     },
+    /// Quant Lab: six research agents test published intraday strategies on each stock and give today's entry, stop and exit
+    Quant {
+        /// Tickers (default: the Quant Lab selection, or My stocks)
+        symbols: Vec<String>,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+        /// Show the agents' memory: playbook, lessons, changelog
+        #[arg(long)]
+        memory: bool,
+    },
     /// Trade plan per stock: ENTER, UPCOMING, WAIT, STAY AWAY or EXIT, with entry/stop/target
     Plan {
         /// Tickers (default: My stocks)
@@ -364,6 +375,7 @@ async fn run() -> Result<()> {
         Cmd::Learn { retrain } => learn_cmd(&cfg, retrain).await?,
         Cmd::Stocks { action } => stocks_cmd(cfg, &source, action.unwrap_or(StocksCmd::List))?,
         Cmd::Plan { symbols, json } => plan_cmd(&cfg, symbols, json).await?,
+        Cmd::Quant { symbols, json, memory } => quant_cmd(&cfg, symbols, json, memory).await?,
     }
     Ok(())
 }
@@ -854,6 +866,77 @@ async fn movers_cmd(cfg: &Config, limit: usize, with_ai: bool, json: bool) -> Re
         let brief = ai::movers_brief(sc.http(), &ai_opts(cfg), &serde_json::to_value(&rep.movers)?).await?;
         println!("\n{}", brief.text);
     }
+    Ok(())
+}
+
+async fn quant_cmd(cfg: &Config, symbols: Vec<String>, json: bool, memory: bool) -> Result<()> {
+    use tvscan::quant::{self, Memory, Strat, Verdict};
+    if memory {
+        let m = Memory::load();
+        if json {
+            println!("{}", serde_json::to_string_pretty(&m)?);
+            return Ok(());
+        }
+        println!("{} v{} (updated {})", "quant playbook".bold(), m.version, m.updated);
+        for s in Strat::ALL {
+            println!("\n  {} · weight {:.2}", s.name().bold(), m.weight(s));
+            println!("    setting: {}", m.active_variant(s).describe(s).dimmed());
+            for l in m.lessons.get(s.key()).into_iter().flatten() {
+                println!("    {} {l}", "·".dimmed());
+            }
+        }
+        println!("\n  {}", "changelog".bold());
+        for c in m.changelog.iter().rev().take(10) {
+            println!("    {c}");
+        }
+        return Ok(());
+    }
+    let syms = if symbols.is_empty() { quant::selected(cfg) } else { symbols };
+    if syms.is_empty() {
+        bail!("no stocks: add some to My stocks (tvscan stocks add AAPL) or pass tickers");
+    }
+    let sc = Scanner::new()?;
+    let t0 = Instant::now();
+    let rep = quant::run(sc.http(), &syms).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rep)?);
+        return Ok(());
+    }
+    println!(
+        "{} {} stocks · plans for {} · playbook v{} ({} ms)",
+        "quant lab".bold(),
+        rep.stocks.len(),
+        rep.for_day,
+        rep.playbook_version,
+        t0.elapsed().as_millis()
+    );
+    for a in &rep.stocks {
+        let v = match a.verdict {
+            Verdict::Long => a.verdict.label().green().bold(),
+            Verdict::Short => a.verdict.label().red().bold(),
+            Verdict::Either => a.verdict.label().yellow().bold(),
+            Verdict::NoTrade => a.verdict.label().dimmed(),
+        };
+        println!("\n  {:<6} {:<9} {:>3}%  {:.2}  ATR {:.2}", a.symbol.bold(), v, a.confidence, a.price, a.atr);
+        if let Some(e) = &a.error {
+            println!("         {}", e.red());
+            continue;
+        }
+        println!("         {}", a.headline);
+        for w in a.why.iter().take(4) {
+            println!("         {} {}", "·".dimmed(), w.dimmed());
+        }
+    }
+    if !rep.followups.is_empty() {
+        println!("\n  {}", "follow-ups on earlier plans".bold());
+        for f in &rep.followups {
+            println!("    {} {:<6} {}: {}", f.date, f.symbol, f.strategy, f.outcome);
+        }
+    }
+    for c in &rep.changes {
+        println!("  {} {c}", "playbook:".cyan());
+    }
+    println!("\n  {}", "Research only, from 60 days of delayed 5-minute bars. Not investment advice.".dimmed());
     Ok(())
 }
 

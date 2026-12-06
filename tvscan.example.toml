@@ -202,6 +202,11 @@ after_close_et = "16:20"
 max_picks = 12
 per_sector = 2           # at most this many from one sector
 
+[quant]
+auto_run = true          # research the selected stocks before the open and after the close
+selected = []            # stocks from My stocks to research; empty = all of them
+max_stocks = 20
+
 [ibkr]
 mode = "tws"              # "tws" = IB Gateway / TWS socket API, "web" = Client Portal Gateway
 tws_host = "127.0.0.1"

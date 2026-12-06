@@ -23,6 +23,7 @@ use tvscan::feeds::Source;
 use tvscan::ibkr::{self, Ibkr, LiveOrder, OrderType, Outcome, Position, Side, Ticket};
 use tvscan::movers::{self, MoversReport};
 use tvscan::targets::{self, Bias, Target, TargetsReport};
+use tvscan::quant::{self, QuantReport, Strat, Verdict};
 use tvscan::news::NewsItem;
 use tvscan::pool::{self, Pool, Role};
 use tvscan::research::{self, Research};
@@ -397,6 +398,7 @@ struct Busy {
     ideas: bool,
     ai_test: bool,
     targets: bool,
+    quant: bool,
 }
 
 #[derive(Default)]
@@ -411,6 +413,8 @@ struct Shared {
     movers_last_day: String,
     /// Today's targets (BUY / SHORT / WATCH signals), saved to disk between runs.
     targets: Option<TargetsReport>,
+    /// Quant Lab: today's plans from the research agents (saved to disk between runs).
+    quant: Option<QuantReport>,
     brief: Option<AiReport>,
     research: Option<Research>,
     ai: Option<AiReport>,
@@ -478,6 +482,7 @@ fn err(s: &S, ctx: &egui::Context, e: impl std::fmt::Display) {
 enum Tab {
     Dashboard,
     Targets,
+    Quant,
     Movers,
     Ideas,
     Analyze,
@@ -522,6 +527,9 @@ struct App {
     news_mine_only: bool,
     /// Symbol clicked somewhere that should open in Analyze on the next frame.
     pending_open: Option<String>,
+    /// Quant Lab: stock whose details are open, and which view (plans / memory).
+    quant_open: Option<String>,
+    quant_memory_view: bool,
     plans_kick: Arc<tokio::sync::Notify>,
     /// Which type-ahead box has its list open, the highlighted row, and whether the pointer is over the list.
     live: Lc,
@@ -543,7 +551,7 @@ impl App {
         let has_key = ai::api_key(&cfg.ai.provider).is_some();
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(4).build().expect("tokio runtime");
         let sc = Scanner::new().expect("http client");
-        let s: S = Arc::new(Mutex::new(Shared { targets: TargetsReport::load(), ..Default::default() }));
+        let s: S = Arc::new(Mutex::new(Shared { targets: TargetsReport::load(), quant: QuantReport::load(), ..Default::default() }));
         let profile = Arc::new(Mutex::new(cfg.general.default_profile.clone()));
         let cfg_a = Arc::new(Mutex::new(cfg.clone()));
         let skills = skills::discover(&cfg.claude);
@@ -600,6 +608,8 @@ impl App {
             sugg_hover: false,
             news_mine_only: false,
             pending_open: None,
+            quant_open: None,
+            quant_memory_view: false,
             plans_kick: Arc::new(tokio::sync::Notify::new()),
         };
         app.start_background(ctx);
@@ -727,6 +737,28 @@ impl App {
                         let (slot, session) = targets::due_slot(ny, pre, post);
                         if slot != c.targets.last_slot {
                             run_targets(&sc, &s, &cfg, &ctx, &kick, &prof, session, Some(slot)).await;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+            });
+        }
+        // 4b. Quant Lab: research the selected stocks before the open and after the close, right
+        //     after today's targets so their picks are included; once at startup if missed.
+        {
+            let (sc, s, cfg, ctx) = (self.sc.clone(), self.s.clone(), self.cfg.clone(), ctx.clone());
+            self.rt.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                loop {
+                    let c = cfg.lock().unwrap().clone();
+                    if c.quant.auto_run && !lock(&s).busy.quant && !lock(&s).busy.targets {
+                        let ny = chrono::Utc::now().with_timezone(&chrono_tz::America::New_York);
+                        let pre = targets::parse_hm(&c.targets.premarket_et, (8, 30));
+                        let post = targets::parse_hm(&c.targets.after_close_et, (16, 20));
+                        let (slot, _) = targets::due_slot(ny, pre, post);
+                        let targets_done = !c.targets.enabled || c.targets.last_slot == slot;
+                        if slot != c.quant.last_slot && targets_done {
+                            run_quant(sc.http().clone(), &s, &cfg, &ctx, Some(slot)).await;
                         }
                     }
                     tokio::time::sleep(Duration::from_secs(30)).await;
@@ -1542,6 +1574,40 @@ async fn run_targets(sc: &Scanner, s: &S, cfg: &Arc<Mutex<Config>>, ctx: &egui::
     ctx.request_repaint();
 }
 
+/// Quant Lab: research the selected stocks and plan the session. `slot` marks a scheduled
+/// run as done.
+async fn run_quant(http: reqwest::Client, s: &S, cfg: &Arc<Mutex<Config>>, ctx: &egui::Context, slot: Option<String>) {
+    let c = cfg.lock().unwrap().clone();
+    let syms = quant::selected(&c);
+    if syms.is_empty() {
+        err(s, ctx, "Quant Lab: add stocks to My stocks first");
+        return;
+    }
+    lock(s).busy.quant = true;
+    ctx.request_repaint();
+    let r = quant::run(&http, &syms).await;
+    lock(s).busy.quant = false;
+    if let Some(sl) = &slot {
+        let mut live = cfg.lock().unwrap();
+        live.quant.last_slot = sl.clone();
+        let _ = live.save_user();
+    }
+    match r {
+        Ok(rep) => {
+            let trades = rep.stocks.iter().filter(|a| a.verdict != Verdict::NoTrade).count();
+            if slot.is_some() && c.general.notify {
+                notify(
+                    "tvscan · Quant Lab",
+                    &format!("{trades} of {} stocks have a tested plan for {} (playbook v{})", rep.stocks.len(), rep.for_day, rep.playbook_version),
+                );
+            }
+            lock(s).quant = Some(rep);
+        }
+        Err(e) => err(s, ctx, format!("Quant Lab: {e:#}")),
+    }
+    ctx.request_repaint();
+}
+
 async fn run_brief(sc: &Scanner, s: &S, c: &Config, ctx: &egui::Context, movers: serde_json::Value) {
     lock(s).busy.brief = true;
     ctx.request_repaint();
@@ -1600,6 +1666,15 @@ fn bias_color(b: Bias) -> Color32 {
     }
 }
 
+fn verdict_color(v: Verdict) -> Color32 {
+    match v {
+        Verdict::Long => GREEN,
+        Verdict::Short => RED,
+        Verdict::Either => BLUE,
+        Verdict::NoTrade => NEUTRAL,
+    }
+}
+
 fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
     // Dark text on light colours, white text on deeper ones, so every badge stays readable.
     let lum = 0.299 * color.r() as f32 + 0.587 * color.g() as f32 + 0.114 * color.b() as f32;
@@ -1644,6 +1719,7 @@ impl eframe::App for App {
                 for (t, name) in [
                     (Tab::Dashboard, "Dashboard"),
                     (Tab::Targets, "Today's Targets"),
+                    (Tab::Quant, "Quant Lab"),
                     (Tab::Movers, "Today's Movers"),
                     (Tab::Ideas, "Stock Ideas"),
                     (Tab::Analyze, "Analyze"),
@@ -1678,7 +1754,7 @@ impl eframe::App for App {
                         ui.label(RichText::new("No TradingView chart").weak());
                     }
                     let b = &g.busy;
-                    if b.scan || b.movers || b.research || b.ai || b.news || b.brief || b.ibkr {
+                    if b.scan || b.movers || b.research || b.ai || b.news || b.brief || b.ibkr || b.quant {
                         ui.spinner();
                     }
                 });
@@ -1715,6 +1791,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ctx, |ui| match self.tab {
             Tab::Dashboard => self.ui_dashboard(ui, ctx),
             Tab::Targets => self.ui_targets(ui, ctx),
+            Tab::Quant => self.ui_quant(ui, ctx),
             Tab::Movers => self.ui_movers(ui, ctx),
             Tab::Ideas => self.ui_ideas(ui, ctx),
             Tab::Analyze => self.ui_analyze(ui, ctx),
@@ -2259,6 +2336,341 @@ impl App {
             Some(Act::Keep(t)) => self.keep_target(&t, ctx),
             None => {}
         }
+    }
+
+    fn run_quant_now(&self, ctx: &egui::Context) {
+        let (http, s, cfg, ctx) = (self.sc.http().clone(), self.s.clone(), self.cfg.clone(), ctx.clone());
+        self.spawn(async move { run_quant(http, &s, &cfg, &ctx, None).await });
+    }
+
+    fn ui_quant(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let c = self.cfg();
+        let (rep, busy) = {
+            let g = lock(&self.s);
+            (g.quant.clone(), g.busy.quant)
+        };
+        let mem = quant::Memory::load();
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("Quant Lab");
+            if ui.add_enabled(!busy, egui::Button::new("⟳ Run research now")).clicked() {
+                self.run_quant_now(ctx);
+            }
+            if busy {
+                ui.spinner();
+                ui.label(RichText::new("six agents are testing strategies on 60 days of 5-minute bars…").weak());
+            }
+            badge(ui, &format!("Playbook v{}", mem.version), VIOLET);
+            ui.label(
+                RichText::new(if c.quant.auto_run {
+                    format!("Runs on weekdays at {} and {} New York time, after Today's targets", c.targets.premarket_et, c.targets.after_close_et)
+                } else {
+                    "Automatic runs are off (Settings)".into()
+                })
+                .weak(),
+            );
+        });
+        ui.label(
+            RichText::new(
+                "Six research agents each test one published intraday strategy on every selected stock: opening-range breakout on stocks in play, \
+                 noise-boundary momentum, VWAP trend, gap and go / gap fade, the last half-hour, and RSI(2) mean reversion. The lead agent picks what has \
+                 worked on that stock and turns it into today's entry, stop, target and exit time. The agents remember what they learn and update the playbook.",
+            )
+            .weak(),
+        );
+        // Stock selection.
+        let mine: Vec<String> = c.my_stocks().iter().map(|t| tvscan::scanner::bare(t)).collect();
+        let sel: HashSet<String> = c.quant.selected.iter().map(|t| tvscan::scanner::bare(t)).collect();
+        let mut new_sel: Option<Vec<String>> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Stocks:").strong());
+            if mine.is_empty() {
+                ui.label(RichText::new("My stocks is empty: add stocks on the Dashboard or let Today's targets add them.").weak());
+            }
+            let all = sel.iter().all(|t| !mine.contains(t));
+            if ui.selectable_label(all, "All of My stocks").on_hover_text("Research every stock in My stocks").clicked() {
+                new_sel = Some(vec![]);
+            }
+            for t in &mine {
+                let on = !all && sel.contains(t);
+                if ui.selectable_label(on, t).on_hover_text("Click to choose which stocks to research").clicked() {
+                    let mut v: Vec<String> = if all { vec![] } else { sel.iter().filter(|x| mine.contains(x)).cloned().collect() };
+                    if on {
+                        v.retain(|x| x != t);
+                    } else {
+                        v.push(t.clone());
+                    }
+                    new_sel = Some(v);
+                }
+            }
+        });
+        if let Some(v) = new_sel {
+            let mut live = self.cfg.lock().unwrap();
+            live.quant.selected = v;
+            let _ = live.save_user();
+        }
+        ui.horizontal(|ui| {
+            if ui.selectable_label(!self.quant_memory_view, RichText::new("Today's plans").strong()).clicked() {
+                self.quant_memory_view = false;
+            }
+            if ui.selectable_label(self.quant_memory_view, RichText::new("Agents' memory & learning").strong()).clicked() {
+                self.quant_memory_view = true;
+            }
+        });
+        ui.separator();
+        if self.quant_memory_view {
+            self.ui_quant_memory(ui, &mem);
+            return;
+        }
+        let Some(rep) = rep else {
+            ui.label(if busy { "Working on the first research run…" } else { "No research yet: press Run research now." });
+            return;
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("Plans for {} · researched {}", rep.for_day, rep.generated)).weak());
+            for v in [Verdict::Long, Verdict::Short, Verdict::Either, Verdict::NoTrade] {
+                let n = rep.stocks.iter().filter(|a| a.verdict == v).count();
+                if n > 0 {
+                    badge(ui, &format!("{n} {}", v.label()), verdict_color(v));
+                }
+            }
+            if rep.in_session {
+                ui.label(RichText::new("Market open: plans use today's bars so far").color(GREEN));
+            }
+        });
+        enum Act {
+            Open(String),
+            Live(String),
+            Toggle(String),
+        }
+        let mut act: Option<Act> = None;
+        let open = self.quant_open.clone();
+        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+            for ch in &rep.changes {
+                ui.label(RichText::new(format!("Playbook updated: {ch}")).color(VIOLET).small());
+            }
+            for a in &rep.stocks {
+                card(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.link(RichText::new(&a.symbol).strong().size(16.0)).on_hover_text("Show what each agent found").clicked() {
+                            act = Some(Act::Toggle(a.symbol.clone()));
+                        }
+                        badge(ui, a.verdict.label(), verdict_color(a.verdict));
+                        if a.verdict != Verdict::NoTrade {
+                            ui.label(RichText::new(format!("confidence {}%", a.confidence)).strong())
+                                .on_hover_text("How sure the backtest is: number of trades, consistency (t-statistic) and the last 20 sessions");
+                        }
+                        if a.price > 0.0 {
+                            ui.label(px(a.price));
+                            ui.label(RichText::new(format!("ATR {:.2} · {} sessions tested", a.atr, a.days)).weak());
+                        }
+                        if let Some(b) = a.best {
+                            ui.label(RichText::new(b.name()).color(BLUE));
+                        }
+                        if !a.plan.status.is_empty() && a.plan.status != "none" {
+                            badge(ui, &a.plan.status.to_uppercase(), match a.plan.status.as_str() {
+                                "triggered" => GREEN,
+                                "closed" => NEUTRAL,
+                                "armed" => AMBER,
+                                _ => BLUE,
+                            });
+                        }
+                    });
+                    if let Some(e) = &a.error {
+                        ui.label(RichText::new(e).color(RED));
+                        return;
+                    }
+                    ui.label(RichText::new(&a.headline).color(verdict_color(a.verdict)));
+                    if a.plan.entry.is_some() || a.plan.stop.is_some() {
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some(e) = a.plan.entry {
+                                ui.label(RichText::new(format!("Entry {e:.2}")).strong());
+                            }
+                            if let Some(st) = a.plan.stop {
+                                ui.label(RichText::new(format!("Stop {st:.2}")).color(RED).strong());
+                            }
+                            if let Some(t) = a.plan.target {
+                                ui.label(RichText::new(format!("Target {t:.2}")).color(GREEN).strong());
+                            }
+                            ui.label(RichText::new(format!("Exit: {}", a.plan.exit)).weak());
+                        });
+                    } else if a.verdict != Verdict::NoTrade {
+                        ui.label(RichText::new(format!("Exit: {}", a.plan.exit)).weak().small());
+                    }
+                    for w in &a.why {
+                        ui.label(RichText::new(format!("• {w}")).small());
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        let shown = open.as_deref() == Some(a.symbol.as_str());
+                        if ui.small_button(if shown { "▾ Hide agents' findings" } else { "▸ What each agent found" }).clicked() {
+                            act = Some(Act::Toggle(a.symbol.clone()));
+                        }
+                        if ui.small_button("🔎 Analyze").clicked() {
+                            act = Some(Act::Open(a.symbol.clone()));
+                        }
+                        if ui.small_button("📈 Live chart").clicked() {
+                            act = Some(Act::Live(a.symbol.clone()));
+                        }
+                    });
+                    if open.as_deref() == Some(a.symbol.as_str()) {
+                        for (i, f) in a.findings.iter().enumerate() {
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(&f.agent).strong());
+                                ui.label(RichText::new(f.strat.name()).color(BLUE));
+                                if f.eligible {
+                                    badge(ui, "WORKS HERE", GREEN);
+                                } else if f.all.n >= 6 && f.all.avg() < -0.05 {
+                                    badge(ui, "LOSES HERE", RED);
+                                }
+                                if !(f.longs && f.shorts) {
+                                    ui.label(RichText::new(if f.longs { "longs only" } else { "shorts only" }).color(AMBER).small());
+                                }
+                            });
+                            ui.label(RichText::new(format!("Setting: {}", f.setting)).weak().small());
+                            for o in &f.observations {
+                                ui.label(RichText::new(format!("– {o}")).small());
+                            }
+                            if f.today.status != "" {
+                                ui.label(RichText::new(format!("Today ({}): {}", f.today.status, f.today.steps)).small().color(NEUTRAL));
+                            }
+                            if f.equity.len() >= 3 {
+                                let pts: PlotPoints = f.equity.iter().enumerate().map(|(k, v)| [k as f64, *v]).collect();
+                                let col = if *f.equity.last().unwrap() >= 0.0 { GREEN } else { RED };
+                                Plot::new(format!("qeq{}{i}", a.symbol))
+                                    .height(60.0)
+                                    .show_axes([false, true])
+                                    .allow_drag(false)
+                                    .allow_zoom(false)
+                                    .allow_scroll(false)
+                                    .show_grid(false)
+                                    .show(ui, |p| {
+                                        p.hline(HLine::new(0.0).color(NEUTRAL.gamma_multiply(0.5)));
+                                        p.line(Line::new(pts).color(col).width(1.5_f32).name("Cumulative R"));
+                                    });
+                            }
+                            ui.label(RichText::new(format!("Source: {}", f.strat.source())).weak().small());
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+            }
+            if !rep.followups.is_empty() {
+                ui.add_space(6.0);
+                ui.label(RichText::new("How earlier plans did (the agents learn from these)").strong().size(15.0));
+                for f in &rep.followups {
+                    let col = match f.r {
+                        Some(r) if r > 0.0 => GREEN,
+                        Some(_) => RED,
+                        None => NEUTRAL,
+                    };
+                    ui.label(RichText::new(format!("{} {} · {}: {}", f.date, f.symbol, f.strategy, f.outcome)).color(col));
+                }
+            }
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "R = multiples of the risk per share (entry to stop), after costs. Backtests on 60 days of delayed bars are noisy and past results do not \
+                     promise future ones. Research only, not investment advice: check the chart, size small, and you place every trade.",
+                )
+                .weak()
+                .small(),
+            );
+        });
+        match act {
+            Some(Act::Open(t)) => self.analyze(ctx, t),
+            Some(Act::Live(t)) => {
+                if let Err(e) = live_chart_show(&self.live, &t, self.tf, true) {
+                    err(&self.s, ctx, format!("{e:#}"));
+                }
+            }
+            Some(Act::Toggle(t)) => {
+                self.quant_open = if self.quant_open.as_deref() == Some(t.as_str()) { None } else { Some(t) };
+            }
+            None => {}
+        }
+    }
+
+    fn ui_quant_memory(&mut self, ui: &mut egui::Ui, mem: &quant::Memory) {
+        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("Playbook v{}", mem.version)).strong().size(15.0));
+                ui.label(RichText::new(format!("updated {}", if mem.updated.is_empty() { "never" } else { &mem.updated })).weak());
+                let ev: usize = mem.evidence.values().map(|e| e.n).sum();
+                ui.label(RichText::new(format!("· {ev} backtested trades on {} stocks · {} plans checked afterwards", mem.seen.len(), mem.calls.iter().filter(|c| c.done).count())).weak());
+            });
+            ui.label(
+                RichText::new(
+                    "Each run adds only new sessions to the evidence. A strategy switches to another setting when the evidence across all stocks says it is better; \
+                     its weight goes up or down with how its plans actually did. Every change bumps the playbook version.",
+                )
+                .weak()
+                .small(),
+            );
+            ui.add_space(4.0);
+            for s in Strat::ALL {
+                card(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(s.name()).strong().size(15.0));
+                        ui.label(RichText::new(s.agent()).color(BLUE));
+                        let w = mem.weight(s);
+                        badge(ui, &format!("weight {w:.2}"), if w > 1.05 { GREEN } else if w < 0.95 { RED } else { NEUTRAL });
+                    });
+                    ui.label(RichText::new(format!("Active setting: {}", mem.active_variant(s).describe(s))).small());
+                    match mem.lessons.get(s.key()) {
+                        Some(ls) if !ls.is_empty() => {
+                            for l in ls {
+                                ui.label(RichText::new(format!("• {l}")).small());
+                            }
+                        }
+                        _ => {
+                            ui.label(RichText::new("No lessons yet: run the research.").weak().small());
+                        }
+                    }
+                    ui.label(RichText::new(format!("Source: {}", s.source())).weak().small());
+                });
+                ui.add_space(4.0);
+            }
+            egui::CollapsingHeader::new(RichText::new("Playbook changelog").strong()).default_open(true).show(ui, |ui| {
+                for c in mem.changelog.iter().rev() {
+                    ui.label(RichText::new(c).small());
+                }
+            });
+            egui::CollapsingHeader::new(RichText::new("What the agents learned per stock").strong()).show(ui, |ui| {
+                for (sym, notes) in &mem.stock_notes {
+                    ui.label(RichText::new(sym).strong());
+                    if notes.is_empty() {
+                        ui.label(RichText::new("  nothing stands out yet").weak().small());
+                    }
+                    for n in notes {
+                        ui.label(RichText::new(format!("  • {n}")).small());
+                    }
+                }
+            });
+            egui::CollapsingHeader::new(RichText::new("Plans and follow-ups").strong()).show(ui, |ui| {
+                for c in mem.calls.iter().rev().take(80) {
+                    let col = match c.r {
+                        Some(r) if r > 0.0 => GREEN,
+                        Some(_) => RED,
+                        None => NEUTRAL,
+                    };
+                    let out = if c.done { c.outcome.clone() } else { "waiting for the session to finish".into() };
+                    ui.label(RichText::new(format!("{} {} · {}: {out}", c.date, c.symbol, c.strat.name())).color(col).small());
+                }
+            });
+            egui::CollapsingHeader::new(RichText::new("Agents' journal (every observation)").strong()).default_open(true).show(ui, |ui| {
+                for n in mem.journal.iter().rev().take(150) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(&n.time).weak().small());
+                        ui.label(RichText::new(&n.agent).color(BLUE).small());
+                        if !n.symbol.is_empty() {
+                            ui.label(RichText::new(&n.symbol).strong().small());
+                        }
+                        ui.label(RichText::new(&n.text).small());
+                    });
+                }
+            });
+            ui.label(RichText::new(format!("Memory file: {}", quant::Memory::path().map(|p| p.display().to_string()).unwrap_or_default())).weak().small());
+        });
     }
 
     fn ui_movers(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -3795,6 +4207,16 @@ impl App {
                 ui.end_row();
             });
             ui.separator();
+            ui.heading("Quant Lab");
+            egui::Grid::new("quant_cfg").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                ui.label("Automatic");
+                ui.checkbox(&mut self.edit.quant.auto_run, "Research the selected stocks before the open and after the close (same times as Today's targets)");
+                ui.end_row();
+                ui.label("Stocks per run");
+                ui.add(egui::DragValue::new(&mut self.edit.quant.max_stocks).range(1..=60));
+                ui.end_row();
+            });
+            ui.separator();
             ui.heading("Scanner & browser");
             egui::Grid::new("gen").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                 ui.label("Refresh every");
@@ -3833,6 +4255,8 @@ impl App {
                 c.targets.after_close_et = t.after_close_et.clone();
                 c.targets.max_picks = t.max_picks;
                 c.targets.per_sector = t.per_sector;
+                c.quant.auto_run = self.edit.quant.auto_run;
+                c.quant.max_stocks = self.edit.quant.max_stocks;
                 c.general = self.edit.general.clone();
                 c.browser = self.edit.browser.clone();
                 *self.cfg.lock().unwrap() = c.clone();

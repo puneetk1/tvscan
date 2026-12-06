@@ -27,6 +27,8 @@ pub struct Config {
     #[serde(default)]
     pub targets: TargetsCfg,
     #[serde(default)]
+    pub quant: QuantCfg,
+    #[serde(default)]
     pub ibkr: crate::ibkr::IbkrCfg,
     #[serde(default)]
     pub pool: crate::pool::PoolCfg,
@@ -149,6 +151,25 @@ impl Default for TargetsCfg {
             auto: vec![],
             last_slot: String::new(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct QuantCfg {
+    /// Run the quant research automatically before the open and after the close
+    pub auto_run: bool,
+    /// Stocks from My stocks to research (empty = all of My stocks)
+    pub selected: Vec<String>,
+    /// Research at most this many stocks per run
+    pub max_stocks: usize,
+    /// Last automatic run ("YYYY-MM-DD pre" / "YYYY-MM-DD post")
+    pub last_slot: String,
+}
+
+impl Default for QuantCfg {
+    fn default() -> Self {
+        Self { auto_run: true, selected: vec![], max_stocks: 20, last_slot: String::new() }
     }
 }
 

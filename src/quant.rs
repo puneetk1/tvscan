@@ -1,0 +1,1754 @@
+//! Quant Lab: six research agents, each testing one published intraday strategy on a stock's
+//! own last ~60 trading days of 5-minute bars, then a lead agent that turns what worked into
+//! today's trade plan (side, entry, stop, target, exit time) for the stocks you select.
+//!
+//! The agents keep a memory (`~/.config/tvscan/quant_memory.json`):
+//! - evidence for every strategy setting across all stocks they have studied (new days only,
+//!   so nothing is counted twice);
+//! - the playbook: which setting of each strategy is active. It changes only when the
+//!   evidence says another setting is better, and each change bumps the playbook version
+//!   and writes a changelog line;
+//! - follow-ups: every plan they give is checked against what the stock actually did, and a
+//!   strategy whose live plans lose gets less weight (and more when they win);
+//! - lessons, notes per stock and a journal of every observation.
+//!
+//! Strategies (sources):
+//! - Opening-range breakout on "stocks in play": Zarattini, Barbon & Aziz (2024), "A Profitable
+//!   Day Trading Strategy for the U.S. Equity Market".
+//! - Noise-boundary intraday momentum: Zarattini, Aziz & Barbon (2024/2025), "Beat the Market:
+//!   An Effective Intraday Momentum Strategy for S&P500 ETF (SPY)".
+//! - VWAP trend: Zarattini & Aziz (2023), "Volume Weighted Average Price (VWAP): The Holy Grail
+//!   for Day Trading Systems".
+//! - Last half-hour momentum / reversal: Gao, Han, Li & Zhou (2018), "Market Intraday Momentum",
+//!   and the single-stock end-of-day reversal literature.
+//! - Gap-and-go / gap fade: overnight-gap continuation and reversal.
+//! - Short-term mean reversion: Connors-style RSI(2) with Bollinger bands on 5-minute bars.
+//!
+//! Research only: backtests on 60 days of delayed data are noisy. Not investment advice.
+
+use crate::bars::{self, Bar};
+use crate::indicators;
+use anyhow::Result;
+use chrono::{Datelike, NaiveDate, TimeZone, Timelike, Weekday};
+use chrono_tz::America::New_York;
+use futures::stream::{self, StreamExt};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+
+/// Cost per side (spread + slippage), as a fraction of price.
+const COST: f64 = 0.0002;
+/// Bars in a full regular session (9:30–16:00, 5-minute bars).
+const SLOTS: usize = 78;
+/// Slot of the bar that ends at 15:55: day trades are flat by then.
+const FLAT_SLOT: usize = 76;
+/// Days of history used for ATR, noise and volume baselines.
+const LOOKBACK: usize = 14;
+/// "Recent" window for the stats.
+const RECENT: usize = 20;
+
+// ───────────────────────────── sessions ─────────────────────────────
+
+#[derive(Debug, Clone)]
+pub struct Day {
+    pub date: NaiveDate,
+    pub bars: Vec<Bar>,
+    /// Bar position in the session (0 = 9:30, 77 = 15:55).
+    pub slot: Vec<usize>,
+    /// 5-minute RSI(2) and Bollinger(20, 2), computed on the continuous series.
+    rsi2: Vec<f64>,
+    bb_lo: Vec<f64>,
+    bb_mid: Vec<f64>,
+    bb_hi: Vec<f64>,
+    pub complete: bool,
+}
+
+impl Day {
+    fn open(&self) -> f64 {
+        self.bars[0].o
+    }
+    fn close(&self) -> f64 {
+        self.bars.last().map(|b| b.c).unwrap_or(0.0)
+    }
+    fn high(&self) -> f64 {
+        self.bars.iter().map(|b| b.h).fold(f64::MIN, f64::max)
+    }
+    fn low(&self) -> f64 {
+        self.bars.iter().map(|b| b.l).fold(f64::MAX, f64::min)
+    }
+    fn vwap(&self) -> Vec<f64> {
+        let (mut pv, mut v) = (0.0, 0.0);
+        self.bars
+            .iter()
+            .map(|b| {
+                let tp = (b.h + b.l + b.c) / 3.0;
+                pv += tp * b.v;
+                v += b.v;
+                if v > 0.0 { pv / v } else { tp }
+            })
+            .collect()
+    }
+    fn index_of_slot(&self, s: usize) -> Option<usize> {
+        self.slot.iter().position(|&x| x == s)
+    }
+}
+
+fn et_minutes(t: i64) -> (NaiveDate, u32) {
+    let d = New_York.timestamp_opt(t, 0).single().unwrap_or_else(|| New_York.timestamp_opt(0, 0).unwrap());
+    (d.date_naive(), d.hour() * 60 + d.minute())
+}
+
+/// Split 5-minute bars into regular sessions (New York 9:30–16:00).
+pub fn sessions(b: &[Bar]) -> Vec<Day> {
+    let regular: Vec<(NaiveDate, usize, Bar)> = b
+        .iter()
+        .filter_map(|x| {
+            let (d, m) = et_minutes(x.t);
+            (570..960).contains(&m).then(|| (d, ((m - 570) / 5) as usize, *x))
+        })
+        .collect();
+    let closes: Vec<f64> = regular.iter().map(|r| r.2.c).collect();
+    let rsi = indicators::rsi(&closes, 2);
+    let bb = indicators::bollinger(&closes, 20, 2.0);
+    let mut days: Vec<Day> = vec![];
+    for (i, (d, s, bar)) in regular.iter().enumerate() {
+        if days.last().map(|x| x.date != *d).unwrap_or(true) {
+            days.push(Day { date: *d, bars: vec![], slot: vec![], rsi2: vec![], bb_lo: vec![], bb_mid: vec![], bb_hi: vec![], complete: false });
+        }
+        let day = days.last_mut().unwrap();
+        day.bars.push(*bar);
+        day.slot.push(*s);
+        day.rsi2.push(rsi[i]);
+        day.bb_lo.push(bb.lower[i]);
+        day.bb_mid.push(bb.mid[i]);
+        day.bb_hi.push(bb.upper[i]);
+    }
+    for d in &mut days {
+        d.complete = d.slot.last().map(|&s| s >= FLAT_SLOT + 1).unwrap_or(false);
+    }
+    // Drop sessions that start late (data gaps), they break the opening-range rules.
+    days.retain(|d| d.slot.first() == Some(&0) && d.bars.len() >= 6);
+    days
+}
+
+/// What the agents know before a session starts (from earlier sessions only).
+#[derive(Debug, Clone)]
+pub struct Ctx {
+    pub prev_close: f64,
+    /// Daily average true range over the last 14 sessions.
+    pub atr: f64,
+    /// Average |close / open − 1| at each slot (the "noise area").
+    sigma: Vec<f64>,
+    /// Average volume at each slot.
+    vol: Vec<f64>,
+}
+
+/// Context for `days[i]` built from the sessions before it.
+pub fn ctx_for(days: &[Day], i: usize) -> Option<Ctx> {
+    if i < 5 || i > days.len() {
+        return None;
+    }
+    let from = i.saturating_sub(LOOKBACK);
+    let prior = &days[from..i];
+    let mut tr = vec![];
+    for (k, d) in prior.iter().enumerate() {
+        let pc = if k + from > 0 { days[k + from - 1].close() } else { d.open() };
+        tr.push((d.high() - d.low()).max((d.high() - pc).abs()).max((d.low() - pc).abs()));
+    }
+    let atr = tr.iter().sum::<f64>() / tr.len() as f64;
+    let mut sig = vec![(0.0, 0usize); SLOTS];
+    let mut vol = vec![(0.0, 0usize); SLOTS];
+    for d in prior {
+        let o = d.open();
+        for (j, b) in d.bars.iter().enumerate() {
+            let s = d.slot[j].min(SLOTS - 1);
+            sig[s].0 += (b.c / o - 1.0).abs();
+            sig[s].1 += 1;
+            vol[s].0 += b.v;
+            vol[s].1 += 1;
+        }
+    }
+    let avg = |v: &[(f64, usize)]| v.iter().map(|(s, n)| if *n > 0 { s / *n as f64 } else { 0.0 }).collect::<Vec<_>>();
+    Some(Ctx { prev_close: days[i - 1].close(), atr, sigma: avg(&sig), vol: avg(&vol) })
+}
+
+// ───────────────────────────── strategies ─────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
+pub enum Strat {
+    Orb,
+    Noise,
+    Vwap,
+    Gap,
+    LastHalf,
+    MeanRev,
+}
+
+impl Strat {
+    pub const ALL: [Strat; 6] = [Strat::Orb, Strat::Noise, Strat::Vwap, Strat::Gap, Strat::LastHalf, Strat::MeanRev];
+    pub fn key(&self) -> &'static str {
+        match self {
+            Strat::Orb => "orb",
+            Strat::Noise => "noise",
+            Strat::Vwap => "vwap",
+            Strat::Gap => "gap",
+            Strat::LastHalf => "lasthalf",
+            Strat::MeanRev => "meanrev",
+        }
+    }
+    pub fn from_key(k: &str) -> Option<Strat> {
+        Strat::ALL.into_iter().find(|s| s.key() == k)
+    }
+    pub fn name(&self) -> &'static str {
+        match self {
+            Strat::Orb => "Opening-range breakout",
+            Strat::Noise => "Noise-boundary momentum",
+            Strat::Vwap => "VWAP trend",
+            Strat::Gap => "Gap and go / gap fade",
+            Strat::LastHalf => "Last half-hour",
+            Strat::MeanRev => "Mean reversion (RSI 2)",
+        }
+    }
+    pub fn agent(&self) -> &'static str {
+        match self {
+            Strat::Orb => "Opening-Range agent",
+            Strat::Noise => "Noise-Boundary agent",
+            Strat::Vwap => "VWAP agent",
+            Strat::Gap => "Gap agent",
+            Strat::LastHalf => "Close agent",
+            Strat::MeanRev => "Mean-Reversion agent",
+        }
+    }
+    pub fn source(&self) -> &'static str {
+        match self {
+            Strat::Orb => "Zarattini, Barbon & Aziz (2024), A Profitable Day Trading Strategy for the U.S. Equity Market",
+            Strat::Noise => "Zarattini, Aziz & Barbon (2024, rev. 2025), Beat the Market: An Effective Intraday Momentum Strategy",
+            Strat::Vwap => "Zarattini & Aziz (2023), VWAP: The Holy Grail for Day Trading Systems",
+            Strat::Gap => "Overnight-gap continuation vs. reversal studies",
+            Strat::LastHalf => "Gao, Han, Li & Zhou (2018), Market Intraday Momentum; end-of-day reversal studies",
+            Strat::MeanRev => "Connors & Alvarez, short-term RSI(2) mean reversion, on 5-minute bars",
+        }
+    }
+    /// The settings an agent tests. The first one is the paper's own.
+    pub fn variants(&self) -> Vec<Variant> {
+        let v = |id: String, a: f64, b: f64, c: f64| Variant { id, a, b, c };
+        let mut out = vec![];
+        match self {
+            Strat::Orb => {
+                for (bars, min) in [(1.0, 5), (3.0, 15), (6.0, 30)] {
+                    for stop in [0.10, 0.25] {
+                        for rvol in [1.0, 0.0] {
+                            out.push(v(format!("orb-{min}m-{stop:.2}atr{}", if rvol > 0.0 { "-inplay" } else { "" }), bars, stop, rvol));
+                        }
+                    }
+                }
+            }
+            Strat::Noise => {
+                for m in [1.0, 1.5] {
+                    for trail in [0.0, 1.0] {
+                        out.push(v(format!("noise-{m:.1}x-{}", if trail == 0.0 { "bound+vwap" } else { "vwap" }), m, trail, 0.0));
+                    }
+                }
+            }
+            Strat::Vwap => {
+                for start in [6.0, 12.0] {
+                    for filt in [0.0, 1.0] {
+                        out.push(v(format!("vwap-from{}-{}", if start == 6.0 { "1000" } else { "1030" }, if filt > 0.0 { "trend" } else { "any" }), start, filt, 0.0));
+                    }
+                }
+            }
+            Strat::Gap => {
+                for g in [1.0, 2.0] {
+                    for mode in [0.0, 1.0] {
+                        out.push(v(format!("gap-{g:.0}pct-{}", if mode == 0.0 { "go" } else { "fade" }), g, mode, 0.0));
+                    }
+                }
+            }
+            Strat::LastHalf => {
+                for th in [0.0, 0.5] {
+                    for mode in [0.0, 1.0] {
+                        out.push(v(format!("close-{}-{th:.1}pct", if mode == 0.0 { "momentum" } else { "reversal" }), th, mode, 0.0));
+                    }
+                }
+            }
+            Strat::MeanRev => {
+                for th in [10.0, 5.0] {
+                    for stop in [0.3, 0.6] {
+                        out.push(v(format!("rsi2-{th:.0}-{stop:.1}atr"), th, stop, 0.0));
+                    }
+                }
+            }
+        }
+        out
+    }
+    pub fn variant(&self, id: &str) -> Variant {
+        let all = self.variants();
+        all.iter().find(|v| v.id == id).cloned().unwrap_or_else(|| all[0].clone())
+    }
+}
+
+/// One setting of a strategy; `a`, `b`, `c` mean different things per strategy (see `describe`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Variant {
+    pub id: String,
+    pub a: f64,
+    pub b: f64,
+    pub c: f64,
+}
+
+impl Variant {
+    pub fn describe(&self, s: Strat) -> String {
+        match s {
+            Strat::Orb => format!(
+                "{}-min opening range, stop {:.2}×ATR{}, exit 15:55",
+                (self.a * 5.0) as i32,
+                self.b,
+                if self.c > 0.0 { ", only when opening volume ≥ normal (in play)" } else { "" }
+            ),
+            Strat::Noise => format!(
+                "boundary = open ± {:.1}× average move by that time, checked every half hour, trailing stop {}",
+                self.a,
+                if self.b == 0.0 { "at the boundary or VWAP" } else { "at VWAP" }
+            ),
+            Strat::Vwap => format!(
+                "from {} trade the side of VWAP{}, exit on a close back through VWAP",
+                if self.a == 6.0 { "10:00" } else { "10:30" },
+                if self.b > 0.0 { " only when it agrees with the day's direction" } else { "" }
+            ),
+            Strat::Gap => format!(
+                "gaps ≥ {:.0}%: {} after the first 15 minutes",
+                self.a,
+                if self.b == 0.0 { "follow the gap on a break of the range" } else { "fade the gap back to yesterday's close when the range fails" }
+            ),
+            Strat::LastHalf => format!(
+                "at 15:30 trade {} the move from yesterday's close to 10:00 (if ≥ {:.1}%), exit at the close",
+                if self.b == 0.0 { "with" } else { "against" },
+                self.a
+            ),
+            Strat::MeanRev => format!("fade 5-min RSI(2) below {:.0} / above {:.0} outside the Bollinger band, exit at the mid band, stop {:.1}×ATR", self.a, 100.0 - self.a, self.b),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Trade {
+    pub date: String,
+    pub long: bool,
+    pub entry: f64,
+    pub stop: f64,
+    pub target: Option<f64>,
+    pub exit: f64,
+    pub r: f64,
+    pub entry_time: String,
+    pub exit_time: String,
+    pub exit_why: String,
+    /// Still open (session in progress).
+    pub open: bool,
+}
+
+fn hm(slot: usize, end: bool) -> String {
+    let m = 570 + slot * 5 + if end { 5 } else { 0 };
+    format!("{}:{:02}", m / 60, m % 60)
+}
+
+/// Walk the trade forward from bar `i0`. `close_entry`: entered at the close of `i0` (stops
+/// count from the next bar); otherwise entered inside bar `i0` (stopped there only if it
+/// closes through the stop). `trail(i)` may move the stop at the close of bar `i`;
+/// `exit_on(i)` exits at the close of bar `i`.
+#[allow(clippy::too_many_arguments)]
+fn walk(
+    d: &Day,
+    ctx: &Ctx,
+    i0: usize,
+    long: bool,
+    entry: f64,
+    stop: f64,
+    target: Option<f64>,
+    close_entry: bool,
+    trail: &dyn Fn(usize, f64) -> f64,
+    exit_on: &dyn Fn(usize) -> bool,
+    hold_to_close: bool,
+) -> (Trade, usize) {
+    let sgn = if long { 1.0 } else { -1.0 };
+    let risk = (entry - stop).abs().max(0.05 * ctx.atr).max(entry * 0.001);
+    let mut st = stop;
+    let last = if hold_to_close { d.bars.len() - 1 } else { d.index_of_slot(FLAT_SLOT).unwrap_or(d.bars.len() - 1).min(d.bars.len() - 1) };
+    let mut out = (d.bars[last.min(d.bars.len() - 1)].c, last, "time exit (flat by the close)");
+    let mut open = !d.complete;
+    let mut i = i0;
+    while i <= last && i < d.bars.len() {
+        let b = d.bars[i];
+        let first = i == i0;
+        if first && close_entry {
+            // nothing more happens in the entry bar
+        } else if first {
+            if (long && b.c <= st) || (!long && b.c >= st) {
+                out = (st, i, "stopped out");
+                open = false;
+                break;
+            }
+            if let Some(t) = target {
+                if (long && b.c >= t) || (!long && b.c <= t) {
+                    out = (t, i, "target hit");
+                    open = false;
+                    break;
+                }
+            }
+        } else {
+            if (long && b.o <= st) || (!long && b.o >= st) {
+                out = (b.o, i, "stopped out (gap)");
+                open = false;
+                break;
+            }
+            if (long && b.l <= st) || (!long && b.h >= st) {
+                out = (st, i, "stopped out");
+                open = false;
+                break;
+            }
+            if let Some(t) = target {
+                if (long && b.h >= t) || (!long && b.l <= t) {
+                    out = (if (long && b.o >= t) || (!long && b.o <= t) { b.o } else { t }, i, "target hit");
+                    open = false;
+                    break;
+                }
+            }
+            if exit_on(i) {
+                out = (b.c, i, "exit signal");
+                open = false;
+                break;
+            }
+        }
+        let ns = trail(i, st);
+        st = if long { st.max(ns) } else { st.min(ns) };
+        if i == last {
+            out = (b.c, i, "time exit (flat by the close)");
+            open = !d.complete && i == d.bars.len() - 1 && d.slot[i] < last_slot(hold_to_close);
+            break;
+        }
+        i += 1;
+    }
+    if i >= d.bars.len() {
+        open = !d.complete;
+    }
+    let cost_r = 2.0 * COST * entry / risk;
+    let r = sgn * (out.0 - entry) / risk - cost_r;
+    let t = Trade {
+        date: d.date.to_string(),
+        long,
+        entry: r2(entry),
+        stop: r2(stop),
+        target: target.map(r2),
+        exit: r2(out.0),
+        r: (r * 100.0).round() / 100.0,
+        entry_time: hm(d.slot[i0], close_entry),
+        exit_time: hm(d.slot[out.1.min(d.slot.len() - 1)], true),
+        exit_why: if open { "still open".into() } else { out.2.into() },
+        open,
+    };
+    (t, out.1)
+}
+
+fn last_slot(hold: bool) -> usize {
+    if hold { SLOTS - 1 } else { FLAT_SLOT }
+}
+
+fn shares(v: f64) -> String {
+    if v >= 1e6 { format!("{:.1}M", v / 1e6) } else if v >= 1e3 { format!("{:.0}K", v / 1e3) } else { format!("{v:.0}") }
+}
+
+fn r2(x: f64) -> f64 {
+    (x * 100.0).round() / 100.0
+}
+
+fn no_trail(_: usize, s: f64) -> f64 {
+    s
+}
+fn never(_: usize) -> bool {
+    false
+}
+
+/// Simulate one strategy setting on one session. Returns the trades it would have taken.
+pub fn simulate(s: Strat, v: &Variant, d: &Day, ctx: &Ctx) -> Vec<Trade> {
+    if d.bars.is_empty() || ctx.atr <= 0.0 {
+        return vec![];
+    }
+    let n = d.bars.len();
+    let open = d.open();
+    match s {
+        Strat::Orb => {
+            let k = v.a as usize;
+            if n <= k {
+                return vec![];
+            }
+            let rng = &d.bars[..k];
+            let hi = rng.iter().map(|b| b.h).fold(f64::MIN, f64::max);
+            let lo = rng.iter().map(|b| b.l).fold(f64::MAX, f64::min);
+            let rc = rng[k - 1].c;
+            let rv: f64 = rng.iter().map(|b| b.v).sum();
+            let base: f64 = ctx.vol[..k].iter().sum();
+            if v.c > 0.0 && base > 0.0 && rv / base < v.c {
+                return vec![];
+            }
+            let long = if rc > open { true } else if rc < open { false } else { return vec![] };
+            for i in k..n {
+                if d.slot[i] >= FLAT_SLOT {
+                    break;
+                }
+                let b = d.bars[i];
+                if (long && b.h > hi) || (!long && b.l < lo) {
+                    let entry = if long { b.o.max(hi + 0.01) } else { b.o.min(lo - 0.01) };
+                    let stop = if long { entry - v.b * ctx.atr } else { entry + v.b * ctx.atr };
+                    return vec![walk(d, ctx, i, long, entry, stop, None, false, &no_trail, &never, false).0];
+                }
+            }
+            vec![]
+        }
+        Strat::Noise => {
+            let vw = d.vwap();
+            let up_ref = open.max(ctx.prev_close);
+            let dn_ref = open.min(ctx.prev_close);
+            let bound = |i: usize, long: bool| {
+                let sg = ctx.sigma[d.slot[i].min(SLOTS - 1)] * v.a;
+                if long { up_ref * (1.0 + sg) } else { dn_ref * (1.0 - sg) }
+            };
+            let check = |i: usize| d.slot[i] >= 5 && d.slot[i] % 6 == 5;
+            for i in 0..n {
+                if d.slot[i] >= FLAT_SLOT {
+                    break;
+                }
+                if !check(i) {
+                    continue;
+                }
+                let c = d.bars[i].c;
+                let long = if c > bound(i, true) { true } else if c < bound(i, false) { false } else { continue };
+                let lvl = |j: usize| {
+                    if v.b == 0.0 {
+                        if long { bound(j, true).max(vw[j]) } else { bound(j, false).min(vw[j]) }
+                    } else {
+                        vw[j]
+                    }
+                };
+                let stop0 = lvl(i);
+                let exit_on = |j: usize| check(j) && ((long && d.bars[j].c < lvl(j)) || (!long && d.bars[j].c > lvl(j)));
+                // The paper exits on the half-hour check only; a hard stop at 1 ATR guards gaps.
+                let hard = if long { c - ctx.atr } else { c + ctx.atr };
+                let (mut t, _) = walk(d, ctx, i, long, c, hard, None, true, &no_trail, &exit_on, false);
+                // R measured against the boundary/VWAP stop the strategy actually uses.
+                let risk = (c - stop0).abs().max(0.1 * ctx.atr);
+                let sgn = if long { 1.0 } else { -1.0 };
+                t.stop = r2(stop0);
+                t.r = ((sgn * (t.exit - c) / risk - 2.0 * COST * c / risk) * 100.0).round() / 100.0;
+                return vec![t];
+            }
+            vec![]
+        }
+        Strat::Vwap => {
+            let vw = d.vwap();
+            let start = v.a as usize;
+            let mut out = vec![];
+            let mut i = 0;
+            while i < n && out.len() < 3 {
+                if d.slot[i] < start {
+                    i += 1;
+                    continue;
+                }
+                if d.slot[i] >= FLAT_SLOT - 6 {
+                    break;
+                }
+                let c = d.bars[i].c;
+                let long = c > vw[i];
+                let first = out.is_empty();
+                let crossed = i > 0 && ((long && d.bars[i - 1].c <= vw[i - 1]) || (!long && d.bars[i - 1].c >= vw[i - 1]));
+                let agrees = v.b == 0.0 || (long && c > open) || (!long && c < open);
+                if (first && d.slot[i] == start || crossed) && agrees && (c - vw[i]).abs() > 0.0 {
+                    let stop = if long { vw[i] - 0.1 * ctx.atr } else { vw[i] + 0.1 * ctx.atr };
+                    let exit_on = |j: usize| (long && d.bars[j].c < vw[j]) || (!long && d.bars[j].c > vw[j]);
+                    let (t, j) = walk(d, ctx, i, long, c, stop, None, true, &no_trail, &exit_on, false);
+                    let still = t.open;
+                    out.push(t);
+                    if still {
+                        break;
+                    }
+                    i = j + 1;
+                    continue;
+                }
+                i += 1;
+            }
+            out
+        }
+        Strat::Gap => {
+            let gap = open / ctx.prev_close - 1.0;
+            if gap.abs() * 100.0 < v.a || n <= 3 {
+                return vec![];
+            }
+            let rng = &d.bars[..3];
+            let hi = rng.iter().map(|b| b.h).fold(f64::MIN, f64::max);
+            let lo = rng.iter().map(|b| b.l).fold(f64::MAX, f64::min);
+            let up = gap > 0.0;
+            let go = v.b == 0.0;
+            // go: up-gap → buy above the range; fade: up-gap → sell below the range.
+            let long = if go { up } else { !up };
+            for i in 3..n {
+                if d.slot[i] > 18 {
+                    break;
+                }
+                let b = d.bars[i];
+                if (long && b.h > hi) || (!long && b.l < lo) {
+                    let entry = if long { b.o.max(hi + 0.01) } else { b.o.min(lo - 0.01) };
+                    let stop = if long { lo } else { hi };
+                    let target = if go { None } else { Some(ctx.prev_close) };
+                    if let Some(t) = target {
+                        if (long && t <= entry) || (!long && t >= entry) {
+                            return vec![];
+                        }
+                    }
+                    return vec![walk(d, ctx, i, long, entry, stop, target, false, &no_trail, &never, false).0];
+                }
+            }
+            vec![]
+        }
+        Strat::LastHalf => {
+            let (Some(i10), Some(i330)) = (d.index_of_slot(5), d.index_of_slot(72)) else { return vec![] };
+            let r1 = d.bars[i10].c / ctx.prev_close - 1.0;
+            if r1.abs() * 100.0 < v.a || r1 == 0.0 {
+                return vec![];
+            }
+            let long = if v.b == 0.0 { r1 > 0.0 } else { r1 < 0.0 };
+            let entry = d.bars[i330].o;
+            let stop = if long { entry - 0.25 * ctx.atr } else { entry + 0.25 * ctx.atr };
+            // Enters at the 15:30 open: treat the bar before as the "entry close".
+            let i0 = i330.saturating_sub(1).max(i10);
+            let mut dd = d.clone();
+            dd.bars[i0].c = entry;
+            vec![walk(&dd, ctx, i0, long, entry, stop, None, true, &no_trail, &never, true).0]
+        }
+        Strat::MeanRev => {
+            let mut out = vec![];
+            let mut i = 0;
+            while i < n && out.len() < 2 {
+                let s = d.slot[i];
+                if !(6..=66).contains(&s) || d.rsi2[i].is_nan() || d.bb_lo[i].is_nan() {
+                    i += 1;
+                    continue;
+                }
+                let c = d.bars[i].c;
+                let long = d.rsi2[i] < v.a && c < d.bb_lo[i];
+                let short = d.rsi2[i] > 100.0 - v.a && c > d.bb_hi[i];
+                if long || short {
+                    let stop = if long { c - v.b * ctx.atr } else { c + v.b * ctx.atr };
+                    let mid = d.bb_mid[i];
+                    let exit_on = |j: usize| (long && d.bars[j].c >= d.bb_mid[j]) || (short && d.bars[j].c <= d.bb_mid[j]);
+                    let (t, j) = walk(d, ctx, i, long, c, stop, Some(mid + if long { ctx.atr } else { -ctx.atr }), true, &no_trail, &exit_on, false);
+                    let still = t.open;
+                    out.push(t);
+                    if still {
+                        break;
+                    }
+                    i = j + 1;
+                    continue;
+                }
+                i += 1;
+            }
+            out
+        }
+    }
+}
+
+// ───────────────────────────── statistics ─────────────────────────────
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Stats {
+    pub n: usize,
+    pub wins: usize,
+    pub sum_r: f64,
+    pub sum_r2: f64,
+    pub gross_win: f64,
+    pub gross_loss: f64,
+    pub long_n: usize,
+    pub long_r: f64,
+    pub short_n: usize,
+    pub short_r: f64,
+}
+
+impl Stats {
+    pub fn add(&mut self, t: &Trade) {
+        self.add_r(t.r, t.long);
+    }
+    pub fn add_r(&mut self, r: f64, long: bool) {
+        self.n += 1;
+        self.sum_r += r;
+        self.sum_r2 += r * r;
+        if r > 0.0 {
+            self.wins += 1;
+            self.gross_win += r;
+        } else {
+            self.gross_loss -= r;
+        }
+        if long {
+            self.long_n += 1;
+            self.long_r += r;
+        } else {
+            self.short_n += 1;
+            self.short_r += r;
+        }
+    }
+    pub fn merge(&mut self, o: &Stats) {
+        self.n += o.n;
+        self.wins += o.wins;
+        self.sum_r += o.sum_r;
+        self.sum_r2 += o.sum_r2;
+        self.gross_win += o.gross_win;
+        self.gross_loss += o.gross_loss;
+        self.long_n += o.long_n;
+        self.long_r += o.long_r;
+        self.short_n += o.short_n;
+        self.short_r += o.short_r;
+    }
+    pub fn avg(&self) -> f64 {
+        if self.n > 0 { self.sum_r / self.n as f64 } else { 0.0 }
+    }
+    pub fn win_rate(&self) -> f64 {
+        if self.n > 0 { self.wins as f64 / self.n as f64 } else { 0.0 }
+    }
+    pub fn pf(&self) -> f64 {
+        if self.gross_loss > 0.0 { self.gross_win / self.gross_loss } else if self.gross_win > 0.0 { 9.99 } else { 0.0 }
+    }
+    pub fn sd(&self) -> f64 {
+        if self.n < 2 {
+            return 1.0;
+        }
+        let m = self.avg();
+        ((self.sum_r2 / self.n as f64 - m * m).max(0.0) * self.n as f64 / (self.n - 1) as f64).sqrt().max(0.05)
+    }
+    /// t-statistic of the average R: how sure we are it is not zero.
+    pub fn t(&self) -> f64 {
+        if self.n < 2 { 0.0 } else { self.avg() / self.sd() * (self.n as f64).sqrt() }
+    }
+    /// Average R shrunk toward zero when there are few trades.
+    pub fn shrunk(&self, k: f64) -> f64 {
+        self.sum_r / (self.n as f64 + k)
+    }
+    pub fn long_avg(&self) -> f64 {
+        if self.long_n > 0 { self.long_r / self.long_n as f64 } else { 0.0 }
+    }
+    pub fn short_avg(&self) -> f64 {
+        if self.short_n > 0 { self.short_r / self.short_n as f64 } else { 0.0 }
+    }
+    pub fn line(&self) -> String {
+        if self.n == 0 {
+            return "no trades".into();
+        }
+        format!("{} trades, {:.0}% won, avg {:+.2}R, profit factor {:.2}", self.n, self.win_rate() * 100.0, self.avg(), self.pf())
+    }
+}
+
+// ───────────────────────────── memory ─────────────────────────────
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Live {
+    pub n: usize,
+    pub sum_r: f64,
+    /// Exponentially weighted average R of the plans given (newest count most).
+    pub ewma: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Call {
+    /// Session the plan was for.
+    pub date: String,
+    pub symbol: String,
+    pub strat: Strat,
+    pub variant: String,
+    /// Some(true) longs only, Some(false) shorts only, None either side.
+    pub side: Option<bool>,
+    pub done: bool,
+    pub r: Option<f64>,
+    pub outcome: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Note {
+    pub time: String,
+    pub agent: String,
+    pub symbol: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Memory {
+    /// Playbook version: goes up every time the agents change a setting or a weight.
+    pub version: u32,
+    pub updated: String,
+    /// Evidence per strategy setting (variant id), across every stock studied.
+    pub evidence: BTreeMap<String, Stats>,
+    /// Active setting per strategy key.
+    pub active: BTreeMap<String, String>,
+    /// How the plans the agents gave actually did, per strategy key.
+    pub live: BTreeMap<String, Live>,
+    /// Weight per strategy key (1.0 = neutral), learned from the live results.
+    pub weights: BTreeMap<String, f64>,
+    /// Last session already counted as evidence, per stock.
+    pub seen: BTreeMap<String, String>,
+    pub calls: Vec<Call>,
+    pub changelog: Vec<String>,
+    /// Current lessons per strategy key (rewritten as evidence grows).
+    pub lessons: BTreeMap<String, Vec<String>>,
+    /// What the agents learned per stock (rewritten at each study of that stock).
+    pub stock_notes: BTreeMap<String, Vec<String>>,
+    /// Every observation, newest last (capped).
+    pub journal: Vec<Note>,
+}
+
+impl Default for Memory {
+    fn default() -> Self {
+        let mut active = BTreeMap::new();
+        let mut weights = BTreeMap::new();
+        for s in Strat::ALL {
+            active.insert(s.key().to_string(), s.variants()[0].id.clone());
+            weights.insert(s.key().to_string(), 1.0);
+        }
+        Memory {
+            version: 1,
+            updated: String::new(),
+            evidence: BTreeMap::new(),
+            active,
+            live: BTreeMap::new(),
+            weights,
+            seen: BTreeMap::new(),
+            calls: vec![],
+            changelog: vec!["v1: playbook starts from each paper's own settings".into()],
+            lessons: BTreeMap::new(),
+            stock_notes: BTreeMap::new(),
+            journal: vec![],
+        }
+    }
+}
+
+impl Memory {
+    pub fn path() -> Option<PathBuf> {
+        crate::config::Config::data_dir().map(|d| d.join("quant_memory.json"))
+    }
+    pub fn load() -> Self {
+        Self::path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    }
+    pub fn save(&self) -> Result<()> {
+        if let Some(p) = Self::path() {
+            if let Some(d) = p.parent() {
+                std::fs::create_dir_all(d)?;
+            }
+            std::fs::write(p, serde_json::to_string_pretty(self)?)?;
+        }
+        Ok(())
+    }
+    pub fn active_variant(&self, s: Strat) -> Variant {
+        s.variant(self.active.get(s.key()).map(|x| x.as_str()).unwrap_or(""))
+    }
+    pub fn weight(&self, s: Strat) -> f64 {
+        *self.weights.get(s.key()).unwrap_or(&1.0)
+    }
+    fn note(&mut self, agent: &str, symbol: &str, text: String) {
+        self.journal.push(Note { time: now_ny().format("%Y-%m-%d %H:%M").to_string(), agent: agent.into(), symbol: symbol.into(), text });
+        let n = self.journal.len();
+        if n > 600 {
+            self.journal.drain(0..n - 600);
+        }
+    }
+    fn bump(&mut self, why: String) {
+        self.version += 1;
+        self.changelog.push(format!("v{} ({}): {why}", self.version, now_ny().format("%Y-%m-%d")));
+        let n = self.changelog.len();
+        if n > 100 {
+            self.changelog.drain(0..n - 100);
+        }
+    }
+    pub fn evidence_for(&self, s: Strat) -> Stats {
+        let mut st = Stats::default();
+        for v in s.variants() {
+            if let Some(e) = self.evidence.get(&v.id) {
+                st.merge(e);
+            }
+        }
+        st
+    }
+
+    /// Re-pick each strategy's active setting from the evidence, re-weight strategies from
+    /// the live follow-ups, and rewrite the lessons. Returns what changed.
+    pub fn learn(&mut self) -> Vec<String> {
+        let mut changes = vec![];
+        for s in Strat::ALL {
+            let cur = self.active_variant(s);
+            let score = |id: &str| self.evidence.get(id).map(|e| (e.shrunk(30.0), e.n)).unwrap_or((0.0, 0));
+            let (cur_score, _) = score(&cur.id);
+            let best = s
+                .variants()
+                .into_iter()
+                .map(|v| {
+                    let (sc, n) = score(&v.id);
+                    (v, sc, n)
+                })
+                .filter(|(_, _, n)| *n >= 25)
+                .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+            if let Some((v, sc, n)) = best {
+                if v.id != cur.id && sc > cur_score + 0.03 {
+                    let msg = format!(
+                        "{}: switched to “{}” ({:+.2}R per trade over {n} trades) from “{}” ({:+.2}R)",
+                        s.name(),
+                        v.describe(s),
+                        self.evidence[&v.id].avg(),
+                        cur.describe(s),
+                        self.evidence.get(&cur.id).map(|e| e.avg()).unwrap_or(0.0)
+                    );
+                    self.active.insert(s.key().into(), v.id.clone());
+                    changes.push(msg);
+                }
+            }
+            if let Some(l) = self.live.get(s.key()) {
+                let conf = (l.n as f64 / 8.0).min(1.0);
+                let w = (1.0 + 1.5 * l.ewma * conf).clamp(0.3, 1.8);
+                let old = self.weight(s);
+                if (w - old).abs() >= 0.1 {
+                    changes.push(format!(
+                        "{}: weight {:.2} → {:.2} after {} live plans (recent avg {:+.2}R)",
+                        s.name(),
+                        old,
+                        w,
+                        l.n,
+                        l.ewma
+                    ));
+                    self.weights.insert(s.key().into(), (w * 100.0).round() / 100.0);
+                }
+            }
+            // Lessons.
+            let mut ls = vec![];
+            let mut rows: Vec<(Variant, Stats)> = s.variants().into_iter().filter_map(|v| self.evidence.get(&v.id).cloned().map(|e| (v, e))).filter(|(_, e)| e.n >= 10).collect();
+            rows.sort_by(|a, b| b.1.shrunk(30.0).partial_cmp(&a.1.shrunk(30.0)).unwrap());
+            let all = self.evidence_for(s);
+            if all.n > 0 {
+                ls.push(format!("Tested {} trades so far. Overall {}.", all.n, all.line()));
+            }
+            if let (Some(b), Some(w)) = (rows.first(), rows.last()) {
+                if rows.len() > 1 {
+                    ls.push(format!("Best setting: {} ({}).", b.0.describe(s), b.1.line()));
+                    ls.push(format!("Worst setting: {} ({}).", w.0.describe(s), w.1.line()));
+                }
+            }
+            if all.long_n >= 10 && all.short_n >= 10 {
+                let (la, sa) = (all.long_avg(), all.short_avg());
+                if (la - sa).abs() > 0.1 {
+                    ls.push(format!(
+                        "{} have worked better ({:+.2}R vs {:+.2}R per trade).",
+                        if la > sa { "Longs" } else { "Shorts" },
+                        la.max(sa),
+                        la.min(sa)
+                    ));
+                }
+            }
+            if let Some(l) = self.live.get(s.key()) {
+                if l.n > 0 {
+                    ls.push(format!("Live follow-ups: {} plans checked, total {:+.2}R, recent avg {:+.2}R.", l.n, l.sum_r, l.ewma));
+                }
+            }
+            let act = self.evidence.get(&self.active_variant(s).id).cloned().unwrap_or_default();
+            if act.n >= 40 && act.t() < -2.0 {
+                ls.push("Loses money consistently: the lead agent will not recommend it until that changes.".into());
+            }
+            self.lessons.insert(s.key().into(), ls);
+        }
+        if !changes.is_empty() {
+            for c in &changes {
+                self.bump(c.clone());
+            }
+            for c in changes.clone() {
+                self.note("Lead agent", "", format!("Playbook updated: {c}"));
+            }
+        }
+        self.updated = now_ny().format("%Y-%m-%d %H:%M ET").to_string();
+        changes
+    }
+}
+
+fn now_ny() -> chrono::DateTime<chrono_tz::Tz> {
+    chrono::Utc::now().with_timezone(&New_York)
+}
+
+// ───────────────────────────── research output ─────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Finding {
+    pub strat: Strat,
+    pub agent: String,
+    pub variant: String,
+    pub setting: String,
+    /// All tested sessions with the active setting.
+    pub all: Stats,
+    /// Last 20 sessions.
+    pub recent: Stats,
+    /// The setting that worked best on this stock (may differ from the playbook's).
+    pub best_here: String,
+    pub best_here_avg: f64,
+    /// Sides allowed: longs, shorts.
+    pub longs: bool,
+    pub shorts: bool,
+    pub score: f64,
+    pub eligible: bool,
+    pub observations: Vec<String>,
+    pub today: Plan,
+    pub last_trades: Vec<Trade>,
+    pub equity: Vec<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Plan {
+    /// "triggered", "closed", "armed", "conditional", "none"
+    pub status: String,
+    pub long: Option<bool>,
+    pub entry: Option<f64>,
+    pub stop: Option<f64>,
+    pub target: Option<f64>,
+    pub exit: String,
+    pub steps: String,
+    pub result_r: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Verdict {
+    Long,
+    Short,
+    /// Conditional plan: a side is chosen by the open.
+    Either,
+    NoTrade,
+}
+
+impl Verdict {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Verdict::Long => "BUY",
+            Verdict::Short => "SHORT",
+            Verdict::Either => "SETUP",
+            Verdict::NoTrade => "NO TRADE",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Advice {
+    pub symbol: String,
+    pub price: f64,
+    pub prev_close: f64,
+    pub atr: f64,
+    pub days: usize,
+    pub verdict: Verdict,
+    pub confidence: u8,
+    pub headline: String,
+    pub best: Option<Strat>,
+    pub plan: Plan,
+    pub why: Vec<String>,
+    pub findings: Vec<Finding>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FollowUp {
+    pub date: String,
+    pub symbol: String,
+    pub strategy: String,
+    pub outcome: String,
+    pub r: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct QuantReport {
+    pub generated: String,
+    /// Session the plans are for, e.g. "Mon 2026-12-07".
+    pub for_day: String,
+    pub in_session: bool,
+    pub playbook_version: u32,
+    pub stocks: Vec<Advice>,
+    pub followups: Vec<FollowUp>,
+    pub changes: Vec<String>,
+}
+
+impl QuantReport {
+    fn path() -> Option<PathBuf> {
+        crate::config::Config::data_dir().map(|d| d.join("quant.json"))
+    }
+    pub fn load() -> Option<Self> {
+        serde_json::from_str(&std::fs::read_to_string(Self::path()?).ok()?).ok()
+    }
+    pub fn save(&self) -> Result<()> {
+        if let Some(p) = Self::path() {
+            if let Some(d) = p.parent() {
+                std::fs::create_dir_all(d)?;
+            }
+            std::fs::write(p, serde_json::to_string_pretty(self)?)?;
+        }
+        Ok(())
+    }
+    pub fn get(&self, symbol: &str) -> Option<&Advice> {
+        let b = crate::scanner::bare(symbol);
+        self.stocks.iter().find(|a| a.symbol == b)
+    }
+}
+
+fn next_session(after: NaiveDate) -> NaiveDate {
+    let mut d = after.succ_opt().unwrap_or(after);
+    while matches!(d.weekday(), Weekday::Sat | Weekday::Sun) {
+        d = d.succ_opt().unwrap_or(d);
+    }
+    d
+}
+
+/// The plan a strategy gives for the coming (or current) session.
+fn plan_today(s: Strat, v: &Variant, ctx: &Ctx, today: Option<&Day>, longs: bool, shorts: bool) -> Plan {
+    let atr = ctx.atr;
+    let pc = ctx.prev_close;
+    let side_txt = match (longs, shorts) {
+        (true, false) => " (longs only: shorts have not worked on this stock)",
+        (false, true) => " (shorts only: longs have not worked on this stock)",
+        _ => "",
+    };
+    if let Some(d) = today {
+        let trades: Vec<Trade> = simulate(s, v, d, ctx).into_iter().filter(|t| (t.long && longs) || (!t.long && shorts)).collect();
+        if let Some(t) = trades.iter().find(|t| t.open).or(trades.last()) {
+            let side = if t.long { "Bought" } else { "Shorted" };
+            return Plan {
+                status: if t.open { "triggered".into() } else { "closed".into() },
+                long: Some(t.long),
+                entry: Some(t.entry),
+                stop: Some(t.stop),
+                target: t.target,
+                exit: if t.open { "15:55 ET at the latest".into() } else { format!("{} at {}", t.exit_why, t.exit_time) },
+                steps: if t.open {
+                    format!("{side} at {:.2} ({} ET). Stop {:.2}{}; out by 15:55 ET.", t.entry, t.entry_time, t.stop, t.target.map(|x| format!(", target {x:.2}")).unwrap_or_default())
+                } else {
+                    format!("{side} at {:.2} ({} ET), {} at {:.2}: {:+.2}R. Today's trade for this strategy is done.", t.entry, t.entry_time, t.exit_why, t.exit, t.r)
+                },
+                result_r: (!t.open).then_some(t.r),
+            };
+        }
+    }
+    let started = today.is_some();
+    let o = today.map(|d| d.open());
+    let mut p = Plan { status: "conditional".into(), exit: "15:55 ET".into(), ..Default::default() };
+    match s {
+        Strat::Orb => {
+            let k = v.a as usize;
+            let mins = k * 5;
+            if let Some(d) = today.filter(|d| d.bars.len() >= k) {
+                let rng = &d.bars[..k];
+                let hi = rng.iter().map(|b| b.h).fold(f64::MIN, f64::max);
+                let lo = rng.iter().map(|b| b.l).fold(f64::MAX, f64::min);
+                let long = rng[k - 1].c > d.open();
+                if (long && !longs) || (!long && !shorts) {
+                    p.status = "none".into();
+                    p.steps = format!("The {mins}-min range closed {}: that side is off for this stock. No trade.", if long { "up" } else { "down" });
+                    return p;
+                }
+                let entry = if long { hi + 0.01 } else { lo - 0.01 };
+                let stop = if long { entry - v.b * atr } else { entry + v.b * atr };
+                p.status = "armed".into();
+                p.long = Some(long);
+                p.entry = Some(r2(entry));
+                p.stop = Some(r2(stop));
+                p.steps = format!(
+                    "{}-min range {:.2}–{:.2} closed {}. {} stop order at {:.2}, stop {:.2} ({:.2}×ATR), no target: exit 15:55 ET. Cancel if not filled by 15:50.",
+                    mins,
+                    lo,
+                    hi,
+                    if long { "up" } else { "down" },
+                    if long { "Buy" } else { "Sell-short" },
+                    entry,
+                    stop,
+                    v.b
+                );
+            } else {
+                p.steps = format!(
+                    "Mark the high and low of the first {mins} minutes (9:30–{}). If that range closes above the open, buy 1¢ above its high; if below, short 1¢ under its low{side_txt}. Stop {:.2} away ({:.2}×ATR of {:.2}){}. No target: exit 15:55 ET.",
+                    hm(k - 1, true),
+                    v.b * atr,
+                    v.b,
+                    atr,
+                    if v.c > 0.0 { format!(". Only if volume in those minutes is at least normal (≈{} shares)", shares(ctx.vol[..k].iter().sum::<f64>())) } else { String::new() }
+                );
+            }
+        }
+        Strat::Noise => {
+            let rf_up = o.map(|o| o.max(pc)).unwrap_or(pc);
+            let rf_dn = o.map(|o| o.min(pc)).unwrap_or(pc);
+            let up = rf_up * (1.0 + v.a * ctx.sigma[5]);
+            let dn = rf_dn * (1.0 - v.a * ctx.sigma[5]);
+            p.entry = None;
+            p.steps = format!(
+                "At each half hour from 10:00: buy if price is above the upper noise boundary (≈{:.2} at 10:00{}), short if below the lower one (≈{:.2}){side_txt}. The boundaries widen through the day. Trail the stop at {}; exit 15:55 ET.",
+                up,
+                if started { "" } else { ", using yesterday's close until the open is known" },
+                dn,
+                if v.b == 0.0 { "the boundary or VWAP, whichever is tighter" } else { "VWAP" }
+            );
+            if started {
+                p.status = "armed".into();
+            }
+        }
+        Strat::Vwap => {
+            p.steps = format!(
+                "From {} ET: be long while 5-min bars close above VWAP{}, short while they close below{side_txt}. Stop 0.1×ATR ({:.2}) beyond VWAP; exit on a close back through VWAP or at 15:55 ET. At most 3 trades.",
+                if v.a == 6.0 { "10:00" } else { "10:30" },
+                if v.b > 0.0 { " and above the open" } else { "" },
+                0.1 * atr
+            );
+            if started {
+                p.status = "armed".into();
+            }
+        }
+        Strat::Gap => {
+            let up = pc * (1.0 + v.a / 100.0);
+            let dn = pc * (1.0 - v.a / 100.0);
+            if let Some(o) = o {
+                let gap = (o / pc - 1.0) * 100.0;
+                if gap.abs() < v.a {
+                    p.status = "none".into();
+                    p.steps = format!("Opened {gap:+.1}% from yesterday's close: under the {:.0}% gap this strategy needs. No trade today.", v.a);
+                    return p;
+                }
+                p.status = "armed".into();
+            }
+            p.steps = if v.b == 0.0 {
+                format!(
+                    "If it opens ≥{:.0}% up (above {:.2}): after 9:45 buy a break of the first 15-min high, stop at its low. If it opens ≥{:.0}% down (below {:.2}): short a break of the 15-min low, stop at its high{side_txt}. Entries until 11:00; exit 15:55 ET.",
+                    v.a, up, v.a, dn
+                )
+            } else {
+                format!(
+                    "If it opens ≥{:.0}% up (above {:.2}) and then breaks below its first 15-min low: short, stop at the 15-min high, target yesterday's close {:.2}. Mirror for a ≥{:.0}% gap down (below {:.2}){side_txt}. Entries until 11:00; exit 15:55 ET.",
+                    v.a, up, pc, v.a, dn
+                )
+            };
+        }
+        Strat::LastHalf => {
+            let th = v.a / 100.0;
+            let (hi, lo) = (pc * (1.0 + th), pc * (1.0 - th));
+            p.steps = format!(
+                "At 15:30 ET: if the 10:00 price was above {:.2}, {}; if it was below {:.2}, {}{side_txt}. Stop 0.25×ATR ({:.2}); exit at the close.",
+                hi,
+                if v.b == 0.0 { "buy" } else { "short" },
+                lo,
+                if v.b == 0.0 { "short" } else { "buy" },
+                0.25 * atr
+            );
+            p.exit = "the close (16:00 ET)".into();
+            if let Some(d) = today {
+                if let Some(i10) = d.index_of_slot(5) {
+                    let r1 = d.bars[i10].c / pc - 1.0;
+                    if r1.abs() < th || r1 == 0.0 {
+                        p.status = "none".into();
+                        p.steps = format!("10:00 move was {:+.2}%, under the {:.1}% this setting needs. No trade today.", r1 * 100.0, v.a);
+                        return p;
+                    }
+                    let long = if v.b == 0.0 { r1 > 0.0 } else { r1 < 0.0 };
+                    if (long && !longs) || (!long && !shorts) {
+                        p.status = "none".into();
+                        p.steps = "Today's signal is on the side that has not worked for this stock. No trade.".into();
+                        return p;
+                    }
+                    p.status = "armed".into();
+                    p.long = Some(long);
+                    p.steps = format!(
+                        "10:00 move {:+.2}% → {} at 15:30 ET, stop 0.25×ATR ({:.2}) from the entry, exit at the close.",
+                        r1 * 100.0,
+                        if long { "buy" } else { "short" },
+                        0.25 * atr
+                    );
+                }
+            }
+        }
+        Strat::MeanRev => {
+            p.steps = format!(
+                "Between 10:00 and 15:00: buy when a 5-min bar closes below the lower Bollinger band with RSI(2) under {:.0}; short above the upper band with RSI(2) over {:.0}{side_txt}. Exit at the middle band, stop {:.1}×ATR ({:.2}); out by 15:55 ET. At most 2 trades.",
+                v.a,
+                100.0 - v.a,
+                v.b,
+                v.b * atr
+            );
+            if started {
+                p.status = "armed".into();
+            }
+        }
+    }
+    p
+}
+
+/// Run every agent on one stock's sessions. Adds new sessions to the memory's evidence.
+fn study(symbol: &str, days: &[Day], mem: &mut Memory, today: Option<&Day>, today_ctx: &Ctx) -> Vec<Finding> {
+    let complete: Vec<usize> = (0..days.len()).filter(|&i| days[i].complete).collect();
+    let seen = mem.seen.get(symbol).cloned().unwrap_or_default();
+    let recent_from = complete.len().saturating_sub(RECENT);
+    let mut out = vec![];
+    for s in Strat::ALL {
+        let active = mem.active_variant(s);
+        let mut best_here = (String::new(), f64::MIN);
+        let mut act_all = Stats::default();
+        let mut act_recent = Stats::default();
+        let mut trades_act: Vec<Trade> = vec![];
+        for v in s.variants() {
+            let mut st = Stats::default();
+            let mut new_ev = Stats::default();
+            for (k, &i) in complete.iter().enumerate() {
+                let Some(ctx) = ctx_for(days, i) else { continue };
+                for t in simulate(s, &v, &days[i], &ctx) {
+                    st.add(&t);
+                    if days[i].date.to_string() > seen {
+                        new_ev.add(&t);
+                    }
+                    if v.id == active.id {
+                        if k >= recent_from {
+                            act_recent.add(&t);
+                        }
+                        trades_act.push(t);
+                    }
+                }
+            }
+            if new_ev.n > 0 {
+                mem.evidence.entry(v.id.clone()).or_default().merge(&new_ev);
+            }
+            if v.id == active.id {
+                act_all = st.clone();
+            }
+            if st.n >= 6 && st.shrunk(10.0) > best_here.1 {
+                best_here = (v.id.clone(), st.shrunk(10.0));
+            }
+        }
+        // Sides that work on this stock.
+        let la = act_all.long_avg();
+        let sa = act_all.short_avg();
+        let mut longs = true;
+        let mut shorts = true;
+        if act_all.long_n >= 5 && act_all.short_n >= 5 {
+            if la < -0.05 && sa > 0.05 {
+                longs = false;
+            }
+            if sa < -0.05 && la > 0.05 {
+                shorts = false;
+            }
+        }
+        // Score: shrunk average R, the recent window counts too, times the learned weight.
+        let w = mem.weight(s);
+        let global = mem.evidence.get(&active.id).cloned().unwrap_or_default();
+        let global_bad = global.n >= 40 && global.t() < -2.0;
+        let mut side_stats = Stats::default();
+        for t in &trades_act {
+            if (t.long && longs) || (!t.long && shorts) {
+                side_stats.add(t);
+            }
+        }
+        let score = (0.6 * side_stats.shrunk(8.0) + 0.4 * act_recent.shrunk(5.0)) * w;
+        let eligible = side_stats.n >= 6 && side_stats.avg() > 0.05 && side_stats.pf() > 1.15 && act_recent.avg() > -0.15 && !global_bad && score > 0.02;
+        // Observations in plain words.
+        let mut obs = vec![];
+        if act_all.n == 0 {
+            obs.push(format!("No {} setups in the last {} sessions.", s.name().to_lowercase(), complete.len()));
+        } else {
+            obs.push(format!("Playbook setting ({}): {}.", active.describe(s), act_all.line()));
+            if act_recent.n > 0 {
+                let drift = act_recent.avg() - act_all.avg();
+                obs.push(format!(
+                    "Last {RECENT} sessions: {}{}.",
+                    act_recent.line(),
+                    if drift > 0.15 { " (improving)" } else if drift < -0.15 { " (fading)" } else { "" }
+                ));
+            }
+            if act_all.long_n >= 3 && act_all.short_n >= 3 && (la - sa).abs() > 0.1 {
+                obs.push(format!("Longs {la:+.2}R vs shorts {sa:+.2}R per trade{}.", if !longs { ": longs switched off" } else if !shorts { ": shorts switched off" } else { "" }));
+            }
+            if !best_here.0.is_empty() && best_here.0 != active.id {
+                let bv = s.variant(&best_here.0);
+                obs.push(format!("On this stock “{}” did better; the playbook switches only when the evidence across all stocks agrees.", bv.describe(s)));
+            }
+            if global_bad {
+                obs.push(format!("Across all stocks studied the playbook setting loses (t = {:.1}); not recommended.", global.t()));
+            }
+            if w < 0.95 || w > 1.05 {
+                obs.push(format!("Learned weight {w:.2} from how its past plans did."));
+            }
+        }
+        let today_plan = plan_today(s, &active, today_ctx, today, longs, shorts);
+        let mut eq = vec![];
+        let mut cum = 0.0;
+        for t in &trades_act {
+            cum += t.r;
+            eq.push((cum * 100.0).round() / 100.0);
+        }
+        let last_trades = trades_act.iter().rev().take(8).cloned().collect();
+        out.push(Finding {
+            strat: s,
+            agent: s.agent().into(),
+            variant: active.id.clone(),
+            setting: active.describe(s),
+            all: act_all,
+            recent: act_recent,
+            best_here: best_here.0.clone(),
+            best_here_avg: if best_here.1 == f64::MIN { 0.0 } else { best_here.1 },
+            longs,
+            shorts,
+            score,
+            eligible,
+            observations: obs,
+            today: today_plan,
+            last_trades,
+            equity: eq,
+        });
+    }
+    if let Some(&last) = complete.last() {
+        mem.seen.insert(symbol.to_string(), days[last].date.to_string());
+    }
+    out
+}
+
+/// Check the plans given on earlier sessions against what the stock did.
+fn follow_up(mem: &mut Memory, symbol: &str, days: &[Day]) -> Vec<FollowUp> {
+    let mut out = vec![];
+    let mut learned = vec![];
+    for c in mem.calls.iter_mut().filter(|c| !c.done && c.symbol == symbol) {
+        let Some(i) = days.iter().position(|d| d.date.to_string() == c.date && d.complete) else { continue };
+        let Some(ctx) = ctx_for(days, i) else {
+            c.done = true;
+            c.outcome = "not enough history to check".into();
+            continue;
+        };
+        let v = c.strat.variant(&c.variant);
+        let trades: Vec<Trade> = simulate(c.strat, &v, &days[i], &ctx).into_iter().filter(|t| c.side.map(|s| s == t.long).unwrap_or(true)).collect();
+        c.done = true;
+        if trades.is_empty() {
+            c.outcome = "did not trigger".into();
+        } else {
+            let r: f64 = trades.iter().map(|t| t.r).sum();
+            c.r = Some((r * 100.0).round() / 100.0);
+            let t = &trades[0];
+            c.outcome = format!("{} {:.2} → {} {:.2}: {r:+.2}R", if t.long { "bought" } else { "shorted" }, t.entry, t.exit_why, t.exit);
+            learned.push((c.strat, r));
+        }
+        out.push(FollowUp { date: c.date.clone(), symbol: c.symbol.clone(), strategy: c.strat.name().into(), outcome: c.outcome.clone(), r: c.r });
+    }
+    for (s, r) in learned {
+        let l = mem.live.entry(s.key().into()).or_default();
+        l.n += 1;
+        l.sum_r += r;
+        l.ewma = if l.n == 1 { r } else { 0.8 * l.ewma + 0.2 * r };
+    }
+    for f in &out {
+        mem.note("Lead agent", symbol, format!("Follow-up {}: {} plan {}.", f.date, f.strategy, f.outcome));
+    }
+    out
+}
+
+/// Pick the plan for one stock from its findings.
+fn advise(symbol: &str, days: &[Day], findings: Vec<Finding>, ctx: &Ctx, price: f64) -> Advice {
+    let mut ranked: Vec<&Finding> = findings.iter().filter(|f| f.eligible && f.today.status != "none").collect();
+    ranked.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap());
+    // A plan that already triggered today beats an untriggered one of similar score.
+    let pick = ranked
+        .iter()
+        .find(|f| f.today.status == "triggered" && f.score >= ranked[0].score * 0.6)
+        .or(ranked.first())
+        .copied();
+    let mut why = vec![];
+    let (verdict, confidence, headline, best, plan) = match pick {
+        Some(f) => {
+            let side_stats_t = f.all.t();
+            let size = ((f.all.n.min(40) as f64) / 40.0).sqrt();
+            let conf = (50.0 + (35.0 * (side_stats_t / 2.5).tanh() + 10.0 * (f.recent.avg() / 0.3).tanh()) * size).clamp(5.0, 95.0) as u8;
+            let verdict = match (f.today.long, f.longs, f.shorts) {
+                (Some(true), _, _) => Verdict::Long,
+                (Some(false), _, _) => Verdict::Short,
+                (None, true, false) => Verdict::Long,
+                (None, false, true) => Verdict::Short,
+                _ => Verdict::Either,
+            };
+            why.push(format!("{} ({}): {}.", f.strat.name(), f.setting, f.all.line()));
+            if f.recent.n > 0 {
+                why.push(format!("Last {RECENT} sessions: {}.", f.recent.line()));
+            }
+            for g in ranked.iter().filter(|g| g.strat != f.strat).take(2) {
+                why.push(format!("Also works here: {} ({}).", g.strat.name(), g.all.line()));
+            }
+            let losers: Vec<&str> = findings.iter().filter(|g| g.all.n >= 6 && g.all.avg() < -0.05).map(|g| g.strat.name()).collect();
+            if !losers.is_empty() {
+                why.push(format!("Avoid on this stock: {}.", losers.join(", ")));
+            }
+            let h = match f.today.status.as_str() {
+                "triggered" => format!("{} is live: {}", f.strat.name(), f.today.steps),
+                "closed" => format!("{}: {}", f.strat.name(), f.today.steps),
+                _ => format!("Use {}: {}", f.strat.name(), f.today.steps),
+            };
+            (verdict, conf, h, Some(f.strat), f.today.clone())
+        }
+        None => {
+            why.push("None of the six strategies has a positive, reliable record on this stock over the tested sessions.".into());
+            for f in findings.iter().filter(|f| f.all.n > 0) {
+                why.push(format!("{}: {}.", f.strat.name(), f.all.line()));
+            }
+            (Verdict::NoTrade, 0, "No edge found: skip it today, or trade it only with a plan of your own.".into(), None, Plan { status: "none".into(), ..Default::default() })
+        }
+    };
+    Advice {
+        symbol: symbol.into(),
+        price,
+        prev_close: r2(ctx.prev_close),
+        atr: r2(ctx.atr),
+        days: days.iter().filter(|d| d.complete).count(),
+        verdict,
+        confidence,
+        headline,
+        best,
+        plan,
+        why,
+        findings,
+        error: None,
+    }
+}
+
+/// Research the given stocks and write today's plans. Updates and saves the memory.
+pub async fn run(http: &reqwest::Client, symbols: &[String]) -> Result<QuantReport> {
+    let mut mem = Memory::load();
+    let syms: Vec<String> = {
+        let mut seen = HashSet::new();
+        symbols.iter().map(|s| crate::scanner::bare(s)).filter(|s| !s.is_empty() && seen.insert(s.clone())).collect()
+    };
+    let fetched: Vec<(String, Result<Vec<Bar>>)> = stream::iter(syms.iter().cloned())
+        .map(|s| async move {
+            let r = bars::fetch_range(http, &s, "5m", "60d").await;
+            (s, r)
+        })
+        .buffered(4)
+        .collect()
+        .await;
+    let ny = now_ny();
+    let today = ny.date_naive();
+    let mut stocks = vec![];
+    let mut followups = vec![];
+    let mut for_day = String::new();
+    let mut in_session = false;
+    // Phase 1: check earlier plans and add the new sessions to the evidence, for every stock,
+    // then let the playbook learn before anything is advised.
+    let mut parsed: Vec<(String, Result<Vec<Day>, String>)> = vec![];
+    for (sym, r) in fetched {
+        let days = match r {
+            Ok(b) => sessions(&b),
+            Err(e) => {
+                parsed.push((sym, Err(format!("{e:#}"))));
+                continue;
+            }
+        };
+        if days.len() < 8 {
+            parsed.push((sym, Err("not enough 5-minute history".into())));
+            continue;
+        }
+        followups.extend(follow_up(&mut mem, &sym, &days));
+        let study_days: Vec<Day> = days.iter().filter(|d| d.complete).cloned().collect();
+        if let Some(ctx) = ctx_for(&days, days.len()) {
+            let _ = study(&sym, &study_days, &mut mem, None, &ctx);
+        }
+        parsed.push((sym, Ok(days)));
+    }
+    let changes = mem.learn();
+    // Phase 2: every agent studies each stock with the updated playbook; the lead agent plans.
+    for (sym, r) in parsed {
+        let days = match r {
+            Ok(d) => d,
+            Err(e) => {
+                stocks.push(error_advice(&sym, e));
+                continue;
+            }
+        };
+        // Today's session (in progress) or the next one.
+        let last = days.last().unwrap();
+        let (today_day, ctx_idx, plan_date) = if last.date == today && !last.complete {
+            (Some(last), days.len() - 1, today)
+        } else {
+            (None, days.len(), if last.date >= today { next_session(last.date) } else if matches!(today.weekday(), Weekday::Sat | Weekday::Sun) { next_session(today) } else { today })
+        };
+        in_session |= today_day.is_some();
+        for_day = plan_date.format("%a %Y-%m-%d").to_string();
+        let Some(ctx) = ctx_for(&days, ctx_idx) else {
+            stocks.push(error_advice(&sym, "not enough history".into()));
+            continue;
+        };
+        let study_days: Vec<Day> = days.iter().filter(|d| d.complete).cloned().collect();
+        let findings = study(&sym, &study_days, &mut mem, today_day, &ctx);
+        let price = last.close();
+        let adv = advise(&sym, &days, findings, &ctx, r2(price));
+        // Journal: each agent's main observation for this stock.
+        let mut notes = vec![];
+        for f in &adv.findings {
+            if let Some(o) = f.observations.first() {
+                mem.note(f.agent.as_str(), &sym, o.clone());
+            }
+            if f.eligible {
+                notes.push(format!("{} works ({:+.2}R/trade, {} trades).", f.strat.name(), f.all.avg(), f.all.n));
+            } else if f.all.n >= 6 && f.all.avg() < -0.05 {
+                notes.push(format!("{} loses ({:+.2}R/trade).", f.strat.name(), f.all.avg()));
+            }
+        }
+        mem.stock_notes.insert(sym.clone(), notes);
+        mem.note("Lead agent", &sym, format!("{} ({}%): {}", adv.verdict.label(), adv.confidence, adv.headline));
+        // Remember the plan so it can be checked after the session.
+        if let Some(b) = adv.best {
+            let f = adv.findings.iter().find(|f| f.strat == b).unwrap();
+            let date = plan_date.to_string();
+            mem.calls.retain(|c| !(c.date == date && c.symbol == sym && !c.done));
+            mem.calls.push(Call {
+                date,
+                symbol: sym.clone(),
+                strat: b,
+                variant: f.variant.clone(),
+                side: match (f.longs, f.shorts) {
+                    (true, false) => Some(true),
+                    (false, true) => Some(false),
+                    _ => None,
+                },
+                done: false,
+                r: None,
+                outcome: String::new(),
+            });
+        }
+        stocks.push(adv);
+    }
+    // Forget calls that could not be checked within 10 days.
+    let cutoff = (today - chrono::Duration::days(10)).to_string();
+    mem.calls.retain(|c| c.done || c.date >= cutoff);
+    let n = mem.calls.len();
+    if n > 500 {
+        mem.calls.drain(0..n - 500);
+    }
+    mem.learn();
+    mem.save()?;
+    stocks.sort_by(|a, b| {
+        let ra = if a.verdict == Verdict::NoTrade { 1 } else { 0 };
+        let rb = if b.verdict == Verdict::NoTrade { 1 } else { 0 };
+        ra.cmp(&rb).then(b.confidence.cmp(&a.confidence))
+    });
+    let rep = QuantReport {
+        generated: ny.format("%Y-%m-%d %H:%M ET").to_string(),
+        for_day,
+        in_session,
+        playbook_version: mem.version,
+        stocks,
+        followups,
+        changes,
+    };
+    rep.save()?;
+    Ok(rep)
+}
+
+fn error_advice(sym: &str, e: String) -> Advice {
+    Advice {
+        symbol: sym.into(),
+        price: 0.0,
+        prev_close: 0.0,
+        atr: 0.0,
+        days: 0,
+        verdict: Verdict::NoTrade,
+        confidence: 0,
+        headline: "Could not research this stock.".into(),
+        best: None,
+        plan: Plan::default(),
+        why: vec![],
+        findings: vec![],
+        error: Some(e),
+    }
+}
+
+/// Symbols to study: the selection if any, else My stocks.
+pub fn selected(cfg: &crate::config::Config) -> Vec<String> {
+    let mine: Vec<String> = cfg.my_stocks().iter().map(|s| crate::scanner::bare(s)).collect();
+    let sel: Vec<String> = cfg.quant.selected.iter().map(|s| crate::scanner::bare(s)).filter(|s| mine.contains(s)).collect();
+    let mut v = if sel.is_empty() { mine } else { sel };
+    v.truncate(cfg.quant.max_stocks.max(1));
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build `n` synthetic sessions of 78 five-minute bars, trending by `drift` per bar.
+    fn days(n: usize, drift: f64) -> Vec<Day> {
+        let mut bars = vec![];
+        // 2026-11-02 (Monday) 9:30 ET = 14:30 UTC.
+        let start = chrono::Utc.with_ymd_and_hms(2026, 11, 2, 14, 30, 0).unwrap().timestamp();
+        let mut p = 100.0;
+        let mut day = 0;
+        let mut k = 0;
+        while k < n {
+            let t0 = start + day * 86400;
+            let wd = chrono::Utc.timestamp_opt(t0, 0).unwrap().weekday();
+            day += 1;
+            if matches!(wd, Weekday::Sat | Weekday::Sun) {
+                continue;
+            }
+            for s in 0..78 {
+                let wig = if s % 2 == 0 { 0.05 } else { -0.03 };
+                let o = p;
+                p += drift + wig;
+                bars.push(Bar { t: t0 + s * 300, o, h: o.max(p) + 0.05, l: o.min(p) - 0.05, c: p, v: 1000.0 + s as f64 });
+            }
+            k += 1;
+        }
+        sessions(&bars)
+    }
+
+    #[test]
+    fn sessions_split_and_complete() {
+        let d = days(10, 0.01);
+        assert_eq!(d.len(), 10);
+        assert!(d.iter().all(|x| x.complete && x.bars.len() == 78 && x.slot[0] == 0));
+    }
+
+    #[test]
+    fn trend_days_reward_momentum() {
+        let d = days(30, 0.02);
+        let mut orb = Stats::default();
+        for i in 6..d.len() {
+            let ctx = ctx_for(&d, i).unwrap();
+            for t in simulate(Strat::Orb, &Strat::Orb.variants()[2], &d[i], &ctx) {
+                orb.add(&t);
+            }
+        }
+        assert!(orb.n > 10, "{orb:?}");
+        assert!(orb.avg() > 0.0, "{orb:?}");
+        assert!(orb.long_n == orb.n);
+    }
+
+    #[test]
+    fn memory_learns_and_versions() {
+        let mut m = Memory::default();
+        let s = Strat::Orb;
+        let alt = s.variants()[3].id.clone();
+        let mut good = Stats::default();
+        for _ in 0..60 {
+            good.add_r(0.4, true);
+        }
+        m.evidence.insert(alt.clone(), good);
+        let mut bad = Stats::default();
+        for _ in 0..60 {
+            bad.add_r(-0.1, true);
+        }
+        m.evidence.insert(s.variants()[0].id.clone(), bad);
+        let v0 = m.version;
+        let ch = m.learn();
+        assert_eq!(m.active["orb"], alt);
+        assert!(m.version > v0 && !ch.is_empty());
+        // Live losses lower the weight.
+        m.live.insert("orb".into(), Live { n: 10, sum_r: -5.0, ewma: -0.5 });
+        m.learn();
+        assert!(m.weight(s) < 0.5);
+    }
+
+    #[test]
+    fn plan_is_conditional_before_open() {
+        let d = days(20, 0.0);
+        let ctx = ctx_for(&d, d.len()).unwrap();
+        let p = plan_today(Strat::Orb, &Strat::Orb.variants()[0], &ctx, None, true, true);
+        assert_eq!(p.status, "conditional");
+        assert!(p.steps.contains("15:55"));
+    }
+}

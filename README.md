@@ -30,6 +30,7 @@ One scan of the S&P 500 + NASDAQ-100 (about 517 stocks) takes about 300 ms. The 
 4. [Commands](#commands)
 5. [Breakout signals](#breakout-signals)
 6. [Today's targets: intraday BUY and SHORT signals](#todays-targets-intraday-buy-and-short-signals)
+6. [Quant Lab: tested intraday plans from research agents](#quant-lab-tested-intraday-plans-from-research-agents)
 6. [Today's movers and investor mood](#todays-movers-and-investor-mood)
 7. [News sources](#news-sources)
 8. [AI analysis: Claude, OpenAI, Gemini or a local model](#ai-analysis-claude-openai-gemini-or-a-local-model)
@@ -77,6 +78,7 @@ Or open `dist/tvscan-<version>.dmg` and drag **tvscan** onto **Applications**. T
 | Tab | What you get |
 |---|---|
 | **Dashboard** | Live scanner table (choose a profile, refreshes every 30 s, `NEW` badge for names that just entered), plus the AI agent's current signal for your TradingView chart. A category bar (Tech, Mining & materials, Energy, Health, Retail, Consumer, Finance, Industrials, Communications, Utilities, Other) narrows the list; each row shows its category, the analyst consensus and the next earnings date with ☀ before the open or 🌙 after the close. Click any symbol to analyse it, or right-click for Analyze / Live chart / Add to My stocks. |
+| **Quant Lab** | Six research agents test published intraday strategies on each stock you select from My stocks, using its last 60 days of 5-minute bars, and give today's side, entry, stop, target and exit time. They keep a memory, check their earlier plans against what happened, and update the playbook. See [Quant Lab](#quant-lab-tested-intraday-plans-from-research-agents). |
 | **Today's Targets** | Intraday **BUY**, **SHORT** and **WATCH** signals for stocks with a reason to move today (earnings beats and misses, analyst calls, regulators, debt and offerings, deals, guidance), spread across sectors. Refreshed before the open and after the close; the picks go into My stocks marked AUTO. See [Today's targets](#todays-targets-intraday-buy-and-short-signals). |
 | **Today's Movers** | Stocks likely to move today and why: catalyst (Earnings, Deal/M&A, Analyst, Regulatory, Guidance…), pre-market move, gap, relative volume, investor mood, and headlines with links. Runs on its own every weekday at 08:45 New York time. **✨ AI morning brief** asks Claude for a ranked summary. |
 | **Analyze** | Type a ticker or a company name: suggestions appear as you type (↑/↓ and Enter to pick). Choose 1D / 1H / 15m / 5m. You get candles with EMA 20/50/200 and Bollinger Bands, breakout and breakdown lines, support/resistance, shaded avoid zones, entry/stop/target, and an RSI pane. Alongside: the signal and the reasons for it, an indicator table, investor mood, analysts, headlines, and **✨ AI analysis**, where you can ask your own question. **Show on TradingView** switches your browser chart, **Copy Pine Script** gives you the same levels as a TradingView indicator, and **Trade this plan** fills in the order ticket. **📈 Live chart** opens TradingView's own live chart in a separate window (sign in to TradingView there once to use your subscription); it follows the stock you analyse. The **Analysts & earnings** card shows the consensus, average target, next earnings date and time, expected EPS and revenue, and, with a TipRanks key, the Smart Score, top-analyst view, beat record and typical earnings move. |
@@ -250,6 +252,7 @@ scan movers  31 matches, showing 4  (318 ms)
 | `tvscan learn [--retrain]` | Grade past calls, update agent weights, print the track record; retrains the model if it is stale or with `--retrain`. |
 | `tvscan signal [SYMBOL\|chart] [-t 1D\|1H\|15m\|5m] [--pine] [--json]` | Breakout signal: indicators, breakout/breakdown levels, support/resistance, avoid zones, entry/stop/target. `--pine` prints a TradingView Pine Script. |
 | `tvscan movers [-n 20] [--ai] [--json]` | Stocks that can move today (earnings, deals, news, unusual activity) with investor mood. `--ai` adds Claude's morning brief. |
+| `tvscan quant [TICKERS…] [--json] [--memory]` | Quant Lab: the research agents test six intraday strategies on each stock (default: the Quant Lab selection, or My stocks) and print today's plan. `--memory` shows the playbook, lessons and changelog. |
 | `tvscan targets [--apply] [--session pre\|post] [--json]` | Today's intraday BUY / SHORT / WATCH signals, spread across sectors. `--apply` puts the picks into My stocks, replacing the previous automatic picks (your own stocks stay). |
 | `tvscan stocks [add\|remove\|clear] [SYMBOLS]` | Show or change **My stocks**, your own list of tickers (commas or spaces: `tvscan stocks add AAPL nvda, MSFT`). |
 | `tvscan plan [SYMBOLS] [--json]` | Trade plan for My stocks (or the symbols given): ENTER, UPCOMING, WAIT, STAY AWAY or EXIT, with entry, stop, target and trigger levels. |
@@ -337,6 +340,35 @@ Each card gives the reasons in plain words (with the headline and a link), a str
 The app has to be open for the automatic refresh. Without the app, schedule `tvscan targets --apply` yourself (cron or launchd on Mac, Task Scheduler on Windows).
 
 These are rule-based signals from headlines, earnings, analysts and price moves, not investment advice. News can be wrong or already priced in: confirm on the chart before trading, and you place every trade yourself.
+
+## Quant Lab: tested intraday plans from research agents
+
+The **Quant Lab** tab (and `tvscan quant`) researches the stocks you pick from My stocks (click their names; "All of My stocks" is the default) and plans the session for each one.
+
+**The agents.** Each one tests one published intraday strategy on the stock's own last ~60 trading days of 5-minute bars (Yahoo, delayed), with costs, and in several settings:
+
+| Agent | Strategy | Source |
+|---|---|---|
+| Opening-Range | Breakout of the first 5, 15 or 30 minutes, in the direction that range closed; stop a fraction of the daily ATR; exit 15:55. Optionally only on "stocks in play" (opening volume above normal). | Zarattini, Barbon & Aziz (2024), *A Profitable Day Trading Strategy for the U.S. Equity Market* |
+| Noise-Boundary | Trade when price leaves the "noise area" (open ± the average move by that time of day), checked every half hour, trailing stop at the boundary or VWAP. | Zarattini, Aziz & Barbon (2024, rev. 2025), *Beat the Market* |
+| VWAP | Trade the side of VWAP from 10:00 or 10:30, exit on a close back through it. | Zarattini & Aziz (2023), *VWAP: The Holy Grail for Day Trading Systems* |
+| Gap | Gaps of 1% or 2%: follow the gap on a break of the 15-minute range, or fade it back to yesterday's close. | Overnight-gap continuation and reversal studies |
+| Close | At 15:30 trade with (momentum) or against (reversal) the move from yesterday's close to 10:00. | Gao, Han, Li & Zhou (2018), *Market Intraday Momentum*; end-of-day reversal studies |
+| Mean-Reversion | Fade 5-minute RSI(2) extremes outside the Bollinger bands, exit at the middle band. | Connors-style short-term mean reversion |
+
+Each agent writes down what it observed: win rate, average R, profit factor, the last 20 sessions against the whole period, whether longs or shorts work better (a side that loses is switched off for that stock), and whether another setting did better on that stock.
+
+**The plan.** The lead agent ranks the strategies that have a positive, reliable record on the stock (enough trades, average above +0.05R, profit factor above 1.15, not falling apart in the last 20 sessions), weighted by what the agents have learned, and gives **BUY**, **SHORT**, **SETUP** (the side is decided at the open by the strategy's rule) or **NO TRADE**, with a confidence, the steps, entry, stop, target and exit time. Before the open the levels depend on the open, so the steps say exactly what to mark and where to enter; once the market is open the plans use today's bars and show **ARMED** (order levels set), **TRIGGERED** (in the trade) or **CLOSED**. Every day trade is flat by 15:55 New York time.
+
+**Memory and learning** (`~/.config/tvscan/quant_memory.json`, shown under **Agents' memory & learning**):
+- *Evidence*: every setting's backtested trades across all stocks studied; each run adds only sessions it has not counted yet.
+- *Playbook*: the active setting of each strategy. It switches only when the evidence across all stocks says another setting is clearly better (at least 25 trades, shrunk toward zero), and every switch raises the **playbook version** and writes a changelog line. The plans always use the latest version.
+- *Follow-ups*: every plan is checked after its session against what the stock actually did. A strategy whose live plans lose gets a lower weight; one whose plans win gets a higher weight (again with a version bump).
+- *Lessons*, notes per stock, and a journal of every observation.
+
+**When it runs.** On weekdays right after Today's targets (08:30 and 16:20 New York time by default), so the day's picks are included; once at startup if a run was missed; and whenever you press **Run research now**. Turn it off or change how many stocks it studies under **Settings → Quant Lab** or `[quant]` in the config.
+
+R means multiples of the risk per share (entry to stop), after costs. Sixty days of delayed data is a small sample, and backtests flatter what live trading gets. This is research to help you decide, not investment advice: check the chart, size small, and place every trade yourself.
 
 ## Today's movers and investor mood
 
@@ -688,6 +720,7 @@ src/
   indicators.rs EMA, RSI, MACD, ATR, ADX, CHOP, Bollinger, pivots
   signals.rs   breakout/breakdown signal, levels, avoid zones, Pine Script export
   movers.rs    daily "can move today" scan
+  quant.rs     Quant Lab: six strategy agents, 5-minute backtests, today's plans, learning memory
   targets.rs   today's targets: intraday BUY / SHORT / WATCH signals, sector spread, auto-refresh of My stocks
   sentiment.rs catalyst tagging, headline tone, analyst consensus, investor mood
   feeds.rs     news sources (TradingView + RSS/Atom)
