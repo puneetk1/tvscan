@@ -192,6 +192,16 @@ train_symbols = 150
 watchlist = []         # e.g. ["NVDA", "AAPL"]
 
 # ── Interactive Brokers (Trade tab) ─────────────────────────────────────────
+# Today's targets: intraday BUY / SHORT / WATCH signals, refreshed before the open and after
+# the close on weekdays (New York time), with the picks added to My stocks.
+[targets]
+enabled = true
+auto_add = true          # add the picks to My stocks; previous automatic picks are replaced, yours stay
+premarket_et = "08:30"
+after_close_et = "16:20"
+max_picks = 12
+per_sector = 2           # at most this many from one sector
+
 [ibkr]
 mode = "tws"              # "tws" = IB Gateway / TWS socket API, "web" = Client Portal Gateway
 tws_host = "127.0.0.1"

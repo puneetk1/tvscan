@@ -363,7 +363,7 @@ impl Forest {
                     s.spawn(move || {
                         let mut out = vec![];
                         for k in (t..p.trees).step_by(threads) {
-                            let mut rng = Rng(p.seed ^ ((k as u64 + 1) * 0x9E37_79B9_7F4A_7C15));
+                            let mut rng = Rng(p.seed ^ (k as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
                             let idx: Vec<u32> = (0..n).map(|_| rng.below(n) as u32).collect();
                             let mut b = Builder { x: binned, y, edges, p, mtry, nf, rng, nodes: vec![], imp: vec![0.0; nf] };
                             b.grow(idx, 0);

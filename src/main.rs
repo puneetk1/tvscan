@@ -114,6 +114,18 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Today's targets: intraday BUY / SHORT / WATCH signals from news, earnings, analysts,
+    /// regulators and debt news, spread across sectors
+    Targets {
+        /// Add the picks to My stocks (replacing the previous automatic picks; yours stay)
+        #[arg(long)]
+        apply: bool,
+        /// pre (before the open) or post (after the close); default: by the time in New York
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// AI analysis of a stock with Claude, OpenAI, Gemini or a local model (signal + news + analysts + web search + a skill)
     Analyze {
         /// Symbol to analyse, or "chart" for whatever the TradingView chart shows
@@ -342,6 +354,7 @@ async fn run() -> Result<()> {
         Cmd::Analyze { symbol, skill, ask, dry_run } => analyze(&cfg, &symbol, skill, ask, dry_run).await?,
         Cmd::Signal { symbol, tf, pine, json } => signal_cmd(&cfg, &symbol, &tf, pine, json).await?,
         Cmd::Movers { limit, ai, json } => movers_cmd(&cfg, limit, ai, json).await?,
+        Cmd::Targets { apply, session, json } => targets_cmd(cfg, apply, session, json).await?,
         Cmd::Train { symbols } => train_cmd(&cfg, symbols).await?,
         Cmd::Backtest => match ml::Model::load() {
             Some(m) => print_report(&m.report),
@@ -841,6 +854,60 @@ async fn movers_cmd(cfg: &Config, limit: usize, with_ai: bool, json: bool) -> Re
         let brief = ai::movers_brief(sc.http(), &ai_opts(cfg), &serde_json::to_value(&rep.movers)?).await?;
         println!("\n{}", brief.text);
     }
+    Ok(())
+}
+
+async fn targets_cmd(mut cfg: Config, apply: bool, session: Option<String>, json: bool) -> Result<()> {
+    use tvscan::targets::{self, Bias};
+    let sc = Scanner::new()?;
+    let ny = chrono::Utc::now().with_timezone(&chrono_tz::America::New_York);
+    let pre = targets::parse_hm(&cfg.targets.premarket_et, (8, 30));
+    let post = targets::parse_hm(&cfg.targets.after_close_et, (16, 20));
+    let (slot, auto_session) = targets::due_slot(ny, pre, post);
+    let session = match session.as_deref() {
+        Some("pre") | Some("premarket") | Some("pre-market") => "pre-market",
+        Some("post") | Some("after") | Some("after-close") => "after close",
+        Some(x) => bail!("--session must be pre or post, not {x}"),
+        None => auto_session,
+    };
+    let t0 = Instant::now();
+    let (rep, _) = targets::run(&sc, &mut cfg, session, apply).await?;
+    if apply {
+        cfg.targets.last_slot = slot;
+        let p = cfg.save_user()?;
+        if !json {
+            eprintln!("{} My stocks updated in {}", "✔".green(), p.display());
+        }
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rep)?);
+        return Ok(());
+    }
+    println!("{} {} picks across sectors ({}, {} ms)", "today's targets".bold(), rep.picks.len(), session, t0.elapsed().as_millis());
+    let show = |t: &targets::Target| {
+        let b = match t.bias {
+            Bias::Long => t.bias.label().green().bold(),
+            Bias::Short => t.bias.label().red().bold(),
+            Bias::Watch => t.bias.label().yellow().bold(),
+        };
+        let mv = t.move_pct.map(|p| format!("{p:+.1}% {}", t.move_label)).unwrap_or_default();
+        println!("  {:<6} {:<13} {:>3}  {:<18} {}  {}", t.symbol.bold(), b, t.strength, display::truncate(t.category().label(), 18), mv, display::truncate(&t.name, 30).dimmed());
+        for r in t.reasons.iter().take(3) {
+            println!("         {} {r}", "·".dimmed());
+        }
+        println!("         {} {}", "→".cyan(), t.how.dimmed());
+    };
+    for t in rep.picked() {
+        show(t);
+    }
+    let own: Vec<&targets::Target> = rep.all.iter().filter(|t| t.mine && !rep.picks.contains(&t.symbol)).collect();
+    if !own.is_empty() {
+        println!("\n{}", "My stocks".bold());
+        for t in own {
+            show(t);
+        }
+    }
+    eprintln!("{}", "Rule-based signals from news, earnings, analysts and price; not investment advice. Confirm on the chart; you place every trade.".dimmed());
     Ok(())
 }
 

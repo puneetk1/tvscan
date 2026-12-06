@@ -29,6 +29,7 @@ One scan of the S&P 500 + NASDAQ-100 (about 517 stocks) takes about 300 ms. The 
 3. [Quick start](#quick-start)
 4. [Commands](#commands)
 5. [Breakout signals](#breakout-signals)
+6. [Today's targets: intraday BUY and SHORT signals](#todays-targets-intraday-buy-and-short-signals)
 6. [Today's movers and investor mood](#todays-movers-and-investor-mood)
 7. [News sources](#news-sources)
 8. [AI analysis: Claude, OpenAI, Gemini or a local model](#ai-analysis-claude-openai-gemini-or-a-local-model)
@@ -76,6 +77,7 @@ Or open `dist/tvscan-<version>.dmg` and drag **tvscan** onto **Applications**. T
 | Tab | What you get |
 |---|---|
 | **Dashboard** | Live scanner table (choose a profile, refreshes every 30 s, `NEW` badge for names that just entered), plus the AI agent's current signal for your TradingView chart. A category bar (Tech, Mining & materials, Energy, Health, Retail, Consumer, Finance, Industrials, Communications, Utilities, Other) narrows the list; each row shows its category, the analyst consensus and the next earnings date with ☀ before the open or 🌙 after the close. Click any symbol to analyse it, or right-click for Analyze / Live chart / Add to My stocks. |
+| **Today's Targets** | Intraday **BUY**, **SHORT** and **WATCH** signals for stocks with a reason to move today (earnings beats and misses, analyst calls, regulators, debt and offerings, deals, guidance), spread across sectors. Refreshed before the open and after the close; the picks go into My stocks marked AUTO. See [Today's targets](#todays-targets-intraday-buy-and-short-signals). |
 | **Today's Movers** | Stocks likely to move today and why: catalyst (Earnings, Deal/M&A, Analyst, Regulatory, Guidance…), pre-market move, gap, relative volume, investor mood, and headlines with links. Runs on its own every weekday at 08:45 New York time. **✨ AI morning brief** asks Claude for a ranked summary. |
 | **Analyze** | Type a ticker or a company name: suggestions appear as you type (↑/↓ and Enter to pick). Choose 1D / 1H / 15m / 5m. You get candles with EMA 20/50/200 and Bollinger Bands, breakout and breakdown lines, support/resistance, shaded avoid zones, entry/stop/target, and an RSI pane. Alongside: the signal and the reasons for it, an indicator table, investor mood, analysts, headlines, and **✨ AI analysis**, where you can ask your own question. **Show on TradingView** switches your browser chart, **Copy Pine Script** gives you the same levels as a TradingView indicator, and **Trade this plan** fills in the order ticket. **📈 Live chart** opens TradingView's own live chart in a separate window (sign in to TradingView there once to use your subscription); it follows the stock you analyse. The **Analysts & earnings** card shows the consensus, average target, next earnings date and time, expected EPS and revenue, and, with a TipRanks key, the Smart Score, top-analyst view, beat record and typical earnings move. |
 | **News** | Turn sources on or off, add any RSS/Atom feed (a URL with `{symbol}` becomes a per-stock feed), and read market or per-stock headlines tagged by catalyst and tone. |
@@ -248,6 +250,7 @@ scan movers  31 matches, showing 4  (318 ms)
 | `tvscan learn [--retrain]` | Grade past calls, update agent weights, print the track record; retrains the model if it is stale or with `--retrain`. |
 | `tvscan signal [SYMBOL\|chart] [-t 1D\|1H\|15m\|5m] [--pine] [--json]` | Breakout signal: indicators, breakout/breakdown levels, support/resistance, avoid zones, entry/stop/target. `--pine` prints a TradingView Pine Script. |
 | `tvscan movers [-n 20] [--ai] [--json]` | Stocks that can move today (earnings, deals, news, unusual activity) with investor mood. `--ai` adds Claude's morning brief. |
+| `tvscan targets [--apply] [--session pre\|post] [--json]` | Today's intraday BUY / SHORT / WATCH signals, spread across sectors. `--apply` puts the picks into My stocks, replacing the previous automatic picks (your own stocks stay). |
 | `tvscan stocks [add\|remove\|clear] [SYMBOLS]` | Show or change **My stocks**, your own list of tickers (commas or spaces: `tvscan stocks add AAPL nvda, MSFT`). |
 | `tvscan plan [SYMBOLS] [--json]` | Trade plan for My stocks (or the symbols given): ENTER, UPCOMING, WAIT, STAY AWAY or EXIT, with entry, stop, target and trigger levels. |
 | `tvscan analyze [SYMBOL\|chart] [-s SKILL] [-a "extra ask"] [--dry-run]` | Claude analysis of a stock (signal + headlines + analysts + web search + a skill). Prints a `VERDICT: BUY/SELL/WAIT/AVOID` and the reasons. |
@@ -316,6 +319,24 @@ tvscan watch --symbols AAPL,MSFT,NVDA,TSLA,AMD -i 10
 The signal is one of **BUY BREAKOUT**, **SELL BREAKDOWN**, **WATCH** (close to triggering), **AVOID** (overbought, extended more than 3 ATR above EMA20, choppy, or earnings within 3 days) or **NEUTRAL**. It comes with a 0–100 score, the reasons, entry/stop/target (stop 1 ATR under the breakout level, or just under EMA20 when that is tighter; target at 2R), and **avoid zones** shown as shaded bands on the chart.
 
 ---
+
+## Today's targets: intraday BUY and SHORT signals
+
+The **Today's Targets** tab (and `tvscan targets`) looks for stocks with a reason to move today and gives each one an intraday signal:
+
+| Signal | When |
+|---|---|
+| **BUY** | Good news and the price agrees: an earnings beat or raised outlook, an upgrade, an approval, a deal, with the stock up at least 0.75% pre-market or after hours (3% when there is no news). |
+| **SHORT** | Bad news and the price agrees: earnings below expectations, a cut outlook, a downgrade, a regulator, probe or lawsuit, debt trouble, a share offering or dilution, with the stock down at least 0.75% (3% with no news). |
+| **WATCH** | Earnings due today or tomorrow (stocks often drop hard on a miss, so wait for the number), or news and price that don't agree yet. |
+
+Each card gives the reasons in plain words (with the headline and a link), a strength from 0 to 100, the sector, and how to trade it during the day: enter only on a break of the opening range, stop on the other side, out by the close. The picks come from the S&P 500 and NASDAQ-100, at most 2 per sector by default, so you get Finance, Health, Retail, Energy and the rest, not only tech. Your own stocks get signals too, shown under **Signals on My stocks** and as BUY / SHORT next to each stock on the dashboard.
+
+**Automatic refresh.** On weekdays the list is rebuilt at 08:30 New York time (pre-market news and moves) and 16:20 (after the close, for earnings and news released after hours), and once when the app starts if the last refresh was missed. The new picks are added to **My stocks** marked AUTO; the previous automatic picks that are no longer targeted are taken out. Stocks you added yourself are never touched. Click 📌 **Keep** to make an automatic pick yours. Change the times, number of picks, picks per sector, or turn it off under **Settings → Today's targets** or in `[targets]` in the config.
+
+The app has to be open for the automatic refresh. Without the app, schedule `tvscan targets --apply` yourself (cron or launchd on Mac, Task Scheduler on Windows).
+
+These are rule-based signals from headlines, earnings, analysts and price moves, not investment advice. News can be wrong or already priced in: confirm on the chart before trading, and you place every trade yourself.
 
 ## Today's movers and investor mood
 
@@ -667,6 +688,7 @@ src/
   indicators.rs EMA, RSI, MACD, ATR, ADX, CHOP, Bollinger, pivots
   signals.rs   breakout/breakdown signal, levels, avoid zones, Pine Script export
   movers.rs    daily "can move today" scan
+  targets.rs   today's targets: intraday BUY / SHORT / WATCH signals, sector spread, auto-refresh of My stocks
   sentiment.rs catalyst tagging, headline tone, analyst consensus, investor mood
   feeds.rs     news sources (TradingView + RSS/Atom)
   research.rs  everything about one stock, fetched concurrently

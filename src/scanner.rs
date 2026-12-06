@@ -51,6 +51,7 @@ const COLS: &[&str] = &[
     "price_target_average",       // 25
     "recommendation_mark",        // 26: analyst consensus 1 (strong buy) .. 5 (strong sell)
     "industry",                   // 27
+    "postmarket_change",          // 28
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,6 +93,9 @@ pub struct Row {
     pub analyst_mark: Option<f64>,
     #[serde(default)]
     pub industry: String,
+    /// After-hours move (%), from 4 pm to 8 pm New York time.
+    #[serde(default)]
+    pub postmarket_change_pct: Option<f64>,
     pub extra: Vec<(String, Value)>,
 }
 
@@ -140,6 +144,7 @@ impl Row {
             price_target: f(&g(25)),
             analyst_mark: f(&g(26)),
             industry: s(&g(27)),
+            postmarket_change_pct: f(&g(28)),
             extra,
         }
     }

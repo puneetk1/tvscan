@@ -22,6 +22,7 @@ use tvscan::display::{earnings_str, human, notify, num};
 use tvscan::feeds::Source;
 use tvscan::ibkr::{self, Ibkr, LiveOrder, OrderType, Outcome, Position, Side, Ticket};
 use tvscan::movers::{self, MoversReport};
+use tvscan::targets::{self, Bias, Target, TargetsReport};
 use tvscan::news::NewsItem;
 use tvscan::pool::{self, Pool, Role};
 use tvscan::research::{self, Research};
@@ -395,6 +396,7 @@ struct Busy {
     tipranks: bool,
     ideas: bool,
     ai_test: bool,
+    targets: bool,
 }
 
 #[derive(Default)]
@@ -407,6 +409,8 @@ struct Shared {
     scan_new: HashSet<String>,
     movers: Option<MoversReport>,
     movers_last_day: String,
+    /// Today's targets (BUY / SHORT / WATCH signals), saved to disk between runs.
+    targets: Option<TargetsReport>,
     brief: Option<AiReport>,
     research: Option<Research>,
     ai: Option<AiReport>,
@@ -473,6 +477,7 @@ fn err(s: &S, ctx: &egui::Context, e: impl std::fmt::Display) {
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
     Dashboard,
+    Targets,
     Movers,
     Ideas,
     Analyze,
@@ -538,7 +543,7 @@ impl App {
         let has_key = ai::api_key(&cfg.ai.provider).is_some();
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(4).build().expect("tokio runtime");
         let sc = Scanner::new().expect("http client");
-        let s: S = Arc::new(Mutex::new(Shared::default()));
+        let s: S = Arc::new(Mutex::new(Shared { targets: TargetsReport::load(), ..Default::default() }));
         let profile = Arc::new(Mutex::new(cfg.general.default_profile.clone()));
         let cfg_a = Arc::new(Mutex::new(cfg.clone()));
         let skills = skills::discover(&cfg.claude);
@@ -704,6 +709,27 @@ impl App {
                         run_movers(&sc, &s, &cfg, &ctx, c.daily.ai_brief).await;
                         notify("tvscan", "Today's movers are ready");
                     }
+                }
+            });
+        }
+        // 4. today's targets: refresh before the open and after the close (weekdays), and once at
+        //    startup if the latest refresh was missed; picks go into My stocks.
+        {
+            let (sc, s, cfg, ctx, kick, prof) = (self.sc.clone(), self.s.clone(), self.cfg.clone(), ctx.clone(), self.plans_kick.clone(), self.profile.clone());
+            self.rt.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(8)).await;
+                loop {
+                    let c = cfg.lock().unwrap().clone();
+                    if c.targets.enabled && !lock(&s).busy.targets {
+                        let ny = chrono::Utc::now().with_timezone(&chrono_tz::America::New_York);
+                        let pre = targets::parse_hm(&c.targets.premarket_et, (8, 30));
+                        let post = targets::parse_hm(&c.targets.after_close_et, (16, 20));
+                        let (slot, session) = targets::due_slot(ny, pre, post);
+                        if slot != c.targets.last_slot {
+                            run_targets(&sc, &s, &cfg, &ctx, &kick, &prof, session, Some(slot)).await;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_secs(30)).await;
                 }
             });
         }
@@ -1456,6 +1482,66 @@ async fn run_movers(sc: &Scanner, s: &S, cfg: &Arc<Mutex<Config>>, ctx: &egui::C
     }
 }
 
+/// Refresh today's targets; with auto-add on, put the picks into My stocks (your own stocks
+/// stay, yesterday's automatic picks go). `slot` marks a scheduled refresh as done.
+#[allow(clippy::too_many_arguments)]
+async fn run_targets(sc: &Scanner, s: &S, cfg: &Arc<Mutex<Config>>, ctx: &egui::Context, kick: &tokio::sync::Notify, prof: &Arc<Mutex<String>>, session: &str, slot: Option<String>) {
+    let mut c = cfg.lock().unwrap().clone();
+    lock(s).busy.targets = true;
+    ctx.request_repaint();
+    let before = c.watchlist.clone();
+    let r = targets::run(sc, &mut c, session, true).await;
+    lock(s).busy.targets = false;
+    match r {
+        Ok((rep, _)) => {
+            let changed = {
+                // Apply only what the refresh changed, onto the live settings.
+                let mut live = cfg.lock().unwrap();
+                let changed = c.watchlist != before;
+                if changed {
+                    // Keep anything the user added while the scan ran.
+                    let mut wl = c.watchlist.clone();
+                    for w in &live.watchlist {
+                        let b = tvscan::scanner::bare(w);
+                        if !before.iter().any(|x| tvscan::scanner::bare(x) == b) && !wl.iter().any(|x| tvscan::scanner::bare(x) == b) {
+                            wl.push(w.clone());
+                        }
+                    }
+                    live.watchlist = wl;
+                    live.targets.auto = c.targets.auto.clone();
+                }
+                if let Some(sl) = &slot {
+                    live.targets.last_slot = sl.clone();
+                }
+                if let Err(e) = live.save_user() {
+                    drop(live);
+                    err(s, ctx, format!("could not save My stocks: {e:#}"));
+                }
+                changed
+            };
+            let (b, sh) = (rep.picked().iter().filter(|t| t.bias == Bias::Long).count(), rep.picked().iter().filter(|t| t.bias == Bias::Short).count());
+            let secs: HashSet<_> = rep.picked().iter().map(|t| t.category()).collect();
+            let auto_add = c.targets.auto_add;
+            lock(s).targets = Some(rep);
+            if changed {
+                kick.notify_one();
+                if *prof.lock().unwrap() == MY_STOCKS {
+                    let (sc, s, cfg, prof, ctx) = (sc.clone(), s.clone(), cfg.clone(), prof.clone(), ctx.clone());
+                    tokio::spawn(async move { run_scan(&sc, &s, &cfg, &prof, &ctx).await });
+                }
+            }
+            if slot.is_some() && cfg.lock().unwrap().general.notify {
+                notify(
+                    "tvscan · Today's targets",
+                    &format!("{b} buy and {sh} short signals across {} sectors ({session}){}", secs.len(), if auto_add { ", added to My stocks" } else { "" }),
+                );
+            }
+        }
+        Err(e) => err(s, ctx, format!("today's targets: {e:#}")),
+    }
+    ctx.request_repaint();
+}
+
 async fn run_brief(sc: &Scanner, s: &S, c: &Config, ctx: &egui::Context, movers: serde_json::Value) {
     lock(s).busy.brief = true;
     ctx.request_repaint();
@@ -1506,6 +1592,14 @@ fn mood_color(score: f64) -> Color32 {
     }
 }
 
+fn bias_color(b: Bias) -> Color32 {
+    match b {
+        Bias::Long => GREEN,
+        Bias::Short => RED,
+        Bias::Watch => AMBER,
+    }
+}
+
 fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
     // Dark text on light colours, white text on deeper ones, so every badge stays readable.
     let lum = 0.299 * color.r() as f32 + 0.587 * color.g() as f32 + 0.114 * color.b() as f32;
@@ -1549,6 +1643,7 @@ impl eframe::App for App {
                 ui.add_space(6.0);
                 for (t, name) in [
                     (Tab::Dashboard, "Dashboard"),
+                    (Tab::Targets, "Today's Targets"),
                     (Tab::Movers, "Today's Movers"),
                     (Tab::Ideas, "Stock Ideas"),
                     (Tab::Analyze, "Analyze"),
@@ -1619,6 +1714,7 @@ impl eframe::App for App {
 
         egui::CentralPanel::default().show(ctx, |ui| match self.tab {
             Tab::Dashboard => self.ui_dashboard(ui, ctx),
+            Tab::Targets => self.ui_targets(ui, ctx),
             Tab::Movers => self.ui_movers(ui, ctx),
             Tab::Ideas => self.ui_ideas(ui, ctx),
             Tab::Analyze => self.ui_analyze(ui, ctx),
@@ -1861,6 +1957,9 @@ impl App {
         }
         let list = self.cfg().watchlist;
         let plans = lock(&self.s).plans.clone();
+        let tgt = lock(&self.s).targets.clone();
+        let auto: HashSet<String> = self.cfg().targets.auto.iter().map(|t| tvscan::scanner::bare(t)).collect();
+        let mut keep: Option<String> = None;
         let mut remove: Option<String> = None;
         let mut open: Option<String> = None;
         let mut add = false;
@@ -1872,10 +1971,24 @@ impl App {
                 }
                 for t in &list {
                     let b = tvscan::scanner::bare(t);
+                    // Start a new row rather than squeezing a chip into the space left.
+                    if ui.available_size_before_wrap().x < 270.0 {
+                        ui.end_row();
+                    }
                     ui.group(|ui| {
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                         ui.spacing_mut().item_spacing.x = 4.0;
                         if ui.link(RichText::new(&b).strong()).on_hover_text("Open in Analyze").clicked() {
                             open = Some(t.clone());
+                        }
+                        if let Some(sig) = tgt.as_ref().and_then(|r| r.get(&b)).filter(|x| x.bias != Bias::Watch) {
+                            let txt = RichText::new(sig.bias.short_label()).color(bias_color(sig.bias)).strong().small();
+                            if ui.add(egui::Label::new(txt).sense(egui::Sense::click())).on_hover_text(format!("Today's targets: {}\n• {}\nHow to trade it: {}", sig.bias.label(), sig.reasons.join("\n• "), sig.how)).clicked() {
+                                self.tab = Tab::Targets;
+                            }
+                        }
+                        if auto.contains(&b) && ui.small_button("📌").on_hover_text("Added automatically by Today's targets and replaced at the next refresh. Click to keep it.").clicked() {
+                            keep = Some(t.clone());
                         }
                         match plans.get(&b) {
                             Some(p) => {
@@ -1936,6 +2049,9 @@ impl App {
                 });
             }
         }
+        if let Some(t) = keep {
+            self.keep_target(&t, ctx);
+        }
         if let Some(t) = remove {
             let l: Vec<String> = list.into_iter().filter(|x| *x != t).collect();
             self.set_watchlist(l, ctx);
@@ -1960,6 +2076,189 @@ impl App {
     fn rescan(&self, ctx: &egui::Context) {
         let (sc, s, cfg, prof, ctx) = (self.sc.clone(), self.s.clone(), self.cfg.clone(), self.profile.clone(), ctx.clone());
         self.spawn(async move { run_scan(&sc, &s, &cfg, &prof, &ctx).await });
+    }
+
+    /// Keep an automatically added stock: it becomes one of yours and stays after the next refresh.
+    fn keep_target(&mut self, ticker: &str, ctx: &egui::Context) {
+        let b = tvscan::scanner::bare(ticker);
+        let c = {
+            let mut live = self.cfg.lock().unwrap();
+            live.targets.auto.retain(|x| tvscan::scanner::bare(x) != b);
+            live.clone()
+        };
+        self.edit.targets.auto = c.targets.auto.clone();
+        if let Err(e) = c.save_user() {
+            err(&self.s, ctx, format!("could not save My stocks: {e:#}"));
+        }
+    }
+
+    fn refresh_targets(&self, ctx: &egui::Context) {
+        let (sc, s, cfg, ctx, kick, prof) = (self.sc.clone(), self.s.clone(), self.cfg.clone(), ctx.clone(), self.plans_kick.clone(), self.profile.clone());
+        let session = targets::session_now(chrono::Utc::now().with_timezone(&chrono_tz::America::New_York));
+        self.spawn(async move { run_targets(&sc, &s, &cfg, &ctx, &kick, &prof, session, None).await });
+    }
+
+    fn ui_targets(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let c = self.cfg();
+        let (rep, busy, plans) = {
+            let g = lock(&self.s);
+            (g.targets.clone(), g.busy.targets, g.plans.clone())
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("Today's targets");
+            if ui.add_enabled(!busy, egui::Button::new("⟳ Refresh now")).clicked() {
+                self.refresh_targets(ctx);
+            }
+            if busy {
+                ui.spinner();
+                ui.label(RichText::new("reading the news, earnings and pre-market moves…").weak());
+            }
+            ui.label(
+                RichText::new(if c.targets.enabled {
+                    format!("Refreshes on weekdays at {} (pre-market) and {} (after the close) New York time", c.targets.premarket_et, c.targets.after_close_et)
+                } else {
+                    "Automatic refresh is off (Settings)".into()
+                })
+                .weak(),
+            );
+        });
+        ui.label(
+            RichText::new(
+                "Intraday BUY and SHORT signals for stocks with a reason to move today: earnings beats and misses, analyst upgrades and downgrades, \
+                 regulators and lawsuits, debt, offerings and dilution, deals and guidance, confirmed by the pre-market or after-hours move and volume. \
+                 Picked from the S&P 500 and NASDAQ-100, at most a few per sector.",
+            )
+            .weak(),
+        );
+        let Some(rep) = rep else {
+            ui.add_space(8.0);
+            ui.label(if busy { "Working on the first list…" } else { "No list yet: press Refresh now." });
+            return;
+        };
+        let picks = rep.picked();
+        let auto: HashSet<String> = c.targets.auto.iter().map(|t| tvscan::scanner::bare(t)).collect();
+        let mine: HashSet<String> = c.watchlist.iter().map(|t| tvscan::scanner::bare(t)).collect();
+        ui.horizontal_wrapped(|ui| {
+            if let Some(t) = chrono::DateTime::from_timestamp(rep.generated, 0) {
+                ui.label(RichText::new(format!("Updated {} · {}", t.with_timezone(&chrono::Local).format("%a %d %b %H:%M"), rep.session)).weak());
+            }
+            for (b, n) in [Bias::Long, Bias::Short, Bias::Watch].map(|b| (b, picks.iter().filter(|t| t.bias == b).count())) {
+                if n > 0 {
+                    badge(ui, &format!("{n} {}", b.short_label()), bias_color(b));
+                }
+            }
+            let mut cats: Vec<Category> = vec![];
+            for t in &picks {
+                if !cats.contains(&t.category()) {
+                    cats.push(t.category());
+                }
+            }
+            ui.label(RichText::new(format!("{} sectors:", cats.len())).weak());
+            for cat in cats {
+                let (r, g, b) = cat.rgb();
+                ui.label(RichText::new(format!("{} {}", cat.icon(), cat.label())).color(Color32::from_rgb(r, g, b)));
+            }
+        });
+        if c.targets.auto_add {
+            ui.label(RichText::new("The picks are in My stocks (marked AUTO) until the next refresh. Press 📌 Keep to make one yours.").weak().small());
+        }
+        ui.separator();
+
+        enum Act {
+            Open(String),
+            Live(String),
+            Add(String),
+            Keep(String),
+        }
+        let mut act: Option<Act> = None;
+        let mut show = |ui: &mut egui::Ui, t: &Target, i: usize| {
+            card(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.link(RichText::new(&t.symbol).strong().size(16.0)).on_hover_text("Open in Analyze").clicked() {
+                        act = Some(Act::Open(t.ticker.clone()));
+                    }
+                    badge(ui, t.bias.label(), bias_color(t.bias));
+                    ui.label(RichText::new(format!("strength {:.0}", t.strength)).strong()).on_hover_text("0–100: how clear the signal is (news, price move, volume, kind of catalyst)");
+                    category_tag(ui, &t.sector, &t.industry);
+                    ui.label(px(t.price.unwrap_or(f64::NAN)));
+                    if let Some(m) = t.move_pct {
+                        ui.label(RichText::new(format!("{m:+.1}% {}", t.move_label)).color(if m >= 0.0 { GREEN } else { RED }).strong());
+                    }
+                    ui.label(RichText::new(&t.name).weak());
+                    if auto.contains(&t.symbol) {
+                        badge(ui, "AUTO", VIOLET);
+                    } else if t.mine || mine.contains(&t.symbol) {
+                        badge(ui, "MY STOCK", BLUE);
+                    }
+                    if let Some(p) = plans.get(&t.symbol) {
+                        plan_tag(ui, p);
+                    }
+                });
+                for r in &t.reasons {
+                    ui.label(format!("• {r}"));
+                }
+                ui.label(RichText::new(format!("How to trade it: {}", t.how)).color(bias_color(t.bias)).small());
+                ui.horizontal_wrapped(|ui| {
+                    if ui.small_button("🔎 Analyze").clicked() {
+                        act = Some(Act::Open(t.ticker.clone()));
+                    }
+                    if ui.small_button("📈 Live chart").clicked() {
+                        act = Some(Act::Live(t.ticker.clone()));
+                    }
+                    if auto.contains(&t.symbol) {
+                        if ui.small_button("📌 Keep").on_hover_text("Keep it in My stocks after the next refresh").clicked() {
+                            act = Some(Act::Keep(t.ticker.clone()));
+                        }
+                    } else if !mine.contains(&t.symbol) && ui.small_button("＋ Add to My stocks").clicked() {
+                        act = Some(Act::Add(t.ticker.clone()));
+                    }
+                    if let Some(h) = &t.headline {
+                        if !h.url.is_empty() {
+                            ui.hyperlink_to(RichText::new(format!("Read: {}", h.source)).small(), &h.url).on_hover_text(&h.title);
+                        }
+                    }
+                });
+            });
+            let _ = i;
+            ui.add_space(4.0);
+        };
+        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+            if picks.is_empty() {
+                ui.label("No stock had a clear reason to move in this scan.");
+            }
+            for (i, t) in picks.iter().enumerate() {
+                show(ui, t, i);
+            }
+            let own: Vec<&Target> = rep.all.iter().filter(|t| t.mine && !rep.picks.contains(&t.symbol) && !auto.contains(&t.symbol)).collect();
+            if !own.is_empty() {
+                ui.add_space(6.0);
+                ui.label(RichText::new("Signals on My stocks").strong().size(15.0));
+                let mut own = own;
+                own.sort_by(|a, b| (b.bias != Bias::Watch, b.strength).partial_cmp(&(a.bias != Bias::Watch, a.strength)).unwrap_or(std::cmp::Ordering::Equal));
+                for (i, t) in own.into_iter().enumerate() {
+                    show(ui, t, 1000 + i);
+                }
+            }
+            ui.add_space(6.0);
+            ui.label(RichText::new("Rule-based signals from headlines, earnings, analysts and price moves, not investment advice. News can be wrong or already priced in: confirm on the chart, size small, and you place every trade.").weak().small());
+        });
+        match act {
+            Some(Act::Open(t)) => self.analyze(ctx, t),
+            Some(Act::Live(t)) => {
+                if let Err(e) = live_chart_show(&self.live, &t, self.tf, true) {
+                    err(&self.s, ctx, format!("{e:#}"));
+                }
+            }
+            Some(Act::Add(t)) => {
+                let mut l = self.cfg().watchlist;
+                if !l.contains(&t) {
+                    l.push(t);
+                    self.set_watchlist(l, ctx);
+                }
+            }
+            Some(Act::Keep(t)) => self.keep_target(&t, ctx),
+            None => {}
+        }
     }
 
     fn ui_movers(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -3474,6 +3773,28 @@ impl App {
                 ui.end_row();
             });
             ui.separator();
+            ui.heading("Today's targets");
+            egui::Grid::new("targets_cfg").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                ui.label("Automatic");
+                ui.checkbox(&mut self.edit.targets.enabled, "Refresh before the open and after the close on weekdays");
+                ui.end_row();
+                ui.label("My stocks");
+                ui.checkbox(&mut self.edit.targets.auto_add, "Add the picks to My stocks (replacing the previous automatic picks; yours stay)");
+                ui.end_row();
+                ui.label("Pre-market (New York)");
+                ui.add(egui::TextEdit::singleline(&mut self.edit.targets.premarket_et).desired_width(70.0));
+                ui.end_row();
+                ui.label("After close (New York)");
+                ui.add(egui::TextEdit::singleline(&mut self.edit.targets.after_close_et).desired_width(70.0));
+                ui.end_row();
+                ui.label("Picks");
+                ui.add(egui::DragValue::new(&mut self.edit.targets.max_picks).range(3..=40));
+                ui.end_row();
+                ui.label("Per sector");
+                ui.add(egui::DragValue::new(&mut self.edit.targets.per_sector).range(1..=10)).on_hover_text("At most this many from one sector, so the picks are spread across sectors");
+                ui.end_row();
+            });
+            ui.separator();
             ui.heading("Scanner & browser");
             egui::Grid::new("gen").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                 ui.label("Refresh every");
@@ -3504,6 +3825,14 @@ impl App {
                 let mut c = self.cfg();
                 c.ai = self.edit.ai.clone();
                 c.daily = self.edit.daily.clone();
+                // Only the settings: the automatic picks and the last refresh belong to the scheduler.
+                let t = &self.edit.targets;
+                c.targets.enabled = t.enabled;
+                c.targets.auto_add = t.auto_add;
+                c.targets.premarket_et = t.premarket_et.clone();
+                c.targets.after_close_et = t.after_close_et.clone();
+                c.targets.max_picks = t.max_picks;
+                c.targets.per_sector = t.per_sector;
                 c.general = self.edit.general.clone();
                 c.browser = self.edit.browser.clone();
                 *self.cfg.lock().unwrap() = c.clone();

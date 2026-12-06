@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
 pub enum Catalyst {
     Earnings,
+    Debt,
     Deal,
     Analyst,
     Regulatory,
@@ -22,6 +23,7 @@ impl Catalyst {
     pub fn label(&self) -> &'static str {
         match self {
             Catalyst::Earnings => "Earnings",
+            Catalyst::Debt => "Debt / financing",
             Catalyst::Deal => "Deal / M&A",
             Catalyst::Analyst => "Analyst",
             Catalyst::Regulatory => "Regulatory / Legal",
@@ -36,6 +38,7 @@ impl Catalyst {
     pub fn weight(&self) -> f64 {
         match self {
             Catalyst::Earnings => 1.0,
+            Catalyst::Debt => 0.8,
             Catalyst::Deal => 0.9,
             Catalyst::Guidance => 0.8,
             Catalyst::Regulatory => 0.7,
@@ -51,6 +54,7 @@ impl Catalyst {
 // Checked in order; specific phrases first. Matched on word boundaries.
 const RULES: &[(Catalyst, &[&str])] = &[
     (Catalyst::Earnings, &["earnings", "quarterly results", "q1", "q2", "q3", "q4", "eps", "beats estimates", "misses estimates", "fiscal results", "10-k", "10-q", "results"]),
+    (Catalyst::Debt, &["debt", "bankruptcy", "chapter 11", "default", "defaults", "credit rating", "junk", "going concern", "restructuring", "liquidity", "share offering", "stock offering", "public offering", "convertible", "notes offering", "dilution", "dilutive", "refinancing", "covenant", "creditors", "delisting", "delisted"]),
     (Catalyst::Analyst, &["upgrade", "upgrades", "upgraded", "downgrade", "downgrades", "downgraded", "price target", "initiates", "initiated", "reiterates", "overweight", "underweight", "outperform", "underperform"]),
     (Catalyst::Guidance, &["guidance", "outlook", "forecast", "raises forecast", "cuts forecast", "warns", "profit warning"]),
     (Catalyst::Regulatory, &["fda", "approval", "approves", "sec", "probe", "investigation", "lawsuit", "antitrust", "doj", "ftc", "settlement", "recall", "sanctions", "tariff", "tariffs", "ban", "coverage proposal", "trial"]),
@@ -69,6 +73,8 @@ const NEG: &[&str] = &[
     "miss", "misses", "plunge", "plunges", "sink", "sinks", "slump", "slumps", "fall", "falls", "drop", "drops", "downgrade",
     "downgrades", "cut", "cuts", "lowers", "weak", "probe", "lawsuit", "investigation", "recall", "warns", "warning", "bearish",
     "loss", "losses", "decline", "declines", "lower", "sell", "selloff", "layoffs", "fraud", "halt", "delay", "crash", "tumble",
+    "bankrupt", "default", "dilut", "delist", "subpoena", "fined", "rejects", "rejected", "disappoint", "slash", "suspend",
+    "sues", "sued", "charged",
 ];
 
 pub fn classify(title: &str) -> Catalyst {
@@ -231,6 +237,8 @@ mod tests {
         assert_eq!(classify("Car dealer sales rise"), Catalyst::Other);
         assert_eq!(classify("Apple Q4 earnings beat estimates"), Catalyst::Earnings);
         assert_eq!(classify("Morgan Stanley upgrades NVDA"), Catalyst::Analyst);
+        assert_eq!(classify("Retailer warns of going concern as debt piles up"), Catalyst::Debt);
+        assert_eq!(classify("Company prices $500M stock offering"), Catalyst::Debt);
         assert!(tone("Stock surges to record after earnings beat") > 0.5);
         assert!(tone("Shares plunge as company misses and cuts outlook") < -0.5);
     }

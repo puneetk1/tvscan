@@ -25,6 +25,8 @@ pub struct Config {
     #[serde(default)]
     pub daily: DailyCfg,
     #[serde(default)]
+    pub targets: TargetsCfg,
+    #[serde(default)]
     pub ibkr: crate::ibkr::IbkrCfg,
     #[serde(default)]
     pub pool: crate::pool::PoolCfg,
@@ -109,6 +111,44 @@ pub struct DailyCfg {
 impl Default for DailyCfg {
     fn default() -> Self {
         Self { enabled: true, time_et: "08:45".into(), universe: vec!["sp500".into(), "ndx100".into()], max_results: 30, ai_brief: false }
+    }
+}
+
+/// Today's targets: intraday BUY / SHORT / WATCH signals, refreshed before the open and
+/// after the close, with the picks added to My stocks.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct TargetsCfg {
+    /// Refresh automatically on weekdays
+    pub enabled: bool,
+    /// Add the day's picks to My stocks (and remove yesterday's automatic picks)
+    pub auto_add: bool,
+    /// Pre-market refresh time, New York (HH:MM)
+    pub premarket_et: String,
+    /// After-close refresh time, New York (HH:MM)
+    pub after_close_et: String,
+    /// How many stocks to pick
+    pub max_picks: usize,
+    /// At most this many from one sector, so picks are spread across sectors
+    pub per_sector: usize,
+    /// Tickers that were added automatically (replaced at each refresh; yours are never touched)
+    pub auto: Vec<String>,
+    /// Last refresh done ("YYYY-MM-DD pre" / "YYYY-MM-DD post")
+    pub last_slot: String,
+}
+
+impl Default for TargetsCfg {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_add: true,
+            premarket_et: "08:30".into(),
+            after_close_et: "16:20".into(),
+            max_picks: 12,
+            per_sector: 2,
+            auto: vec![],
+            last_slot: String::new(),
+        }
     }
 }
 

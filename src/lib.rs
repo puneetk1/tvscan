@@ -23,4 +23,5 @@ pub mod tws;
 pub mod sentiment;
 pub mod signals;
 pub mod skills;
+pub mod targets;
 pub mod tipranks;
