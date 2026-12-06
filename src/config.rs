@@ -57,7 +57,11 @@ impl Config {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AiCfg {
-    /// Claude model id
+    /// anthropic | openai | gemini | xai | deepseek | mistral | groq | openrouter | ollama | lmstudio | custom
+    pub provider: String,
+    /// API base URL ("" = the provider's default, e.g. http://localhost:11434/v1 for Ollama)
+    pub base_url: String,
+    /// Model id for that provider
     pub model: String,
     /// low | medium | high | xhigh | max
     pub effort: String,
@@ -76,6 +80,8 @@ pub struct AiCfg {
 impl Default for AiCfg {
     fn default() -> Self {
         Self {
+            provider: "anthropic".into(),
+            base_url: String::new(),
             model: crate::ai::DEFAULT_MODEL.into(),
             effort: "medium".into(),
             web_search: true,

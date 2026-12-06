@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 #[derive(Parser)]
-#[command(name = "tvscan", version, about = "TradingView chart reader + S&P 500 / NASDAQ-100 scanner with Claude skills")]
+#[command(name = "tvscan", version, about = "TradingView chart reader + S&P 500 / NASDAQ-100 scanner with AI analysis and Claude skills")]
 struct Cli {
     /// Path to a config file (default: ./tvscan.toml, then ~/.config/tvscan/config.toml)
     #[arg(short, long, global = true)]
@@ -114,7 +114,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// AI analysis of a stock with Claude (signal + news + analysts + web search + a skill)
+    /// AI analysis of a stock with Claude, OpenAI, Gemini or a local model (signal + news + analysts + web search + a skill)
     Analyze {
         /// Symbol to analyse, or "chart" for whatever the TradingView chart shows
         #[arg(default_value = "chart")]
@@ -845,7 +845,7 @@ async fn movers_cmd(cfg: &Config, limit: usize, with_ai: bool, json: bool) -> Re
 }
 
 pub fn ai_opts(cfg: &Config) -> ai::AiOptions {
-    ai::AiOptions { model: cfg.ai.model.clone(), effort: cfg.ai.effort.clone(), web_search: cfg.ai.web_search }
+    ai::AiOptions::from_cfg(&cfg.ai)
 }
 
 async fn analyze(cfg: &Config, symbol: &str, skill: Option<String>, ask: Option<String>, dry_run: bool) -> Result<()> {
@@ -854,7 +854,7 @@ async fn analyze(cfg: &Config, symbol: &str, skill: Option<String>, ask: Option<
     let r = research::run(&sc, &cfg.news_sources, &sym, bars::Timeframe::Daily).await?;
     let all = skills::discover(&cfg.claude);
     let want = skill.unwrap_or_else(|| if cfg.ai.skill.is_empty() { cfg.claude.default_skill.clone() } else { cfg.ai.skill.clone() });
-    let sk = skills::find(&all, &want);
+    let sk = if want.trim().is_empty() { None } else { skills::find(&all, &want) };
     let body = match sk {
         Some(s) => Some((s.name.clone(), s.body()?)),
         None => None,
@@ -864,7 +864,7 @@ async fn analyze(cfg: &Config, symbol: &str, skill: Option<String>, ask: Option<
         println!("skill: {}\nquestion: {question}\n{}", body.as_ref().map(|b| b.0.as_str()).unwrap_or("none"), serde_json::to_string_pretty(&r.context())?);
         return Ok(());
     }
-    eprintln!("{} {} with Claude{} …", "analyze".bold(), r.ticker.cyan(), body.as_ref().map(|b| format!(" + skill {}", b.0)).unwrap_or_default());
+    eprintln!("{} {} with {}{} …", "analyze".bold(), r.ticker.cyan(), ai::provider(&cfg.ai.provider).name, body.as_ref().map(|b| format!(" + skill {}", b.0)).unwrap_or_default());
     let rep = ai::analyze(sc.http(), &ai_opts(cfg), body.as_ref().map(|(n, b)| (n.as_str(), b.as_str())), &r.context(), &question).await?;
     println!("{}", rep.text);
     if !rep.sources.is_empty() {

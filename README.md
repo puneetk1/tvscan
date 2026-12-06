@@ -10,6 +10,7 @@ A fast market scanner and trading assistant for US stocks, written in Rust. You 
 - **Finds the stocks that can move today**, every weekday before the open, because of **earnings, deals, analyst calls, regulatory news, guidance or unusual volume**. For each one it shows **what investors currently think**: headline tone, analyst ratings and targets, and the move.
 - **Keeps scanning the S&P 500 and NASDAQ-100** (or the Dow 30, the whole US market, or your own list) for the most active stocks, movers, gappers, breakouts, oversold names and upcoming earnings.
 - **Takes news from any source you add:** TradingView, Yahoo Finance, CNBC, MarketWatch and Nasdaq are built in, and you can add any RSS/Atom feed.
+- **Works with the AI you choose**: Claude, OpenAI, Google Gemini, xAI, DeepSeek, Mistral, Groq, OpenRouter, any OpenAI-compatible API, or a local model in Ollama or LM Studio, on Mac and Windows.
 - **Uses your installed Claude skills**, such as `tradingview-breakout-alerts`, `trader-news` or `intraday-trading-playbook`, through the Claude API (with web search) or the Claude Code CLI.
 - **Trades through Interactive Brokers, only when you ask.** It connects to the IBKR Client Portal Gateway, shows PAPER or LIVE for the account, and sends limit/market and bracket orders only after you review and confirm each one. The agent never trades on its own.
 - **Can be customised**: price, volume, relative volume, % change, gap, market cap, P/E, RSI, moving averages, 52-week high/low, earnings dates, sectors, technical rating, plus any raw TradingView screener filter.
@@ -30,7 +31,7 @@ One scan of the S&P 500 + NASDAQ-100 (about 517 stocks) takes about 300 ms. The 
 5. [Breakout signals](#breakout-signals)
 6. [Today's movers and investor mood](#todays-movers-and-investor-mood)
 7. [News sources](#news-sources)
-8. [Claude AI analysis](#claude-ai-analysis)
+8. [AI analysis: Claude, OpenAI, Gemini or a local model](#ai-analysis-claude-openai-gemini-or-a-local-model)
 8. [My stocks and trade plans](#my-stocks-and-trade-plans)
 9. [Trading with Interactive Brokers](#trading-with-interactive-brokers)
 9. [Other brokers (Alpaca and more)](#other-brokers-alpaca-and-more)
@@ -64,11 +65,11 @@ To build it yourself on Windows, install [Rust](https://rustup.rs) (with the Vis
 Download the `.dmg` from the [latest release](https://github.com/puneetk1/tvscan/releases/latest) (Apple silicon), or build the app and the disk image (needs Rust, see [Install](#install)):
 
 ```bash
-./scripts/bundle-mac.sh             # makes dist/tvscan.app and dist/tvscan-0.1.0.dmg
+./scripts/bundle-mac.sh             # makes dist/tvscan.app and dist/tvscan-<version>.dmg
 ./scripts/bundle-mac.sh --install   # also copies tvscan.app into /Applications
 ```
 
-Or open `dist/tvscan-0.1.0.dmg` and drag **tvscan** onto **Applications**. The app is ad-hoc signed, not notarised. If macOS refuses to open it the first time, right-click it, choose **Open**, then **Open** again. The first time it reads your browser, macOS asks whether tvscan may control Chrome/Safari: click **OK**.
+Or open `dist/tvscan-<version>.dmg` and drag **tvscan** onto **Applications**. The app is ad-hoc signed, not notarised. If macOS refuses to open it the first time, right-click it, choose **Open**, then **Open** again. The first time it reads your browser, macOS asks whether tvscan may control Chrome/Safari: click **OK**.
 
 ### What's in it
 
@@ -182,7 +183,9 @@ This puts `tvscan` in `~/.cargo/bin`, which is already on your PATH.
 
 On Windows, in PowerShell: `.\scripts\package-windows.ps1` (see [Install on Windows](#install-on-windows)).
 
-### 4. Sign in to Claude (optional, for the AI features)
+### 4. Set up an AI provider (optional, for the AI features)
+
+Claude is the default; you can also use OpenAI, Gemini, other providers or a local model (see [AI analysis](#ai-analysis-claude-openai-gemini-or-a-local-model)). For Claude:
 
 ```bash
 ant auth login   # or set ANTHROPIC_API_KEY, or paste a key into the app's Settings tab
@@ -350,27 +353,47 @@ Tickers in headlines are detected (`$NVDA`, `(NVDA)`, `NASDAQ: NVDA`…) and mat
 
 ---
 
-## Claude AI analysis
+## AI analysis: Claude, OpenAI, Gemini or a local model
 
-AI features call the Claude API directly (model `claude-opus-5-5` with adaptive thinking and the web search tool). tvscan sends Claude a compact JSON snapshot: quote, signal, indicators, levels, the last 10 bars, headlines, analyst consensus and mood. If a skill is set, it also sends that skill's `SKILL.md`. Claude answers with `VERDICT: BUY | SELL | WAIT | AVOID`, then the setup, levels, the catalyst, what investors think, the risks and a plan, with links to its sources.
+The AI analyst (**✨ AI analysis**), the morning brief, the chart agent's confirmations and the agent pool's Strategist can use any of these. Pick one in **Settings > AI provider**:
 
-Credentials, in the order tvscan looks for them:
+| Provider | Key | Default address | Notes |
+|---|---|---|---|
+| **Anthropic (Claude)** | `ANTHROPIC_API_KEY` or saved key | `https://api.anthropic.com/v1` | Default. Adaptive thinking, effort and **web search** for what investors are saying, with source links. Without a key it uses `ant auth login`, then the Claude Code CLI. |
+| **OpenAI** | `OPENAI_API_KEY` | `https://api.openai.com/v1` | Effort is sent as `reasoning_effort`. |
+| **Google Gemini** | `GEMINI_API_KEY` | Gemini's OpenAI-compatible endpoint | |
+| **xAI (Grok)**, **DeepSeek**, **Mistral**, **Groq** | `XAI_API_KEY`, `DEEPSEEK_API_KEY`, `MISTRAL_API_KEY`, `GROQ_API_KEY` | each provider's own | |
+| **OpenRouter** | `OPENROUTER_API_KEY` | `https://openrouter.ai/api/v1` | Hundreds of models behind one key. |
+| **Ollama** (local) | none | `http://localhost:11434/v1` | Runs on your Mac or PC: install Ollama, then e.g. `ollama pull llama3.1`. |
+| **LM Studio** (local) | none | `http://localhost:1234/v1` | Start LM Studio's local server and load a model. |
+| **Other OpenAI-compatible API** | `AI_API_KEY` (optional) | your server | vLLM, llama.cpp server, LocalAI, a company gateway, a model on another machine… |
 
-1. `ANTHROPIC_API_KEY`
-2. a key saved in the macOS Keychain / Windows Credential Manager from the app's Settings tab (service `tvscan`)
-3. `ant auth login` (browser sign-in)
-4. otherwise the Claude Code CLI (`claude -p`), if installed and logged in
+How to set it up in the app:
+
+1. Choose the **Provider**. tvscan fills in its address and a suggested model.
+2. Paste the **API key** and click **Save to Keychain** (**Save to Credential Manager** on Windows). Local providers need no key. Keys are saved per provider, so you can switch back and forth.
+3. Click **List models** and pick one, or type a model name.
+4. Click **Test connection**. It sends a one-line prompt and shows the reply and how long it took.
+5. Click **Save settings**.
+
+To use a server on another computer, or a proxy, put its address in **API address**, for example `http://192.168.1.20:11434/v1`.
+
+tvscan sends the model a compact JSON snapshot: quote, signal, indicators, levels, the last 10 bars, headlines, analyst consensus and mood, plus the chosen skill's `SKILL.md` as extra instructions (skills work with every provider). The model answers with `VERDICT: BUY | SELL | WAIT | AVOID`, then the setup, levels, catalysts, investor sentiment and risks. Web search is Claude only; other providers answer from the data tvscan sends. Local models are free and private but usually less sharp than the large hosted ones.
 
 ```toml
 [ai]
+provider = "anthropic"          # anthropic | openai | gemini | xai | deepseek | mistral | groq | openrouter | ollama | lmstudio | custom
+base_url = ""                   # "" = provider default
 model = "claude-opus-5-5"
 effort = "medium"               # low | medium | high | xhigh | max
-web_search = true
+web_search = true               # Claude only
 skill = "tradingview-breakout-alerts"
 auto_agent = true               # run the chart agent in the app
 agent_interval_min = 2
-agent_uses_claude = false       # ask Claude to confirm each BUY/SELL the agent finds (uses API credits)
+agent_uses_claude = false       # ask the AI to confirm each BUY/SELL the agent finds
 ```
+
+The command line uses the same settings: `tvscan analyze NVDA` runs through whichever provider is set.
 
 ---
 
@@ -578,7 +601,7 @@ tvscan skills                     # list them
 tvscan skills trader              # filter
 ```
 
-`tvscan analyze` (and **✨ AI analysis** in the app) gathers the signal, the latest headlines, the analyst consensus and the investor mood for the symbol, adds the skill's `SKILL.md` to Claude's system prompt, and calls the Claude API (see [Claude AI analysis](#claude-ai-analysis)), or the Claude Code CLI if no API credentials are set.
+`tvscan analyze` (and **✨ AI analysis** in the app) gathers the signal, the latest headlines, the analyst consensus and the investor mood for the symbol, adds the skill's `SKILL.md` to Claude's system prompt, and calls the Claude API (see [AI analysis](#ai-analysis-claude-openai-gemini-or-a-local-model)), or the Claude Code CLI if no API credentials are set.
 
 ```bash
 tvscan analyze chart                                  # whatever is on your chart, default skill
@@ -647,7 +670,7 @@ src/
   sentiment.rs catalyst tagging, headline tone, analyst consensus, investor mood
   feeds.rs     news sources (TradingView + RSS/Atom)
   research.rs  everything about one stock, fetched concurrently
-  ai.rs        Claude API client (+ Keychain, ant sign-in, CLI fallback)
+  ai.rs        AI client: Anthropic Messages + OpenAI-compatible providers, local models, CLI fallback
   ibkr.rs      IBKR Client Portal Gateway client
   platform.rs  macOS / Windows differences (links, notifications, key storage)
   alpaca.rs    Alpaca trading API client, other-broker list

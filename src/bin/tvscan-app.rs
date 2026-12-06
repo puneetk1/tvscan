@@ -2,7 +2,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 //! tvscan desktop app (macOS and Windows): live scanner, daily movers, chart analysis with breakout
-//! signals, Claude AI analyst, news sources, background chart agent and IBKR trading.
+//! signals, AI analyst (Claude, OpenAI, Gemini, local models …), news sources, background chart agent and IBKR trading.
 
 use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
@@ -394,6 +394,7 @@ struct Busy {
     plans: bool,
     tipranks: bool,
     ideas: bool,
+    ai_test: bool,
 }
 
 #[derive(Default)]
@@ -437,6 +438,9 @@ struct Shared {
     tr_earn: HashMap<String, (Instant, tipranks::Earnings)>,
     tr_ideas: HashMap<String, (Instant, Vec<tipranks::Idea>)>,
     tr_usage: Option<tipranks::Usage>,
+    ai_models: Vec<String>,
+    /// Result of List models / Test connection on the Settings tab.
+    ai_status: Option<Result<String, String>>,
     tr_err: Option<String>,
     /// Type-ahead results per query, and queries being looked up.
     suggest: HashMap<String, Vec<SymbolHit>>,
@@ -531,6 +535,7 @@ struct App {
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let (cfg, _) = Config::load(None).unwrap_or_else(|_| (Config::default(), String::new()));
+        let has_key = ai::api_key(&cfg.ai.provider).is_some();
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(4).build().expect("tokio runtime");
         let sc = Scanner::new().expect("http client");
         let s: S = Arc::new(Mutex::new(Shared::default()));
@@ -557,7 +562,7 @@ impl App {
             new_src_name: String::new(),
             new_src_url: String::new(),
             api_key_input: String::new(),
-            has_key: ai::credential().is_some(),
+            has_key,
             ticket: Ticket {
                 symbol: String::new(),
                 side: Side::Buy,
@@ -650,7 +655,7 @@ impl App {
                                         if flipped && matches!(sig.action, Action::BuyBreakout | Action::SellBreakdown) {
                                             notify("tvscan agent", &format!("{} {} (score {:.0})", r.ticker, sig.action.label(), sig.score));
                                             if c.ai.agent_uses_claude {
-                                                let opts = AiOptions { model: c.ai.model.clone(), effort: c.ai.effort.clone(), web_search: c.ai.web_search };
+                                                let opts = AiOptions::from_cfg(&c.ai);
                                                 let q = format!("The tvscan agent flagged {} as {}. Confirm or reject it.", r.ticker, sig.action.label());
                                                 if let Ok(rep) = ai::analyze(sc.http(), &opts, None, &r.context(), &q).await {
                                                     ev.ai = Some(rep);
@@ -913,7 +918,7 @@ impl App {
 
     fn ai_opts(&self) -> AiOptions {
         let c = self.cfg();
-        AiOptions { model: c.ai.model, effort: c.ai.effort, web_search: c.ai.web_search }
+        AiOptions::from_cfg(&c.ai)
     }
 
     // ───────── actions ─────────
@@ -976,7 +981,7 @@ impl App {
                 Ok(r) => g.ai = Some(r),
                 Err(e) => {
                     drop(g);
-                    err(&s, &ctx, format!("Claude: {e:#}"));
+                    err(&s, &ctx, format!("AI: {e:#}"));
                 }
             }
             ctx.request_repaint();
@@ -1454,7 +1459,7 @@ async fn run_movers(sc: &Scanner, s: &S, cfg: &Arc<Mutex<Config>>, ctx: &egui::C
 async fn run_brief(sc: &Scanner, s: &S, c: &Config, ctx: &egui::Context, movers: serde_json::Value) {
     lock(s).busy.brief = true;
     ctx.request_repaint();
-    let opts = AiOptions { model: c.ai.model.clone(), effort: c.ai.effort.clone(), web_search: c.ai.web_search };
+    let opts = AiOptions::from_cfg(&c.ai);
     let r = ai::movers_brief(sc.http(), &opts, &movers).await;
     let mut g = lock(s);
     g.busy.brief = false;
@@ -2303,6 +2308,7 @@ impl App {
         });
         ui.separator();
 
+        let ai_name = ai::provider(&self.cfg().ai.provider).name;
         let g = lock(&self.s);
         let Some(r) = g.research.as_ref() else {
             ui.label("Enter a symbol (or click a stock anywhere in the app) to see the chart, indicators, breakout signal, news, analysts and an AI read.");
@@ -2584,7 +2590,7 @@ impl App {
                     ));
                 }
                 ui.separator();
-                ui.strong("Ask Claude");
+                ui.strong("Ask the AI");
                 ui.add(egui::TextEdit::multiline(&mut self.question).desired_rows(2).hint_text("e.g. Is this a good breakout to buy at the open? Where should I avoid entering?"));
                 ui.horizontal(|ui| {
                     if ui.add_enabled(!g.busy.ai, egui::Button::new("✨ AI analysis")).clicked() {
@@ -2592,7 +2598,7 @@ impl App {
                     }
                     if g.busy.ai {
                         ui.spinner();
-                        ui.label("Claude is reading the chart, news and investor sentiment…");
+                        ui.label(format!("{ai_name} is reading the chart, news and investor sentiment…"));
                     }
                 });
                 if let Some(rep) = &g.ai {
@@ -2603,7 +2609,7 @@ impl App {
                             "AVOID" => AMBER,
                             _ => BLUE,
                         };
-                        badge(ui, &format!("Claude: {}", rep.verdict), col);
+                        badge(ui, &format!("AI: {}", rep.verdict), col);
                         ui.label(RichText::new(format!("{} · {} in / {} out tokens", rep.model, rep.input_tokens, rep.output_tokens)).weak().small());
                     });
                     markdown(ui, &rep.text);
@@ -2758,7 +2764,7 @@ impl App {
             changed |= ui.checkbox(&mut c.ai.auto_agent, "Agent on").changed();
             ui.label("check every");
             changed |= ui.add(egui::DragValue::new(&mut c.ai.agent_interval_min).range(1..=60).suffix(" min")).changed();
-            changed |= ui.checkbox(&mut c.ai.agent_uses_claude, "Ask Claude to confirm BUY/SELL signals").changed();
+            changed |= ui.checkbox(&mut c.ai.agent_uses_claude, "Ask the AI to confirm BUY/SELL signals").changed();
         });
         if changed {
             self.edit.ai = c.ai.clone();
@@ -2815,7 +2821,7 @@ impl App {
                         ui.label(RichText::new(&e.note).weak());
                     });
                     if let Some(a) = &e.ai {
-                        egui::CollapsingHeader::new(format!("Claude: {}", a.verdict)).id_salt(format!("ag{i}")).show(ui, |ui| markdown(ui, &a.text));
+                        egui::CollapsingHeader::new(format!("AI: {}", a.verdict)).id_salt(format!("ag{i}")).show(ui, |ui| markdown(ui, &a.text));
                     }
                 });
             }
@@ -3258,45 +3264,113 @@ impl App {
     fn ui_settings(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
         let _ctx = _ctx;
         egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
-            ui.heading("Claude AI");
-            ui.horizontal(|ui| {
-                ui.label("Anthropic API key");
-                ui.add(egui::TextEdit::singleline(&mut self.api_key_input).password(true).desired_width(320.0).hint_text(if self.has_key { "saved — enter a new one to replace" } else { "sk-ant-…" }));
-                if ui.button(format!("Save to {}", tvscan::platform::KEY_STORE_SHORT)).clicked() {
-                    match ai::keychain_set(&self.api_key_input) {
-                        Ok(_) => {
-                            self.settings_msg = format!("API key saved in your {}.", tvscan::platform::KEY_STORE);
-                            self.api_key_input.clear();
-                        }
-                        Err(e) => self.settings_msg = format!("Could not save key: {e}"),
-                    }
-                    self.has_key = ai::credential().is_some();
-                }
-                if self.has_key && ui.button("Remove").clicked() {
-                    let _ = ai::keychain_set("");
-                    self.has_key = ai::credential().is_some();
-                }
-            });
-            ui.label(RichText::new(if self.has_key {
-                "✓ Claude credentials found (env, saved key or `ant auth login`)."
-            } else {
-                "No API credentials: AI features will use the Claude Code CLI if it is installed and logged in. Get a key at console.anthropic.com, or run `ant auth login`."
-            }).weak());
+            ui.heading("AI provider");
+            ui.label(RichText::new("The AI analyst, morning brief and agent pool can use Claude, OpenAI, Gemini, Grok, DeepSeek, Mistral, Groq, OpenRouter, any OpenAI-compatible API, or a model running on this computer (Ollama, LM Studio).").weak());
+            let before = self.edit.ai.provider.clone();
             egui::Grid::new("ai").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                ui.label("Provider");
+                let cur = ai::provider(&self.edit.ai.provider);
+                egui::ComboBox::from_id_salt("ai_provider").width(260.0).selected_text(cur.name).show_ui(ui, |ui| {
+                    for p in ai::PROVIDERS {
+                        ui.selectable_value(&mut self.edit.ai.provider, p.id.to_string(), p.name);
+                    }
+                });
+                ui.end_row();
+                let p = ai::provider(&self.edit.ai.provider);
+                ui.label("API address");
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.edit.ai.base_url).desired_width(320.0).hint_text(p.base_url));
+                    ui.label(RichText::new(if p.local { "runs on this computer" } else if p.id == "custom" { "your server's /v1 address" } else { "leave empty for the default" }).weak());
+                });
+                ui.end_row();
+                ui.label("API key");
+                ui.horizontal(|ui| {
+                    let hint = if self.has_key && !p.local { "saved — enter a new one to replace".to_string() } else if p.local { "not needed".to_string() } else if p.id == "custom" { "optional".to_string() } else { format!("paste your {} key", p.name) };
+                    ui.add_enabled(!p.local, egui::TextEdit::singleline(&mut self.api_key_input).password(true).desired_width(320.0).hint_text(hint));
+                    if !p.local {
+                        if ui.button(format!("Save to {}", tvscan::platform::KEY_STORE_SHORT)).clicked() {
+                            match ai::save_api_key(p.id, &self.api_key_input) {
+                                Ok(_) => {
+                                    self.settings_msg = format!("{} key saved in your {}.", p.name, tvscan::platform::KEY_STORE);
+                                    self.api_key_input.clear();
+                                }
+                                Err(e) => self.settings_msg = format!("Could not save key: {e}"),
+                            }
+                            self.has_key = ai::api_key(&self.edit.ai.provider).is_some();
+                        }
+                        if ai::api_key(p.id).is_some() && ui.button("Remove").clicked() {
+                            let _ = ai::save_api_key(p.id, "");
+                            self.has_key = ai::api_key(&self.edit.ai.provider).is_some();
+                        }
+                        if !p.key_url.is_empty() {
+                            ui.hyperlink_to("Get a key", p.key_url);
+                        }
+                    } else {
+                        ui.hyperlink_to(format!("Download {}", p.name.trim_end_matches(" (local)")), p.key_url);
+                    }
+                });
+                ui.end_row();
                 ui.label("Model");
-                ui.add(egui::TextEdit::singleline(&mut self.edit.ai.model).desired_width(220.0));
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.edit.ai.model).desired_width(240.0).hint_text(p.model));
+                    let models = lock(&self.s).ai_models.clone();
+                    if !models.is_empty() {
+                        egui::ComboBox::from_id_salt("ai_models").selected_text("pick…").width(200.0).height(400.0).show_ui(ui, |ui| {
+                            for m in &models {
+                                ui.selectable_value(&mut self.edit.ai.model, m.clone(), m);
+                            }
+                        });
+                    }
+                    let busy = lock(&self.s).busy.ai_test;
+                    if ui.add_enabled(!busy, egui::Button::new("List models")).clicked() {
+                        let (s2, h, c2, o) = (self.s.clone(), self.sc.http().clone(), _ctx.clone(), AiOptions::from_cfg(&self.edit.ai));
+                        self.spawn(async move {
+                            lock(&s2).busy.ai_test = true;
+                            let r = ai::list_models(&h, &o).await;
+                            let mut g = lock(&s2);
+                            g.busy.ai_test = false;
+                            match r {
+                                Ok(m) if m.is_empty() => g.ai_status = Some(Err("The provider returned no models.".into())),
+                                Ok(m) => {
+                                    g.ai_status = Some(Ok(format!("{} models available: pick one from the list.", m.len())));
+                                    g.ai_models = m;
+                                }
+                                Err(e) => g.ai_status = Some(Err(format!("{e:#}"))),
+                            }
+                            c2.request_repaint();
+                        });
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new("Test connection")).clicked() {
+                        let (s2, h, c2, o) = (self.s.clone(), self.sc.http().clone(), _ctx.clone(), AiOptions::from_cfg(&self.edit.ai));
+                        self.spawn(async move {
+                            lock(&s2).busy.ai_test = true;
+                            let r = ai::test_connection(&h, &o).await;
+                            let mut g = lock(&s2);
+                            g.busy.ai_test = false;
+                            g.ai_status = Some(match r {
+                                Ok((reply, secs)) => Ok(format!("Connected in {secs:.1} s: {reply}")),
+                                Err(e) => Err(format!("{e:#}")),
+                            });
+                            c2.request_repaint();
+                        });
+                    }
+                    if busy {
+                        ui.spinner();
+                    }
+                });
                 ui.end_row();
                 ui.label("Effort");
                 egui::ComboBox::from_id_salt("effort").selected_text(&self.edit.ai.effort).show_ui(ui, |ui| {
                     for e in ["low", "medium", "high", "xhigh", "max"] {
                         ui.selectable_value(&mut self.edit.ai.effort, e.to_string(), e);
                     }
-                });
+                }).response.on_hover_text("How hard Claude (and OpenAI's reasoning models) think before answering.");
                 ui.end_row();
                 ui.label("Web search");
-                ui.checkbox(&mut self.edit.ai.web_search, "Let Claude search the web for investor sentiment");
+                ui.add_enabled(p.api == ai::Api::Anthropic, egui::Checkbox::new(&mut self.edit.ai.web_search, "Let Claude search the web for investor sentiment"))
+                    .on_disabled_hover_text("Web search is available with Claude. Other providers answer from the data tvscan sends them.");
                 ui.end_row();
-                ui.label("Claude skill");
+                ui.label("Skill").on_hover_text("An installed Claude skill added to the analyst's instructions. Works with any provider.");
                 egui::ComboBox::from_id_salt("skill").selected_text(if self.edit.ai.skill.is_empty() { "none" } else { &self.edit.ai.skill }).show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.edit.ai.skill, String::new(), "none");
                     for s in &self.skills {
@@ -3305,6 +3379,41 @@ impl App {
                 });
                 ui.end_row();
             });
+            if self.edit.ai.provider != before {
+                // New provider: suggest its model, clear the old model list and re-check the key.
+                let p = ai::provider(&self.edit.ai.provider);
+                self.edit.ai.model = p.model.to_string();
+                self.edit.ai.base_url.clear();
+                self.api_key_input.clear();
+                self.has_key = ai::api_key(&self.edit.ai.provider).is_some();
+                let mut g = lock(&self.s);
+                g.ai_models.clear();
+                g.ai_status = None;
+            }
+            {
+                let p = ai::provider(&self.edit.ai.provider);
+                let status = lock(&self.s).ai_status.clone();
+                match status {
+                    Some(Ok(m)) => {
+                        ui.label(RichText::new(format!("✔ {m}")).color(GREEN));
+                    }
+                    Some(Err(e)) => {
+                        ui.label(RichText::new(e).color(AMBER));
+                    }
+                    None => {
+                        let msg = if p.local {
+                            format!("{} runs on this computer: start it, then click List models or Test connection.", p.name)
+                        } else if self.has_key {
+                            format!("✔ {} is set up. Click Save settings to use it.", p.name)
+                        } else if p.api == ai::Api::Anthropic {
+                            "No Anthropic API key saved: Claude runs through `ant auth login` or the Claude Code CLI if either is set up. Add a key to use the API directly.".to_string()
+                        } else {
+                            format!("Add your {} API key to use it.", p.name)
+                        };
+                        ui.label(RichText::new(msg).weak());
+                    }
+                }
+            }
             ui.separator();
             ui.heading("TipRanks");
             ui.label(RichText::new("Analyst ratings, Smart Score, stock ideas and earnings history from TipRanks' official API, with your own API key.").weak());
@@ -3334,9 +3443,9 @@ impl App {
             {
                 let g = lock(&self.s);
                 if let Some(u) = &g.tr_usage {
-                    ui.label(RichText::new(format!("✓ {}", usage_text(u))).color(GREEN));
+                    ui.label(RichText::new(format!("✔ {}", usage_text(u))).color(GREEN));
                 } else if self.has_tr_key {
-                    ui.label(RichText::new("✓ Key saved. Usage shows here after the first call.").weak());
+                    ui.label(RichText::new("✔ Key saved. Usage shows here after the first call.").weak());
                 }
                 if let Some(e) = &g.tr_err {
                     ui.label(RichText::new(e).color(AMBER));
@@ -3361,7 +3470,7 @@ impl App {
                 ui.add(egui::DragValue::new(&mut self.edit.daily.max_results).range(5..=100));
                 ui.end_row();
                 ui.label("AI brief");
-                ui.checkbox(&mut self.edit.daily.ai_brief, "Ask Claude for a morning brief after the scan");
+                ui.checkbox(&mut self.edit.daily.ai_brief, "Ask the AI for a morning brief after the scan");
                 ui.end_row();
             });
             ui.separator();
@@ -3691,7 +3800,7 @@ impl App {
             changed |= ui.add(egui::DragValue::new(&mut c.pool.interval_min).range(1..=240).suffix(" min")).changed();
             ui.label("· propose at confidence ≥");
             changed |= ui.add(egui::DragValue::new(&mut c.pool.threshold).range(0.05..=0.95).speed(0.01)).changed();
-            changed |= ui.checkbox(&mut c.pool.use_claude, "Claude Strategist").on_hover_text("Claude writes a thesis for each proposal, reading the votes and the model's probabilities (uses API credits)").changed();
+            changed |= ui.checkbox(&mut c.pool.use_claude, "AI Strategist").on_hover_text("The AI (Settings > AI provider) writes a thesis for each proposal, reading the votes and the model's probabilities (uses API credits)").changed();
             if changed {
                 self.edit.pool = c.pool.clone();
                 *self.cfg.lock().unwrap() = c.clone();
@@ -3813,7 +3922,7 @@ impl App {
                         ui.label(format!("confidence {:.2}", e.confidence));
                         ui.label(format!("{} sh @ {:.2} · stop {:.2} · target {:.2} · risk ${:.0}", e.shares, e.entry, e.stop, e.target, e.risk_usd));
                         if let Some(v) = &e.claude_verdict {
-                            badge(ui, &format!("Claude: {v}"), BLUE);
+                            badge(ui, &format!("AI: {v}"), BLUE);
                         }
                         if ui.button("Review trade").clicked() {
                             review = Some((*e).clone());
@@ -3828,7 +3937,7 @@ impl App {
                         });
                     }
                     if let Some(t) = &e.thesis {
-                        egui::CollapsingHeader::new("Strategist's thesis (Claude)").id_salt(format!("th{}", e.id)).show(ui, |ui| markdown(ui, t));
+                        egui::CollapsingHeader::new("Strategist's thesis (AI)").id_salt(format!("th{}", e.id)).show(ui, |ui| markdown(ui, t));
                     }
                 });
             }

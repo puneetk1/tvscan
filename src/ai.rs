@@ -1,13 +1,16 @@
-//! Claude AI analyst. Calls the Claude API (Messages, raw HTTP) with web search so it can
-//! read what investors are saying, plus an installed Claude skill as extra instructions.
-//! Falls back to the Claude Code CLI when no API credentials are set up.
+//! AI analyst. Works with Anthropic (Claude), OpenAI, Google Gemini, xAI, DeepSeek, Mistral,
+//! Groq, OpenRouter, any OpenAI-compatible API, and local models (Ollama, LM Studio).
+//!
+//! Claude goes through the Messages API with web search, so it can read what investors are
+//! saying; with no Anthropic credentials it falls back to the Claude Code CLI. Every other
+//! provider goes through the OpenAI-style Chat Completions API. An installed Claude skill is
+//! added as extra instructions whichever provider you use.
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
-const API_URL: &str = "https://api.anthropic.com/v1/messages";
 const KEYCHAIN_SERVICE: &str = "tvscan";
 const KEYCHAIN_USER: &str = "anthropic-api-key";
 
@@ -57,6 +60,10 @@ pub struct AiReport {
 }
 
 pub struct AiOptions {
+    /// Provider id from [`PROVIDERS`] ("anthropic", "openai", "ollama", "custom", …).
+    pub provider: String,
+    /// API base URL; empty = the provider's default.
+    pub base_url: String,
     pub model: String,
     pub effort: String,
     pub web_search: bool,
@@ -64,8 +71,246 @@ pub struct AiOptions {
 
 impl Default for AiOptions {
     fn default() -> Self {
-        Self { model: DEFAULT_MODEL.into(), effort: "medium".into(), web_search: true }
+        Self { provider: "anthropic".into(), base_url: String::new(), model: DEFAULT_MODEL.into(), effort: "medium".into(), web_search: true }
     }
+}
+
+impl AiOptions {
+    pub fn from_cfg(c: &crate::config::AiCfg) -> Self {
+        Self { provider: c.provider.clone(), base_url: c.base_url.clone(), model: c.model.clone(), effort: c.effort.clone(), web_search: c.web_search }
+    }
+
+    pub fn provider(&self) -> &'static Provider {
+        provider(&self.provider)
+    }
+
+    /// The base URL actually used (no trailing slash).
+    pub fn base(&self) -> String {
+        let b = if self.base_url.trim().is_empty() { self.provider().base_url } else { self.base_url.trim() };
+        b.trim_end_matches('/').to_string()
+    }
+}
+
+/// How a provider is called.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Api {
+    /// Anthropic Messages API.
+    Anthropic,
+    /// OpenAI Chat Completions, also spoken by most other providers and local servers.
+    OpenAi,
+}
+
+#[derive(Debug)]
+pub struct Provider {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub api: Api,
+    pub base_url: &'static str,
+    /// Suggested model; the Settings tab can list what the provider offers.
+    pub model: &'static str,
+    /// Environment variable checked before the saved key.
+    pub env: &'static str,
+    /// Runs on this computer and needs no key.
+    pub local: bool,
+    /// Where to get a key.
+    pub key_url: &'static str,
+}
+
+pub const PROVIDERS: &[Provider] = &[
+    Provider { id: "anthropic", name: "Anthropic (Claude)", api: Api::Anthropic, base_url: "https://api.anthropic.com/v1", model: DEFAULT_MODEL, env: "ANTHROPIC_API_KEY", local: false, key_url: "https://console.anthropic.com/settings/keys" },
+    Provider { id: "openai", name: "OpenAI", api: Api::OpenAi, base_url: "https://api.openai.com/v1", model: "gpt-5", env: "OPENAI_API_KEY", local: false, key_url: "https://platform.openai.com/api-keys" },
+    Provider { id: "gemini", name: "Google Gemini", api: Api::OpenAi, base_url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-pro", env: "GEMINI_API_KEY", local: false, key_url: "https://aistudio.google.com/apikey" },
+    Provider { id: "xai", name: "xAI (Grok)", api: Api::OpenAi, base_url: "https://api.x.ai/v1", model: "grok-4", env: "XAI_API_KEY", local: false, key_url: "https://console.x.ai" },
+    Provider { id: "deepseek", name: "DeepSeek", api: Api::OpenAi, base_url: "https://api.deepseek.com/v1", model: "deepseek-chat", env: "DEEPSEEK_API_KEY", local: false, key_url: "https://platform.deepseek.com/api_keys" },
+    Provider { id: "mistral", name: "Mistral", api: Api::OpenAi, base_url: "https://api.mistral.ai/v1", model: "mistral-large-latest", env: "MISTRAL_API_KEY", local: false, key_url: "https://console.mistral.ai/api-keys" },
+    Provider { id: "groq", name: "Groq", api: Api::OpenAi, base_url: "https://api.groq.com/openai/v1", model: "llama-3.3-70b-versatile", env: "GROQ_API_KEY", local: false, key_url: "https://console.groq.com/keys" },
+    Provider { id: "openrouter", name: "OpenRouter (many models)", api: Api::OpenAi, base_url: "https://openrouter.ai/api/v1", model: "openrouter/auto", env: "OPENROUTER_API_KEY", local: false, key_url: "https://openrouter.ai/keys" },
+    Provider { id: "ollama", name: "Ollama (local)", api: Api::OpenAi, base_url: "http://localhost:11434/v1", model: "llama3.1", env: "", local: true, key_url: "https://ollama.com/download" },
+    Provider { id: "lmstudio", name: "LM Studio (local)", api: Api::OpenAi, base_url: "http://localhost:1234/v1", model: "local-model", env: "", local: true, key_url: "https://lmstudio.ai" },
+    Provider { id: "custom", name: "Other OpenAI-compatible API", api: Api::OpenAi, base_url: "http://localhost:8000/v1", model: "", env: "AI_API_KEY", local: false, key_url: "" },
+];
+
+/// Provider by id (Anthropic if unknown).
+pub fn provider(id: &str) -> &'static Provider {
+    PROVIDERS.iter().find(|p| p.id.eq_ignore_ascii_case(id)).unwrap_or(&PROVIDERS[0])
+}
+
+fn key_user(id: &str) -> String {
+    if id == "anthropic" { KEYCHAIN_USER.to_string() } else { format!("ai-key-{id}") }
+}
+
+/// The saved or environment API key for a provider (not `ant auth login`).
+pub fn api_key(id: &str) -> Option<String> {
+    let p = provider(id);
+    if !p.env.is_empty() {
+        if let Ok(k) = std::env::var(p.env) {
+            if !k.trim().is_empty() {
+                return Some(k.trim().to_string());
+            }
+        }
+    }
+    keyring::Entry::new(KEYCHAIN_SERVICE, &key_user(p.id)).ok()?.get_password().ok().filter(|s| !s.is_empty())
+}
+
+/// Save (or, when empty, remove) a provider's API key in the Keychain / Credential Manager.
+pub fn save_api_key(id: &str, key: &str) -> Result<()> {
+    let e = keyring::Entry::new(KEYCHAIN_SERVICE, &key_user(provider(id).id))?;
+    if key.trim().is_empty() {
+        let _ = e.delete_credential();
+    } else {
+        e.set_password(key.trim())?;
+    }
+    Ok(())
+}
+
+/// Can the AI features run with these settings? (Claude can also use the Claude Code CLI.)
+pub fn ready(opts: &AiOptions) -> bool {
+    let p = opts.provider();
+    match p.api {
+        Api::Anthropic => credential().is_some() || crate::skills::claude_bin(&crate::config::ClaudeCfg::default()).is_some(),
+        Api::OpenAi => p.local || p.id == "custom" || api_key(p.id).is_some(),
+    }
+}
+
+/// Run one system + user prompt through the chosen provider.
+pub async fn complete(http: &reqwest::Client, opts: &AiOptions, system: &str, user: &str) -> Result<AiReport> {
+    match opts.provider().api {
+        Api::Anthropic => match credential() {
+            Some(cred) => call_api(http, &cred, opts, system, user).await,
+            None => call_cli(system, user).await,
+        },
+        Api::OpenAi => call_openai(http, opts, system, user).await,
+    }
+}
+
+/// OpenAI-style effort names.
+fn openai_effort(e: &str) -> &'static str {
+    match e {
+        "low" => "low",
+        "high" | "xhigh" | "max" => "high",
+        _ => "medium",
+    }
+}
+
+/// Drop `<think>…</think>` blocks some local reasoning models put in their answer.
+fn strip_think(t: &str) -> String {
+    let mut out = t.to_string();
+    while let (Some(a), Some(b)) = (out.find("<think>"), out.find("</think>")) {
+        if b < a {
+            break;
+        }
+        out.replace_range(a..b + "</think>".len(), "");
+    }
+    out.trim().to_string()
+}
+
+fn openai_request(http: &reqwest::Client, opts: &AiOptions, method: reqwest::Method, path: &str) -> Result<reqwest::RequestBuilder> {
+    let p = opts.provider();
+    let mut req = http.request(method, format!("{}{path}", opts.base()));
+    match api_key(p.id) {
+        Some(k) => req = req.bearer_auth(k),
+        None if !p.local && p.id != "custom" => bail!("No API key for {}. Add one in Settings > AI provider{}.", p.name, if p.env.is_empty() { String::new() } else { format!(" or set {}", p.env) }),
+        None => {}
+    }
+    if p.id == "openrouter" {
+        req = req.header("X-Title", "tvscan");
+    }
+    Ok(req)
+}
+
+async fn call_openai(http: &reqwest::Client, opts: &AiOptions, system: &str, user: &str) -> Result<AiReport> {
+    let p = opts.provider();
+    if opts.model.trim().is_empty() {
+        bail!("Pick a model for {} in Settings > AI provider (List models shows what it offers).", p.name);
+    }
+    let mut body = json!({
+        "model": opts.model.trim(),
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": user },
+        ],
+    });
+    // Only OpenAI's own reasoning models take reasoning_effort; others may reject unknown fields.
+    if p.id == "openai" {
+        body["reasoning_effort"] = json!(openai_effort(&opts.effort));
+    }
+    let resp = openai_request(http, opts, reqwest::Method::POST, "/chat/completions")?
+        .timeout(std::time::Duration::from_secs(600))
+        .json(&body)
+        .send()
+        .await
+        .with_context(|| {
+            if p.local {
+                format!("could not reach {} at {}. Is it running?", p.name, opts.base())
+            } else {
+                format!("{} request failed", p.name)
+            }
+        })?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    if !status.is_success() {
+        let msg = v["error"]["message"].as_str().or_else(|| v["error"].as_str()).map(str::to_string).unwrap_or_else(|| text.chars().take(300).collect());
+        bail!("{} error ({status}): {msg}", p.name);
+    }
+    let answer = v["choices"][0]["message"]["content"].as_str().unwrap_or_default();
+    let answer = strip_think(answer);
+    if answer.is_empty() {
+        bail!("{} returned an empty answer", p.name);
+    }
+    let mut sources = vec![];
+    for a in v["choices"][0]["message"]["annotations"].as_array().into_iter().flatten() {
+        if let Some(u) = a["url_citation"]["url"].as_str() {
+            sources.push(u.to_string());
+        }
+    }
+    for u in v["citations"].as_array().into_iter().flatten().filter_map(|u| u.as_str()) {
+        if !sources.iter().any(|s| s == u) {
+            sources.push(u.to_string());
+        }
+    }
+    Ok(AiReport {
+        verdict: verdict_of(&answer),
+        text: answer,
+        sources,
+        model: v["model"].as_str().unwrap_or(&opts.model).to_string(),
+        input_tokens: v["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
+        output_tokens: v["usage"]["completion_tokens"].as_u64().unwrap_or(0),
+    })
+}
+
+/// The models a provider offers (GET /models), sorted.
+pub async fn list_models(http: &reqwest::Client, opts: &AiOptions) -> Result<Vec<String>> {
+    let p = opts.provider();
+    let req = match p.api {
+        Api::OpenAi => openai_request(http, opts, reqwest::Method::GET, "/models")?,
+        Api::Anthropic => {
+            let r = http.get(format!("{}/models?limit=100", opts.base())).header("anthropic-version", "2023-06-01");
+            match credential() {
+                Some(Credential::ApiKey(k)) => r.header("x-api-key", k),
+                Some(Credential::Bearer(t)) => r.bearer_auth(t),
+                None => bail!("Add an Anthropic API key (or run `ant auth login`) to list Claude models."),
+            }
+        }
+    };
+    let resp = req.timeout(std::time::Duration::from_secs(20)).send().await.with_context(|| format!("could not reach {} at {}", p.name, opts.base()))?;
+    let status = resp.status();
+    let v: Value = resp.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        bail!("{} error ({status}): {}", p.name, v["error"]["message"].as_str().unwrap_or("could not list models"));
+    }
+    let mut out: Vec<String> = v["data"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(|s| s.trim_start_matches("models/").to_string())).collect();
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+/// Send a tiny prompt to check the provider, key and model work. Returns the reply and seconds taken.
+pub async fn test_connection(http: &reqwest::Client, opts: &AiOptions) -> Result<(String, f64)> {
+    let t = std::time::Instant::now();
+    let o = AiOptions { web_search: false, effort: "low".into(), ..AiOptions { provider: opts.provider.clone(), base_url: opts.base_url.clone(), model: opts.model.clone(), ..Default::default() } };
+    let r = complete(http, &o, "You are a connection test. Reply with one short line.", "Reply with: tvscan connected").await?;
+    Ok((format!("{} · {}", r.model, r.text.lines().next().unwrap_or("").chars().take(80).collect::<String>()), t.elapsed().as_secs_f64()))
 }
 
 const ANALYST_SYSTEM: &str = "You are a disciplined equity trading analyst working inside tvscan, a scanner for S&P 500 and \
@@ -89,10 +334,7 @@ pub async fn analyze(
         system.push_str(&format!("\n\nAlso apply this installed Claude skill ({name}) where it fits:\n\n{body}"));
     }
     let user = format!("{question}\n\nLive data:\n```json\n{}\n```", serde_json::to_string_pretty(context)?);
-    match credential() {
-        Some(cred) => call_api(http, &cred, opts, &system, &user).await,
-        None => call_cli(&system, &user).await,
-    }
+    complete(http, opts, &system, &user).await
 }
 
 async fn call_api(http: &reqwest::Client, cred: &Credential, opts: &AiOptions, system: &str, user: &str) -> Result<AiReport> {
@@ -119,7 +361,7 @@ async fn call_api(http: &reqwest::Client, cred: &Credential, opts: &AiOptions, s
             body["tools"] = json!(tools);
         }
         let mut req = http
-            .post(API_URL)
+            .post(format!("{}/messages", opts.base()))
             .timeout(std::time::Duration::from_secs(600))
             .header("anthropic-version", "2026-10-21")
             .header("anthropic-beta", "server-side-fallback-2026-07-01")
@@ -202,10 +444,7 @@ pub async fn movers_brief(http: &reqwest::Client, opts: &AiOptions, movers: &Val
         what investors are saying (bullish/bearish and why), key levels to watch, and whether it looks like a breakout \
         candidate, a fade, or one to avoid. Finish with the 3 best breakout candidates. Start with `VERDICT: BRIEF`.";
     let user = format!("Today's movers:\n```json\n{}\n```", serde_json::to_string_pretty(movers)?);
-    match credential() {
-        Some(cred) => call_api(http, &cred, opts, system, &user).await,
-        None => call_cli(system, &user).await,
-    }
+    complete(http, opts, system, &user).await
 }
 
 #[cfg(test)]
@@ -214,5 +453,16 @@ mod tests {
     fn verdict() {
         assert_eq!(super::verdict_of("VERDICT: BUY\nrest"), "BUY");
         assert_eq!(super::verdict_of("**VERDICT: AVOID**"), "AVOID");
+    }
+
+    #[test]
+    fn providers() {
+        use super::*;
+        assert_eq!(provider("OpenAI").api, Api::OpenAi);
+        assert_eq!(provider("nope").id, "anthropic");
+        let o = AiOptions { provider: "ollama".into(), base_url: "http://box:11434/v1/".into(), ..Default::default() };
+        assert_eq!(o.base(), "http://box:11434/v1");
+        assert_eq!(strip_think("<think>hmm</think>\nVERDICT: BUY"), "VERDICT: BUY");
+        assert_eq!(openai_effort("max"), "high");
     }
 }

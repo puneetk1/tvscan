@@ -598,7 +598,7 @@ impl Pool {
         // Strategist (Claude): explain the approved ones.
         if cfg.pool.use_claude {
             for e in evaluated.iter_mut().filter(|e| e.proposed) {
-                let opts = crate::ai::AiOptions { model: cfg.ai.model.clone(), effort: cfg.ai.effort.clone(), web_search: cfg.ai.web_search };
+                let opts = crate::ai::AiOptions::from_cfg(&cfg.ai);
                 let ctx = serde_json::json!({ "proposal": &e, "note": "Votes are from a rule-based technician, a random-forest model (probabilities vs base rates) and a news/sentiment analyst, weighted by each agent's track record." });
                 let q = format!("Our agent pool proposes a {} trade in {}. Interpret the votes and model outputs, check for anything the agents missed, and say whether you agree.", e.side, e.symbol);
                 match self.on_worker(crate::ai::analyze(self.sc.http(), &opts, None, &ctx, &q)).await {
