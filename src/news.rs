@@ -77,7 +77,9 @@ pub async fn for_symbols(http: &reqwest::Client, tickers: &[String]) -> Vec<News
 
 /// Headlines for one symbol ("NASDAQ:AAPL" preferred; bare tickers work for most).
 pub async fn symbol(http: &reqwest::Client, ticker: &str) -> Result<Vec<NewsItem>> {
-    fetch(http, &[("symbol", ticker)]).await
+    // "BHP.AX" → "ASX:BHP": never let an ASX stock fall back to a US namesake's news.
+    let t = crate::market::tv_ticker(ticker);
+    fetch(http, &[("symbol", t.as_str())]).await
 }
 
 async fn fetch(http: &reqwest::Client, q: &[(&str, &str)]) -> Result<Vec<NewsItem>> {

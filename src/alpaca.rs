@@ -181,6 +181,9 @@ impl Alpaca {
 
     pub async fn place(&self, t: &Ticket) -> Result<Outcome> {
         t.validate()?;
+        if crate::market::Market::of(&t.symbol) != crate::market::Market::Us {
+            anyhow::bail!("Alpaca trades US stocks only: place ASX orders through Interactive Brokers or your own broker");
+        }
         let v = self.req(reqwest::Method::POST, "/v2/orders", Some(Self::order_body(t))).await?;
         Ok(Outcome::Placed { order_id: v["id"].as_str().unwrap_or("").to_string(), status: v["status"].as_str().unwrap_or("submitted").to_string() })
     }

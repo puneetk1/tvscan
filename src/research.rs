@@ -26,12 +26,15 @@ pub struct Research {
 }
 
 pub async fn run(sc: &Scanner, sources: &[Source], symbol: &str, tf: Timeframe) -> Result<Research> {
-    // Resolve tickers and company names ("ant", "Anthropic") to one US listing first.
+    // Resolve tickers and company names ("ant", "Anthropic", "ASX:BHP") to one listing first.
     let hit = sc.resolve(symbol).await?;
     let quote = sc.quotes(&[hit.ticker.clone()]).await.ok().and_then(|v| v.into_iter().next());
     let ticker = quote.as_ref().map(|r| r.ticker.clone()).unwrap_or_else(|| hit.ticker.clone());
     let company = if hit.name.is_empty() { quote.as_ref().map(|r| r.name.clone()).unwrap_or_default() } else { hit.name.clone() };
     let known: HashSet<String> = [bare(&ticker)].into_iter().collect();
+    // ASX stocks are labelled "BHP.AX" so nothing downstream (tickets, plans) mistakes them
+    // for a US listing with the same code.
+    let label = crate::market::qsym(&ticker);
     let tick = [ticker.clone()];
     let (bars_r, (news, news_errors), analysts) = tokio::join!(
         bars::fetch(sc.http(), &ticker, tf),
@@ -39,7 +42,7 @@ pub async fn run(sc: &Scanner, sources: &[Source], symbol: &str, tf: Timeframe) 
         sentiment::analysts(sc.http(), &tick),
     );
     let bars = bars_r.with_context(|| format!("no price history for {ticker}"))?;
-    let (signal, series) = signals::analyze(&bare(&ticker), tf, &bars, quote.as_ref().and_then(|r| r.earnings_ts), &Params::default());
+    let (signal, series) = signals::analyze(&label, tf, &bars, quote.as_ref().and_then(|r| r.earnings_ts), &Params::default());
     let analyst = analysts.ok().and_then(|v| v.into_iter().next()).map(|(_, a)| a);
     let recent: Vec<&NewsItem> = news.iter().filter(|n| n.age_min() <= 72 * 60).collect();
     let mood = sentiment::mood(&recent, analyst.as_ref(), Some(signal.ind.change_pct));

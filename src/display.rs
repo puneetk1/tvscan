@@ -136,7 +136,7 @@ pub fn rows_table(rows: &[Row], flags: Option<Flags>) -> Table {
             }
         }
         idx.push((i + 1).to_string(), None, true);
-        sym.push(r.symbol.clone(), Some(Color::White), false);
+        sym.push(crate::market::qsym(&r.ticker), Some(Color::White), false);
         price.push(num(r.close, 2), None, true);
         chg.push(pct_str(r.change_pct), pct_color(r.change_pct), true);
         flg.push(fl.join(" "), Some(Color::Yellow), false);

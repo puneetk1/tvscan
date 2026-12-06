@@ -181,6 +181,9 @@ enum Cmd {
         /// Show the agents' memory: playbook, lessons, changelog
         #[arg(long)]
         memory: bool,
+        /// With --memory: which market's playbook, "us" (default) or "asx"
+        #[arg(long)]
+        market: Option<String>,
     },
     /// Trade plan per stock: ENTER, UPCOMING, WAIT, STAY AWAY or EXIT, with entry/stop/target
     Plan {
@@ -375,7 +378,7 @@ async fn run() -> Result<()> {
         Cmd::Learn { retrain } => learn_cmd(&cfg, retrain).await?,
         Cmd::Stocks { action } => stocks_cmd(cfg, &source, action.unwrap_or(StocksCmd::List))?,
         Cmd::Plan { symbols, json } => plan_cmd(&cfg, symbols, json).await?,
-        Cmd::Quant { symbols, json, memory } => quant_cmd(&cfg, symbols, json, memory).await?,
+        Cmd::Quant { symbols, json, memory, market } => quant_cmd(&cfg, symbols, json, memory, market).await?,
     }
     Ok(())
 }
@@ -386,14 +389,14 @@ fn stocks_cmd(mut cfg: Config, source: &str, action: StocksCmd) -> Result<()> {
         StocksCmd::List => {}
         StocksCmd::Add { symbols } => {
             for t in tvscan::plan::parse_list(&symbols.join(" ")) {
-                if !cfg.watchlist.iter().any(|w| scanner::bare(w) == scanner::bare(&t)) {
+                if !cfg.watchlist.iter().any(|w| tvscan::market::qsym(w) == tvscan::market::qsym(&t)) {
                     cfg.watchlist.push(t);
                 }
             }
         }
         StocksCmd::Remove { symbols } => {
-            let gone: Vec<String> = tvscan::plan::parse_list(&symbols.join(" ")).iter().map(|t| scanner::bare(t)).collect();
-            cfg.watchlist.retain(|w| !gone.contains(&scanner::bare(w)));
+            let gone: Vec<String> = tvscan::plan::parse_list(&symbols.join(" ")).iter().map(|t| tvscan::market::qsym(t)).collect();
+            cfg.watchlist.retain(|w| !gone.contains(&tvscan::market::qsym(w)));
         }
         StocksCmd::Clear => cfg.watchlist.clear(),
     }
@@ -423,10 +426,10 @@ async fn plan_cmd(cfg: &Config, symbols: Vec<String>, json: bool) -> Result<()> 
     }
     let sc = Scanner::new()?;
     let quotes = sc.quotes(&list).await.unwrap_or_default();
-    let earnings: HashMap<String, i64> = quotes.iter().filter_map(|r| r.earnings_ts.map(|e| (scanner::bare(&r.ticker), e))).collect();
+    let earnings: HashMap<String, i64> = quotes.iter().filter_map(|r| r.earnings_ts.map(|e| (tvscan::market::qsym(&r.ticker), e))).collect();
     let tickers: Vec<String> = list
         .iter()
-        .map(|t| quotes.iter().find(|r| scanner::bare(&r.ticker) == scanner::bare(t)).map(|r| r.ticker.clone()).unwrap_or_else(|| t.clone()))
+        .map(|t| quotes.iter().find(|r| tvscan::market::qsym(&r.ticker) == tvscan::market::qsym(t)).map(|r| r.ticker.clone()).unwrap_or_else(|| t.clone()))
         .collect();
     let (plans, errors) = tvscan::plan::for_tickers(&sc, &tickers, &earnings).await;
     if json {
@@ -869,18 +872,19 @@ async fn movers_cmd(cfg: &Config, limit: usize, with_ai: bool, json: bool) -> Re
     Ok(())
 }
 
-async fn quant_cmd(cfg: &Config, symbols: Vec<String>, json: bool, memory: bool) -> Result<()> {
+async fn quant_cmd(cfg: &Config, symbols: Vec<String>, json: bool, memory: bool, market: Option<String>) -> Result<()> {
     use tvscan::quant::{self, Memory, Strat, Verdict};
     if memory {
-        let m = Memory::load();
+        let mk = market.as_deref().and_then(tvscan::market::Market::from_key).unwrap_or_default();
+        let m = Memory::load_for(mk);
         if json {
             println!("{}", serde_json::to_string_pretty(&m)?);
             return Ok(());
         }
-        println!("{} v{} (updated {})", "quant playbook".bold(), m.version, m.updated);
+        println!("{} {} v{} (updated {})", m.market.name().bold(), "quant playbook".bold(), m.version, m.updated);
         for s in Strat::ALL {
             println!("\n  {} · weight {:.2}", s.name().bold(), m.weight(s));
-            println!("    setting: {}", m.active_variant(s).describe(s).dimmed());
+            println!("    setting: {}", m.active_variant(s).describe_in(s, m.market).dimmed());
             for l in m.lessons.get(s.key()).into_iter().flatten() {
                 println!("    {} {l}", "·".dimmed());
             }
@@ -917,7 +921,7 @@ async fn quant_cmd(cfg: &Config, symbols: Vec<String>, json: bool, memory: bool)
             Verdict::Either => a.verdict.label().yellow().bold(),
             Verdict::NoTrade => a.verdict.label().dimmed(),
         };
-        println!("\n  {:<6} {:<9} {:>3}%  {:.2}  ATR {:.2}", a.symbol.bold(), v, a.confidence, a.price, a.atr);
+        println!("\n  {:<6} {:<9} {:>3}%  {}  ATR {}", a.symbol.bold(), v, a.confidence, quant::fmt_px(a.price), quant::fmt_px(a.atr));
         if let Some(e) = &a.error {
             println!("         {}", e.red());
             continue;

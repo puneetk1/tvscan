@@ -1,6 +1,7 @@
 //! TradingView screener client (scanner.tradingview.com).
 
 use crate::config::Profile;
+use crate::market::Market;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -18,7 +19,8 @@ pub struct SymbolHit {
     pub kind: String,
 }
 
-const SCAN_URL: &str = "https://scanner.tradingview.com/america/scan";
+/// The global endpoint serves every market; each request names its markets.
+const SCAN_URL: &str = "https://scanner.tradingview.com/global/scan";
 pub const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
 
 /// Fixed columns, in order. `Row::from_values` relies on these indexes.
@@ -160,8 +162,67 @@ fn universe_set(u: &str) -> Option<&'static str> {
         "sp500" | "spx" | "s&p500" | "s&p" => Some("SYML:SP;SPX"),
         "ndx100" | "ndx" | "nasdaq100" | "nasdaq" => Some("SYML:NASDAQ;NDX"),
         "dow30" | "dow" | "dji" => Some("SYML:DJ;DJI"),
+        "asx200" | "xjo" | "asx 200" => Some("SYML:ASX;XJO"),
+        "asx300" | "xko" | "asx 300" => Some("SYML:ASX;XKO"),
         _ => None,
     }
+}
+
+/// Market a universe name belongs to ("asx200", "asx" → ASX).
+fn universe_market(u: &str) -> Option<Market> {
+    let u = u.to_ascii_lowercase();
+    if u.starts_with("asx") || u == "xjo" || u == "xko" {
+        Some(Market::Asx)
+    } else if universe_set(&u).is_some() {
+        Some(Market::Us)
+    } else {
+        None
+    }
+}
+
+/// Markets a profile scans: its `market` setting, else its universes, else the custom
+/// symbols' own markets, else the US.
+pub fn profile_markets(p: &Profile) -> Vec<Market> {
+    let mut out: Vec<Market> = vec![];
+    let mut add = |m: Market| {
+        if !out.contains(&m) {
+            out.push(m)
+        }
+    };
+    if let Some(m) = p.market.as_deref().and_then(Market::from_key) {
+        add(m);
+    }
+    for u in &p.universe {
+        if let Some(m) = universe_market(u) {
+            add(m);
+        }
+    }
+    if p.universe.iter().any(|u| u.eq_ignore_ascii_case("custom")) {
+        for s in &p.symbols {
+            add(Market::of(s));
+        }
+    }
+    if out.is_empty() {
+        out.push(Market::Us);
+    }
+    out
+}
+
+/// Does a scanner row match one of the symbols the user listed? Prefixed tickers must
+/// match exactly; bare ones match the US listing ("BHP" is the NYSE ADR, "ASX:BHP" or
+/// "BHP.AX" the ASX share).
+fn matches_custom(row_ticker: &str, row_symbol: &str, wanted: &[String]) -> bool {
+    let rt = row_ticker.to_ascii_uppercase();
+    wanted.iter().any(|q| {
+        let q = q.trim().to_ascii_uppercase();
+        if Market::of(&q) == Market::Asx {
+            crate::market::qsym(&q) == crate::market::qsym(&rt)
+        } else if q.contains(':') {
+            q == rt
+        } else {
+            bare(&q) == row_symbol.to_ascii_uppercase() && Market::of(&rt) == Market::Us
+        }
+    })
 }
 
 pub fn sort_field(key: &str) -> &str {
@@ -203,7 +264,7 @@ impl Scanner {
         &self.http
     }
 
-    /// TradingView symbol search by ticker or company name, US listings only.
+    /// TradingView symbol search by ticker or company name: US listings first, then ASX.
     pub async fn search(&self, text: &str) -> Result<Vec<SymbolHit>> {
         let resp = self
             .http
@@ -220,20 +281,26 @@ impl Scanner {
             let g = |k: &str| h[k].as_str().unwrap_or("").to_string();
             let exchange = h["prefix"].as_str().map(str::to_string).unwrap_or_else(|| g("exchange"));
             let us = g("country") == "US" && US_EXCHANGES.contains(&exchange.as_str());
-            if us && matches!(g("type").as_str(), "stock" | "fund" | "dr") {
+            if (us || exchange == "ASX") && matches!(g("type").as_str(), "stock" | "fund" | "dr") {
                 out.push(SymbolHit { ticker: format!("{exchange}:{}", g("symbol")), symbol: g("symbol"), name: g("description"), kind: g("type") });
             }
         }
+        // US listings first: a bare "BHP" means the NYSE listing unless the user says ASX.
+        out.sort_by_key(|h| Market::of(&h.ticker) == Market::Asx);
         Ok(out)
     }
 
-    /// Turn what the user typed ("ant", "NASDAQ:ANT", "Anthropic", "berkshire") into one US listing.
+    /// Turn what the user typed ("ant", "NASDAQ:ANT", "Anthropic", "berkshire", "ASX:BHP",
+    /// "BHP.AX") into one listing.
     /// An exact ticker match wins; otherwise the top search hit for the name.
     pub async fn resolve(&self, text: &str) -> Result<SymbolHit> {
         let t = text.trim().trim_start_matches('$');
         if t.is_empty() {
             anyhow::bail!("nothing to look up");
         }
+        // "BHP.AX" is Yahoo's way of writing ASX:BHP.
+        let t_owned = if t.to_ascii_uppercase().ends_with(".AX") { crate::market::tv_ticker(t) } else { t.to_string() };
+        let t = t_owned.as_str();
         if t.contains(':') {
             let ticker = t.to_uppercase();
             let name = self.quotes(&[ticker.clone()]).await.ok().and_then(|r| r.into_iter().next()).map(|r| r.name).unwrap_or_default();
@@ -256,7 +323,7 @@ impl Scanner {
         if let Some(h) = hits.into_iter().next() {
             return Ok(h);
         }
-        anyhow::bail!("no US stock found for \"{t}\"")
+        anyhow::bail!("no US or ASX stock found for \"{t}\" (for an ASX stock type e.g. ASX:BHP or BHP.AX)")
     }
 
     /// Build the TradingView request body for a profile.
@@ -278,7 +345,7 @@ impl Scanner {
         }
 
         if custom && !p.symbols.is_empty() {
-            let names: Vec<String> = p.symbols.iter().map(|s| bare(s)).collect();
+            let names: Vec<String> = p.symbols.iter().map(|s| bare(s).trim_end_matches(".AX").to_string()).collect();
             push(&mut filters, "name", "in_range", json!(names));
             push(&mut filters, "is_primary", "equal", json!(true));
         }
@@ -352,7 +419,7 @@ impl Scanner {
         let mut body = json!({
             "columns": columns,
             "filter": filters,
-            "markets": ["america"],
+            "markets": profile_markets(p).iter().map(|m| m.tv_market()).collect::<Vec<_>>(),
             "sort": { "sortBy": tv_sort, "sortOrder": if p.sort_desc.unwrap_or(true) { "desc" } else { "asc" } },
             // Index universes are < 600 names: fetch all and post-filter locally.
             "range": [0, 1000],
@@ -373,13 +440,18 @@ impl Scanner {
         // custom symbols combined with index universes -> second query, union
         let has_index = p.universe.iter().any(|u| universe_set(u).is_some());
         let has_custom = p.universe.iter().any(|u| u.eq_ignore_ascii_case("custom"));
+        // Custom symbols alone: keep only the listings asked for (a bare "BHP" also
+        // matches ASX:BHP and other markets' namesakes).
+        if has_custom && !has_index && !p.symbols.is_empty() {
+            rows.retain(|r| matches_custom(&r.ticker, &r.symbol, &p.symbols));
+        }
         if has_index && has_custom && !p.symbols.is_empty() {
             let mut cp = p.clone();
             cp.universe = vec!["custom".into()];
             let mut req = Self::build_request(&cp);
             req.as_object_mut().unwrap().remove("symbols");
             for r in self.run(req, &p.extra_columns).await? {
-                if !rows.iter().any(|x| x.ticker == r.ticker) {
+                if matches_custom(&r.ticker, &r.symbol, &p.symbols) && !rows.iter().any(|x| x.ticker == r.ticker) {
                     rows.push(r);
                 }
             }
@@ -428,6 +500,8 @@ impl Scanner {
         if symbols.is_empty() {
             return Ok(vec![]);
         }
+        // "BHP.AX" (Yahoo style) is ASX:BHP.
+        let symbols: Vec<String> = symbols.iter().map(|s| if Market::of(s) == Market::Asx { crate::market::tv_ticker(s) } else { s.clone() }).collect();
         let tickers: Vec<&String> = symbols.iter().filter(|s| s.contains(':')).collect();
         let bares: Vec<String> = symbols.iter().filter(|s| !s.contains(':')).cloned().collect();
         let mut out = Vec::new();
@@ -502,5 +576,33 @@ pub fn analyst_label(mark: f64) -> &'static str {
         m if m < 3.0 => "Hold",
         m if m < 4.0 => "Sell",
         _ => "Strong Sell",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_symbols_pick_the_right_listing() {
+        let want = vec!["BHP".to_string(), "ASX:CBA".to_string(), "XRO.AX".to_string()];
+        assert!(matches_custom("NYSE:BHP", "BHP", &want));
+        assert!(!matches_custom("ASX:BHP", "BHP", &want));
+        assert!(matches_custom("ASX:CBA", "CBA", &want));
+        assert!(matches_custom("ASX:XRO", "XRO", &want));
+        assert!(!matches_custom("NASDAQ:XRO", "XRO", &want));
+    }
+
+    #[test]
+    fn profile_markets_follow_universe_and_symbols() {
+        let p = Profile { universe: vec!["asx200".into()], ..Default::default() };
+        assert_eq!(profile_markets(&p), vec![Market::Asx]);
+        let p = Profile { universe: vec!["sp500".into()], ..Default::default() };
+        assert_eq!(profile_markets(&p), vec![Market::Us]);
+        let p = Profile { universe: vec!["custom".into()], symbols: vec!["NVDA".into(), "ASX:BHP".into()], ..Default::default() };
+        assert_eq!(profile_markets(&p), vec![Market::Us, Market::Asx]);
+        let p = Profile { universe: vec!["all".into()], market: Some("asx".into()), ..Default::default() };
+        assert_eq!(Scanner::build_request(&p)["markets"], serde_json::json!(["australia"]));
+        assert_eq!(universe_set("asx200"), Some("SYML:ASX;XJO"));
     }
 }

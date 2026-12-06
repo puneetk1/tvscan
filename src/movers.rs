@@ -63,9 +63,11 @@ fn days_until(ts: Option<i64>) -> Option<f64> {
 pub async fn scan(sc: &Scanner, sources: &[Source], opt: &Options) -> Result<MoversReport> {
     let profile = Profile { universe: opt.universe.clone(), limit: Some(1000), sort_by: Some("volume".into()), ..Default::default() };
     let (_, mut rows) = sc.scan(&profile).await?;
-    // My stocks may be outside the index universe: fetch them too.
-    let mine: HashSet<String> = opt.always.iter().map(|t| bare(t)).collect();
-    let missing: Vec<String> = opt.always.iter().filter(|t| !rows.iter().any(|r| r.symbol == bare(t))).cloned().collect();
+    // My stocks may be outside the index universe: fetch them too. US stocks only: this scan
+    // reads US pre-market data and US news, and an ASX code would match a US namesake.
+    let always: Vec<String> = opt.always.iter().filter(|t| crate::market::Market::of(t) == crate::market::Market::Us).cloned().collect();
+    let mine: HashSet<String> = always.iter().map(|t| bare(t)).collect();
+    let missing: Vec<String> = always.iter().filter(|t| !rows.iter().any(|r| r.symbol == bare(t))).cloned().collect();
     if !missing.is_empty() {
         rows.extend(sc.quotes(&missing).await.unwrap_or_default());
     }

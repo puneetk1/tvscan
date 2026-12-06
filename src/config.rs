@@ -49,8 +49,9 @@ impl Config {
     pub fn my_stocks(&self) -> Vec<String> {
         let mut out: Vec<String> = vec![];
         for t in self.watchlist.iter().chain(self.pool.watchlist.iter()) {
-            let b = crate::scanner::bare(t);
-            if !b.is_empty() && !out.iter().any(|o| crate::scanner::bare(o) == b) {
+            // Keyed by market too: "BHP" (NYSE) and "ASX:BHP" are different stocks.
+            let b = crate::market::qsym(t);
+            if !b.is_empty() && !out.iter().any(|o| crate::market::qsym(o) == b) {
                 out.push(t.trim().to_ascii_uppercase());
             }
         }
@@ -276,6 +277,8 @@ impl Default for ClaudeCfg {
 pub struct Profile {
     pub description: String,
     pub universe: Vec<String>,
+    /// "us" (default) or "asx": which market "all" scans. ASX universes imply "asx".
+    pub market: Option<String>,
     pub symbols: Vec<String>,
     pub min_price: Option<f64>,
     pub max_price: Option<f64>,
@@ -374,7 +377,21 @@ impl Config {
 
     fn from_file(p: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
-        toml::from_str(&text).with_context(|| format!("parsing {}", p.display()))
+        let mut cfg: Config = toml::from_str(&text).with_context(|| format!("parsing {}", p.display()))?;
+        cfg.add_builtin_market_profiles();
+        Ok(cfg)
+    }
+
+    /// Configs saved before ASX support have no ASX profiles: add the built-in ones
+    /// (never overwriting a profile of the same name).
+    fn add_builtin_market_profiles(&mut self) {
+        if let Ok(def) = toml::from_str::<Config>(EXAMPLE_CONFIG) {
+            for (k, v) in def.profiles {
+                if k.starts_with("asx_") && !self.profiles.contains_key(&k) {
+                    self.profiles.insert(k, v);
+                }
+            }
+        }
     }
 
     pub fn profile(&self, name: Option<&str>) -> Result<(String, Profile)> {

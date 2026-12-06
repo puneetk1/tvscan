@@ -426,10 +426,12 @@ impl Pool {
                 out.push((sym, why.to_string()));
             }
         };
-        if let Some(c) = chart {
+        if let Some(c) = chart.filter(|c| crate::market::Market::of(c) == crate::market::Market::Us) {
             push(c, "on your TradingView chart", &mut out);
         }
-        for w in &cfg.my_stocks() {
+        // The pool's model and news agents are built on US stocks: ASX stocks are left to the
+        // Quant Lab (which knows ASX session times) rather than mixed up with US namesakes.
+        for w in cfg.my_stocks().iter().filter(|w| crate::market::Market::of(w) == crate::market::Market::Us) {
             push(w.clone(), "in My stocks", &mut out);
         }
         let opt = crate::movers::Options { universe: cfg.daily.universe.clone(), max_results: 8, news_hours: 18, always: vec![] };

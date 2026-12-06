@@ -338,7 +338,11 @@ pub async fn run(sc: &crate::scanner::Scanner, cfg: &mut crate::config::Config, 
     let opt = crate::movers::Options { universe: cfg.daily.universe.clone(), max_results: (t.max_picks * 4).max(40), news_hours: 24, always: cfg.my_stocks() };
     let movers = crate::movers::scan(sc, &cfg.news_sources, &opt).await?;
     let auto_b: Vec<String> = t.auto.iter().map(|x| crate::scanner::bare(x)).collect();
-    let own: Vec<String> = cfg.my_stocks().into_iter().filter(|w| !auto_b.contains(&crate::scanner::bare(w))).collect();
+    let own: Vec<String> = cfg
+        .my_stocks()
+        .into_iter()
+        .filter(|w| crate::market::Market::of(w) == crate::market::Market::Us && !auto_b.contains(&crate::scanner::bare(w)))
+        .collect();
     let rep = build(&movers, &Options { max_picks: t.max_picks, per_sector: t.per_sector, session: session.into(), own });
     rep.save()?;
     if apply && t.auto_add {

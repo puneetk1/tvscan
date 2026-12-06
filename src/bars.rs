@@ -53,8 +53,11 @@ impl Timeframe {
     }
 }
 
-/// "NASDAQ:BRK.B" -> "BRK-B" (Yahoo format)
+/// "NASDAQ:BRK.B" -> "BRK-B", "ASX:BHP" / "BHP.AX" -> "BHP.AX" (Yahoo format)
 pub fn yahoo_symbol(s: &str) -> String {
+    if crate::market::Market::of(s) == crate::market::Market::Asx {
+        return crate::market::qsym(s);
+    }
     let b = s.rsplit(':').next().unwrap_or(s).trim().to_ascii_uppercase();
     b.replace('.', "-")
 }

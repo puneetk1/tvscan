@@ -231,17 +231,20 @@ impl Ibkr {
         Ok(v["accounts"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect())
     }
 
-    /// US stock contract id for a ticker.
+    /// Stock contract id for a ticker: the US listing, or the ASX listing for "ASX:BHP" / "BHP.AX".
     pub async fn conid(&self, symbol: &str) -> Result<i64> {
-        let sym = crate::scanner::bare(symbol);
+        let asx = crate::market::Market::of(symbol) == crate::market::Market::Asx;
+        let sym = crate::scanner::bare(symbol).trim_end_matches(".AX").to_string();
         let v = self.get(&format!("/iserver/secdef/search?symbol={sym}&secType=STK")).await?;
         let list = v.as_array().cloned().unwrap_or_default();
         let us = ["NASDAQ", "NYSE", "ARCA", "AMEX", "BATS"];
-        let pick = list
-            .iter()
-            .find(|c| c["symbol"].as_str() == Some(&sym) && us.iter().any(|e| c["description"].as_str().unwrap_or("").contains(e)))
-            .or_else(|| list.first())
-            .context("symbol not found at IBKR")?;
+        let on = |c: &Value, exs: &[&str]| c["symbol"].as_str() == Some(sym.as_str()) && exs.iter().any(|e| c["description"].as_str().unwrap_or("").contains(e));
+        // ASX stocks must resolve to the ASX listing; no fallback to another market.
+        let pick = if asx {
+            list.iter().find(|c| on(c, &["ASX"])).context("ASX listing not found at IBKR")?
+        } else {
+            list.iter().find(|c| on(c, &us)).or_else(|| list.first()).context("symbol not found at IBKR")?
+        };
         pick["conid"]
             .as_i64()
             .or_else(|| pick["conid"].as_str().and_then(|s| s.parse().ok()))

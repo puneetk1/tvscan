@@ -62,6 +62,8 @@ pub fn tickers_in(text: &str, known: &HashSet<String>) -> Vec<String> {
 /// Fetch an RSS/Atom feed and convert it to headlines.
 pub async fn fetch_feed(http: &reqwest::Client, src: &Source, symbol: Option<&str>, known: &HashSet<String>) -> Result<Vec<NewsItem>> {
     let url = match symbol {
+        // Yahoo-style code: "BHP.AX" for ASX stocks, so a US namesake's feed is never used.
+        Some(s) if crate::market::Market::of(s) == crate::market::Market::Asx => src.url.replace("{symbol}", &crate::market::qsym(s)),
         Some(s) => src.url.replace("{symbol}", &crate::scanner::bare(s)),
         None if src.url.contains("{symbol}") => return Ok(vec![]),
         None => src.url.clone(),

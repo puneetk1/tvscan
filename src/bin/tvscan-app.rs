@@ -530,6 +530,8 @@ struct App {
     /// Quant Lab: stock whose details are open, and which view (plans / memory).
     quant_open: Option<String>,
     quant_memory_view: bool,
+    /// Which market's playbook the memory view shows.
+    quant_mem_market: tvscan::market::Market,
     plans_kick: Arc<tokio::sync::Notify>,
     /// Which type-ahead box has its list open, the highlighted row, and whether the pointer is over the list.
     live: Lc,
@@ -610,6 +612,7 @@ impl App {
             pending_open: None,
             quant_open: None,
             quant_memory_view: false,
+            quant_mem_market: tvscan::market::Market::Us,
             plans_kick: Arc::new(tokio::sync::Notify::new()),
         };
         app.start_background(ctx);
@@ -1344,7 +1347,7 @@ async fn refresh_plans(sc: &Scanner, s: &S, cfg: &Arc<Mutex<Config>>, ctx: &egui
         (want, earnings, have, due)
     };
     // My stocks: resolve exchange + earnings date once per refresh.
-    if !mine.is_empty() && (full_due || mine.iter().any(|m| !have.contains(&tvscan::scanner::bare(m)))) {
+    if !mine.is_empty() && (full_due || mine.iter().any(|m| !have.contains(&tvscan::market::qsym(m)))) {
         for r in sc.quotes(&mine).await.unwrap_or_default() {
             if let Some(e) = r.earnings_ts {
                 earnings.insert(r.symbol.clone(), e);
@@ -1352,15 +1355,15 @@ async fn refresh_plans(sc: &Scanner, s: &S, cfg: &Arc<Mutex<Config>>, ctx: &egui
             want.insert(0, r.ticker.clone());
         }
         for m in &mine {
-            if !want.iter().any(|w| tvscan::scanner::bare(w) == tvscan::scanner::bare(m)) {
+            if !want.iter().any(|w| tvscan::market::qsym(w) == tvscan::market::qsym(m)) {
                 want.insert(0, m.clone());
             }
         }
     }
     let mut seen = HashSet::new();
-    want.retain(|w| seen.insert(tvscan::scanner::bare(w)));
+    want.retain(|w| seen.insert(tvscan::market::qsym(w)));
     want.truncate(90);
-    let todo: Vec<String> = if full_due { want.clone() } else { want.iter().filter(|w| !have.contains(&tvscan::scanner::bare(w))).cloned().collect() };
+    let todo: Vec<String> = if full_due { want.clone() } else { want.iter().filter(|w| !have.contains(&tvscan::market::qsym(w))).cloned().collect() };
     if todo.is_empty() {
         return;
     }
@@ -2021,12 +2024,12 @@ impl App {
         if let Some((found, missing)) = added {
             let mut l = self.cfg().watchlist;
             for t in &found {
-                if !l.iter().any(|x| tvscan::scanner::bare(x) == tvscan::scanner::bare(t)) {
+                if !l.iter().any(|x| tvscan::market::qsym(x) == tvscan::market::qsym(t)) {
                     l.push(t.clone());
                 }
             }
             if !missing.is_empty() {
-                err(&self.s, ctx, format!("No US stock found for: {}", missing.join(", ")));
+                err(&self.s, ctx, format!("No US or ASX stock found for: {} (ASX stocks: type ASX:BHP or BHP.AX)", missing.join(", ")));
             }
             if !found.is_empty() {
                 self.set_watchlist(l, ctx);
@@ -2047,7 +2050,8 @@ impl App {
                     ui.label(RichText::new("none yet").weak());
                 }
                 for t in &list {
-                    let b = tvscan::scanner::bare(t);
+                    // "BHP.AX" for ASX stocks: never matched against a US namesake's targets or plans.
+                    let b = tvscan::market::qsym(t);
                     // Start a new row rather than squeezing a chip into the space left.
                     if ui.available_size_before_wrap().x < 270.0 {
                         ui.end_row();
@@ -2085,7 +2089,7 @@ impl App {
                         }
                     });
                 }
-                let resp = ui.add(egui::TextEdit::singleline(&mut self.stock_input).desired_width(200.0).hint_text("🔍 add: AAPL, Anthropic, shop"));
+                let resp = ui.add(egui::TextEdit::singleline(&mut self.stock_input).desired_width(200.0).hint_text("🔍 add: AAPL, Anthropic, ASX:BHP"));
                 let typed = self.stock_input.clone();
                 if let Some(h) = self.suggestions(ui, ctx, "mystocks", &typed, &resp) {
                     // Replace the entry being typed with the picked ticker, then add.
@@ -2349,7 +2353,9 @@ impl App {
             let g = lock(&self.s);
             (g.quant.clone(), g.busy.quant)
         };
-        let mem = quant::Memory::load();
+        use tvscan::market::{qsym, tv_ticker, Market};
+        let mem = quant::Memory::load_for(self.quant_mem_market);
+        let has_asx = c.my_stocks().iter().any(|t| Market::of(t) == Market::Asx);
         ui.horizontal_wrapped(|ui| {
             ui.heading("Quant Lab");
             if ui.add_enabled(!busy, egui::Button::new("⟳ Run research now")).clicked() {
@@ -2359,10 +2365,20 @@ impl App {
                 ui.spinner();
                 ui.label(RichText::new("six agents are testing strategies on 60 days of 5-minute bars…").weak());
             }
-            badge(ui, &format!("Playbook v{}", mem.version), VIOLET);
+            for mk in Market::ALL {
+                if mk == Market::Us || has_asx {
+                    let v = if mk == self.quant_mem_market { mem.version } else { quant::Memory::load_for(mk).version };
+                    badge(ui, &format!("{} playbook v{v}", mk.name()), VIOLET);
+                }
+            }
             ui.label(
                 RichText::new(if c.quant.auto_run {
-                    format!("Runs on weekdays at {} and {} New York time, after Today's targets", c.targets.premarket_et, c.targets.after_close_et)
+                    format!(
+                        "Runs on weekdays at {} and {} New York time, after Today's targets{}",
+                        c.targets.premarket_et,
+                        c.targets.after_close_et,
+                        if has_asx { " (both before the 10:00 Sydney open, so ASX stocks get plans for their next session)" } else { "" }
+                    )
                 } else {
                     "Automatic runs are off (Settings)".into()
                 })
@@ -2373,13 +2389,14 @@ impl App {
             RichText::new(
                 "Six research agents each test one published intraday strategy on every selected stock: opening-range breakout on stocks in play, \
                  noise-boundary momentum, VWAP trend, gap and go / gap fade, the last half-hour, and RSI(2) mean reversion. The lead agent picks what has \
-                 worked on that stock and turns it into today's entry, stop, target and exit time. The agents remember what they learn and update the playbook.",
+                 worked on that stock and turns it into today's entry, stop, target and exit time. The agents remember what they learn and update the playbook. \
+                 US and ASX stocks (add them as ASX:BHP or BHP.AX) are researched on their own session times, and each market keeps its own playbook.",
             )
             .weak(),
         );
         // Stock selection.
-        let mine: Vec<String> = c.my_stocks().iter().map(|t| tvscan::scanner::bare(t)).collect();
-        let sel: HashSet<String> = c.quant.selected.iter().map(|t| tvscan::scanner::bare(t)).collect();
+        let mine: Vec<String> = c.my_stocks().iter().map(|t| qsym(t)).collect();
+        let sel: HashSet<String> = c.quant.selected.iter().map(|t| qsym(t)).collect();
         let mut new_sel: Option<Vec<String>> = None;
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Stocks:").strong());
@@ -2414,6 +2431,14 @@ impl App {
             }
             if ui.selectable_label(self.quant_memory_view, RichText::new("Agents' memory & learning").strong()).clicked() {
                 self.quant_memory_view = true;
+            }
+            if self.quant_memory_view {
+                ui.separator();
+                for mk in Market::ALL {
+                    if ui.selectable_label(self.quant_mem_market == mk, format!("{} playbook", mk.name())).clicked() {
+                        self.quant_mem_market = mk;
+                    }
+                }
             }
         });
         ui.separator();
@@ -2454,13 +2479,16 @@ impl App {
                         if ui.link(RichText::new(&a.symbol).strong().size(16.0)).on_hover_text("Show what each agent found").clicked() {
                             act = Some(Act::Toggle(a.symbol.clone()));
                         }
+                        if a.market != Market::Us {
+                            badge(ui, a.market.name(), BLUE);
+                        }
                         badge(ui, a.verdict.label(), verdict_color(a.verdict));
                         if a.verdict != Verdict::NoTrade {
                             ui.label(RichText::new(format!("confidence {}%", a.confidence)).strong())
                                 .on_hover_text("How sure the backtest is: number of trades, consistency (t-statistic) and the last 20 sessions");
                         }
                         if a.price > 0.0 {
-                            ui.label(px(a.price));
+                            ui.label(format!("{}{}", a.market.currency(), quant::fmt_px(a.price)));
                             ui.label(RichText::new(format!("ATR {:.2} · {} sessions tested", a.atr, a.days)).weak());
                         }
                         if let Some(b) = a.best {
@@ -2483,13 +2511,13 @@ impl App {
                     if a.plan.entry.is_some() || a.plan.stop.is_some() {
                         ui.horizontal_wrapped(|ui| {
                             if let Some(e) = a.plan.entry {
-                                ui.label(RichText::new(format!("Entry {e:.2}")).strong());
+                                ui.label(RichText::new(format!("Entry {}", quant::fmt_px(e))).strong());
                             }
                             if let Some(st) = a.plan.stop {
-                                ui.label(RichText::new(format!("Stop {st:.2}")).color(RED).strong());
+                                ui.label(RichText::new(format!("Stop {}", quant::fmt_px(st))).color(RED).strong());
                             }
                             if let Some(t) = a.plan.target {
-                                ui.label(RichText::new(format!("Target {t:.2}")).color(GREEN).strong());
+                                ui.label(RichText::new(format!("Target {}", quant::fmt_px(t))).color(GREEN).strong());
                             }
                             ui.label(RichText::new(format!("Exit: {}", a.plan.exit)).weak());
                         });
@@ -2505,10 +2533,13 @@ impl App {
                             act = Some(Act::Toggle(a.symbol.clone()));
                         }
                         if ui.small_button("🔎 Analyze").clicked() {
-                            act = Some(Act::Open(a.symbol.clone()));
+                            act = Some(Act::Open(tv_ticker(&a.symbol)));
                         }
                         if ui.small_button("📈 Live chart").clicked() {
-                            act = Some(Act::Live(a.symbol.clone()));
+                            act = Some(Act::Live(tv_ticker(&a.symbol)));
+                        }
+                        if a.market != Market::Us && !a.for_day.is_empty() {
+                            ui.label(RichText::new(format!("plan for {} ({} time)", a.for_day, a.market.tz_label())).weak().small());
                         }
                     });
                     if open.as_deref() == Some(a.symbol.as_str()) {
@@ -2593,7 +2624,7 @@ impl App {
     fn ui_quant_memory(&mut self, ui: &mut egui::Ui, mem: &quant::Memory) {
         egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("Playbook v{}", mem.version)).strong().size(15.0));
+                ui.label(RichText::new(format!("{} playbook v{}", mem.market.name(), mem.version)).strong().size(15.0));
                 ui.label(RichText::new(format!("updated {}", if mem.updated.is_empty() { "never" } else { &mem.updated })).weak());
                 let ev: usize = mem.evidence.values().map(|e| e.n).sum();
                 ui.label(RichText::new(format!("· {ev} backtested trades on {} stocks · {} plans checked afterwards", mem.seen.len(), mem.calls.iter().filter(|c| c.done).count())).weak());
@@ -2615,7 +2646,7 @@ impl App {
                         let w = mem.weight(s);
                         badge(ui, &format!("weight {w:.2}"), if w > 1.05 { GREEN } else if w < 0.95 { RED } else { NEUTRAL });
                     });
-                    ui.label(RichText::new(format!("Active setting: {}", mem.active_variant(s).describe(s))).small());
+                    ui.label(RichText::new(format!("Active setting: {}", mem.active_variant(s).describe_in(s, mem.market))).small());
                     match mem.lessons.get(s.key()) {
                         Some(ls) if !ls.is_empty() => {
                             for l in ls {
@@ -2669,7 +2700,7 @@ impl App {
                     });
                 }
             });
-            ui.label(RichText::new(format!("Memory file: {}", quant::Memory::path().map(|p| p.display().to_string()).unwrap_or_default())).weak().small());
+            ui.label(RichText::new(format!("Memory file: {}", quant::Memory::path_for(mem.market).map(|p| p.display().to_string()).unwrap_or_default())).weak().small());
         });
     }
 

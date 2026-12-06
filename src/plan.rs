@@ -7,7 +7,7 @@
 //! dashboard, movers, analysis, chart agent, news and the agent pool.
 
 use crate::bars::{self, Timeframe};
-use crate::scanner::{bare, Scanner};
+use crate::scanner::Scanner;
 use crate::signals::{self, Action, Params, Signal};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -268,10 +268,10 @@ pub async fn for_tickers(sc: &Scanner, tickers: &[String], earnings: &HashMap<St
     let mut set = tokio::task::JoinSet::new();
     let mut seen = std::collections::HashSet::new();
     for t in tickers {
-        if !seen.insert(bare(t)) {
+        if !seen.insert(crate::market::qsym(t)) {
             continue;
         }
-        let (http, t, sem, e) = (sc.http().clone(), t.clone(), sem.clone(), earnings.get(&bare(t)).copied());
+        let (http, t, sem, e) = (sc.http().clone(), t.clone(), sem.clone(), earnings.get(&crate::market::qsym(t)).copied());
         set.spawn(async move {
             let _p = sem.acquire_owned().await;
             let r = bars::fetch(&http, &t, Timeframe::Daily).await.and_then(|b| {
@@ -279,7 +279,7 @@ pub async fn for_tickers(sc: &Scanner, tickers: &[String], earnings: &HashMap<St
                     anyhow::bail!("not enough price history");
                 }
                 let p = Params::default();
-                let (sig, _) = signals::analyze(&bare(&t), Timeframe::Daily, &b, e, &p);
+                let (sig, _) = signals::analyze(&crate::market::qsym(&t), Timeframe::Daily, &b, e, &p);
                 Ok(from_signal(&sig, e, &p))
             });
             (t, r)
@@ -289,7 +289,7 @@ pub async fn for_tickers(sc: &Scanner, tickers: &[String], earnings: &HashMap<St
     while let Some(Ok((t, r))) = set.join_next().await {
         match r {
             Ok(p) => ok.push(p),
-            Err(e) => bad.push((bare(&t), format!("{e:#}"))),
+            Err(e) => bad.push((crate::market::qsym(&t), format!("{e:#}"))),
         }
     }
     ok.sort_by(|a, b| a.stance.rank().cmp(&b.stance.rank()).then(b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal)));

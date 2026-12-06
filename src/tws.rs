@@ -213,7 +213,12 @@ impl Tws {
     /// Only called after the user reviewed and confirmed the ticket in the app.
     pub async fn place(&self, account: &str, t: &Ticket) -> Result<Outcome> {
         t.validate()?;
-        let contract = Contract::stock(crate::scanner::bare(&t.symbol).as_str()).build();
+        // ASX stocks trade on the ASX in AUD: never let IBKR route them to a US namesake (SMART/USD).
+        let sym = crate::scanner::bare(&t.symbol).trim_end_matches(".AX").to_string();
+        let contract = match crate::market::Market::of(&t.symbol) {
+            crate::market::Market::Asx => Contract::stock(sym.as_str()).on_exchange("ASX").primary("ASX").in_currency("AUD").build(),
+            crate::market::Market::Us => Contract::stock(sym.as_str()).build(),
+        };
         let (side, exit) = if t.side == Side::Buy { (Action::Buy, Action::Sell) } else { (Action::Sell, Action::Buy) };
         let tif = if t.tif == "GTC" { TimeInForce::GoodTillCanceled } else { TimeInForce::Day };
         let has_children = t.stop_loss.is_some() || t.take_profit.is_some();

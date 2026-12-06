@@ -31,6 +31,7 @@ One scan of the S&P 500 + NASDAQ-100 (about 517 stocks) takes about 300 ms. The 
 5. [Breakout signals](#breakout-signals)
 6. [Today's targets: intraday BUY and SHORT signals](#todays-targets-intraday-buy-and-short-signals)
 6. [Quant Lab: tested intraday plans from research agents](#quant-lab-tested-intraday-plans-from-research-agents)
+6. [ASX stocks (Australia)](#asx-stocks-australia)
 6. [Today's movers and investor mood](#todays-movers-and-investor-mood)
 7. [News sources](#news-sources)
 8. [AI analysis: Claude, OpenAI, Gemini or a local model](#ai-analysis-claude-openai-gemini-or-a-local-model)
@@ -369,6 +370,26 @@ Each agent writes down what it observed: win rate, average R, profit factor, the
 **When it runs.** On weekdays right after Today's targets (08:30 and 16:20 New York time by default), so the day's picks are included; once at startup if a run was missed; and whenever you press **Run research now**. Turn it off or change how many stocks it studies under **Settings → Quant Lab** or `[quant]` in the config.
 
 R means multiples of the risk per share (entry to stop), after costs. Sixty days of delayed data is a small sample, and backtests flatter what live trading gets. This is research to help you decide, not investment advice: check the chart, size small, and place every trade yourself.
+
+## ASX stocks (Australia)
+
+tvscan scans and researches ASX stocks as well as US ones.
+
+- **Write ASX stocks as `ASX:BHP` or `BHP.AX`.** A bare `BHP` means the US listing (here the NYSE ADR). ASX stocks are kept apart from US stocks everywhere: they are never looked up on NASDAQ or NYSE, so no agent uses a US namesake's prices, news or analyst data.
+- **Scan profiles:** `asx_intraday` (stocks in play today), `asx_most_active`, `asx_movers` and `asx_gappers`, on the ASX 200 (`asx200`) or ASX 300 (`asx300`). Any profile can scan the ASX with `market = "asx"` or an ASX universe. Configs saved before this version get these profiles added automatically.
+- **Quant Lab:** ASX stocks in My stocks are researched on ASX session times (10:00–16:00 Sydney, 72 five-minute bars; the 16:10 closing-auction bar is left out). Plans quote Sydney times and ASX price steps (half a cent under $2), and use a higher cost per side (0.05%). The ASX keeps its **own playbook** (`~/.config/tvscan/quant_memory_asx.json`), so what the agents learn on one market never changes the other.
+- **Trade plans, Analyze and news** work with ASX codes (Yahoo `.AX` prices, TradingView ASX news).
+- **Orders:** Interactive Brokers orders for ASX stocks go to the ASX in AUD, never to a US listing with the same code. Alpaca trades US stocks only and refuses ASX tickets.
+- **US-only features** (Today's targets, movers, the agent pool's model, TipRanks) skip ASX stocks.
+
+```bash
+tvscan scan -p asx_intraday
+tvscan quant ASX:BHP ASX:RMS SMI.AX
+tvscan quant --memory --market asx
+tvscan stocks add ASX:CBA
+```
+
+TradingView's ASX data is about 20 minutes delayed. The automatic Quant Lab runs at 08:30 and 16:20 New York time both fall before the 10:00 Sydney open, so ASX stocks get plans for their next session; press **Run research now** during the ASX session for live ARMED / TRIGGERED plans.
 
 ## Today's movers and investor mood
 

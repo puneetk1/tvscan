@@ -118,13 +118,20 @@ impl Client {
     }
 
     pub async fn assets(&self, tickers: &[String]) -> Result<Vec<Asset>> {
-        let list: Vec<String> = tickers.iter().map(|t| crate::scanner::bare(t)).collect();
+        // TipRanks covers US listings: never ask it about an ASX code (it would answer for a US namesake).
+        let list: Vec<String> = tickers.iter().filter(|t| crate::market::Market::of(t) == crate::market::Market::Us).map(|t| crate::scanner::bare(t)).collect();
+        if list.is_empty() {
+            anyhow::bail!("TipRanks covers US stocks only");
+        }
         let v = self.call("get_assets_data", json!({ "tickers": list.join(",") })).await?;
         let arr = v["assetsData"].as_array().cloned().or_else(|| v.as_array().cloned()).unwrap_or_default();
         Ok(arr.iter().map(Asset::from_json).collect())
     }
 
     pub async fn earnings(&self, ticker: &str) -> Result<Earnings> {
+        if crate::market::Market::of(ticker) != crate::market::Market::Us {
+            anyhow::bail!("TipRanks covers US stocks only");
+        }
         let v = self.call("get_earnings_history", json!({ "ticker": crate::scanner::bare(ticker), "quarters": 8 })).await?;
         Ok(Earnings::from_json(&v))
     }

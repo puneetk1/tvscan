@@ -9,6 +9,7 @@ pub mod display;
 pub mod feeds;
 pub mod ibkr;
 pub mod indicators;
+pub mod market;
 pub mod ml;
 pub mod movers;
 pub mod research;

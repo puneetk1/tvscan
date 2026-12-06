@@ -64,8 +64,9 @@ Give me a concise, actionable read: trend, key levels, catalysts, and what would
 # ─────────────────────────────────────────────────────────────────────────────
 # Scan profiles. Every field is optional. Run one with:  tvscan scan -p <name>
 #
-#   universe          ["sp500", "ndx100", "dow30", "all", "custom"]  (union of the lists)
-#   symbols           tickers used when universe contains "custom", e.g. ["AAPL", "NVDA"]
+#   universe          ["sp500", "ndx100", "dow30", "asx200", "asx300", "all", "custom"]  (union of the lists)
+#   market            "us" (default) or "asx": the market "all" means; ASX universes imply "asx"
+#   symbols           tickers used when universe contains "custom", e.g. ["AAPL", "NVDA", "ASX:BHP"]
 #   min_price / max_price
 #   min_volume        today's volume
 #   min_avg_volume    10-day average volume
@@ -147,6 +148,42 @@ earnings_within_days = 7
 sort_by              = "earnings"
 sort_desc            = false
 limit                = 40
+
+# ── ASX (Sydney, 10:00–16:00; TradingView data for the ASX is delayed ~20 minutes) ──
+
+[profiles.asx_intraday]
+description        = "ASX stocks in play today: liquid, moving, unusual volume"
+universe           = ["asx300"]
+min_price          = 0.5
+min_avg_volume     = 300_000
+min_abs_change_pct = 1.5
+sort_by            = "rel_volume"
+limit              = 25
+extra_columns      = ["ATR", "Value.Traded"]
+
+[profiles.asx_most_active]
+description    = "Most traded ASX 200 names (by dollar value)"
+universe       = ["asx200"]
+sort_by        = "Value.Traded"
+limit          = 25
+extra_columns  = ["Value.Traded"]
+
+[profiles.asx_movers]
+description        = "Biggest ASX 300 % movers (up or down)"
+universe           = ["asx300"]
+min_price          = 0.5
+min_abs_change_pct = 3
+sort_by            = "abs_change"
+limit              = 25
+
+[profiles.asx_gappers]
+description    = "ASX 300 stocks gapping 2%+ either way"
+universe       = ["asx300"]
+min_price      = 0.5
+min_abs_change_pct = 1
+extra_filters  = [{ left = "gap", operation = "not_in_range", right = [-2, 2] }]
+sort_by        = "gap"
+limit          = 20
 
 [profiles.my_watchlist]
 description = "My own tickers"

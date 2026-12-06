@@ -154,11 +154,11 @@ pub async fn analysts(http: &reqwest::Client, tickers: &[String]) -> Result<Vec<
     let body = json!({
         "columns": ["recommendation_mark", "recommendation_buy", "recommendation_hold", "recommendation_sell",
                     "price_target_average", "price_target_high", "price_target_low", "close"],
-        "symbols": { "tickers": tickers },
+        "symbols": { "tickers": tickers.iter().map(|t| crate::market::tv_ticker(t)).collect::<Vec<_>>() },
         "range": [0, 600]
     });
     let v: Value = http
-        .post("https://scanner.tradingview.com/america/scan")
+        .post("https://scanner.tradingview.com/global/scan")
         .header("Origin", "https://www.tradingview.com")
         .json(&body)
         .send()
