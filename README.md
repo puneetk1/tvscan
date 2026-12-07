@@ -796,6 +796,10 @@ tvscan watch -p movers --export movers-log.json      # JSON Lines, one refresh p
 
 ---
 
+### Ask AI on every tab
+
+Press **Ask AI** at the top right to open a chat panel beside any tab. Each question carries a snapshot of the tab you are on (the scan, Quant Lab plans, positions and orders, alerts, the auto-trader's state and backtests, and so on) and a summary of your setup: My stocks, broker and mode, algo-trading settings, alerts, Quant Lab and AI settings. Ask things like "why hasn't the algo traded today?" or "which of these plans is strongest?". Follow-ups remember the last few answers. API keys, account numbers and TipRanks data are never sent. If no Claude key is saved, the panel says so and links to Settings.
+
 ## Troubleshooting
 
 | Problem | Fix |
@@ -822,7 +826,7 @@ scripts/package-windows.ps1  builds the Windows .zip and installer (packaging/wi
 src/
   bin/tvscan-app.rs  desktop app (egui): tabs, background agent, daily scheduler, brokers
   bin/tvscan-chart.rs live TradingView chart window (WebView helper)
-  app_ui/      desktop app tabs: Alerts, Algo Trading
+  app_ui/      desktop app tabs: Alerts, Algo Trading, the Ask AI panel
   main.rs      CLI, watch loop, alerts, export
   bars.rs      Yahoo price history (1D / 1H / 15m / 5m)
   indicators.rs EMA, RSI, MACD, ATR, ADX, CHOP, Bollinger, pivots

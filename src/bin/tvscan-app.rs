@@ -48,6 +48,8 @@ const NEUTRAL: Color32 = Color32::from_rgb(140, 150, 168); // flat / no signal
 mod alerts_ui;
 #[path = "../app_ui/algo.rs"]
 mod algo_ui;
+#[path = "../app_ui/assist.rs"]
+mod assist_ui;
 
 // ───────────────────────────── theme ─────────────────────────────
 
@@ -584,6 +586,8 @@ struct App {
     algo_syms_input: String,
     live_word: String,
     algo_kick: Arc<tokio::sync::Notify>,
+    /// "Ask AI" side panel shown on every tab.
+    assist: assist_ui::Assist,
 }
 
 impl App {
@@ -659,6 +663,7 @@ impl App {
             algo_syms_input: String::new(),
             live_word: String::new(),
             algo_kick: Arc::new(tokio::sync::Notify::new()),
+            assist: Default::default(),
         };
         app.start_background(ctx);
         app
@@ -1938,57 +1943,59 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("tvscan").strong().size(20.0).color(AMBER));
                 ui.add_space(6.0);
-                for (t, name) in [
-                    (Tab::Dashboard, "Dashboard"),
-                    (Tab::Targets, "Today's Targets"),
-                    (Tab::Quant, "Quant Lab"),
-                    (Tab::Movers, "Today's Movers"),
-                    (Tab::Ideas, "Stock Ideas"),
-                    (Tab::Analyze, "Analyze"),
-                    (Tab::News, "News"),
-                    (Tab::Agent, "AI Agent"),
-                    (Tab::Pool, "Agent Pool"),
-                    (Tab::Learning, "Learning"),
-                    (Tab::Trade, "Trade"),
-                    (Tab::Alerts, "Alerts"),
-                    (Tab::Algo, "Algo Trading"),
-                    (Tab::Settings, "Settings"),
-                ] {
-                    let on = self.tab == t;
-                    let name = match t {
-                        Tab::Alerts => {
-                            let n = lock(&self.s).alerts.unseen();
-                            if n > 0 { format!("Alerts ({n})") } else { name.to_string() }
-                        }
-                        Tab::Algo if self.cfg().algo.armed => "Algo Trading ●".to_string(),
-                        _ => name.to_string(),
-                    };
-                    let txt = if on { RichText::new(name).strong().color(Color32::WHITE) } else { RichText::new(name) };
-                    if ui.selectable_label(on, txt).clicked() {
-                        self.tab = t;
-                    }
-                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let light = self.edit.general.theme == "light";
-                    if ui.button(if light { "🌙 Dark" } else { "☀ Light" }).on_hover_text("Switch colour theme").clicked() {
-                        let t = if light { "dark" } else { "light" };
-                        self.edit.general.theme = t.into();
-                        self.cfg.lock().unwrap().general.theme = t.into();
-                        apply_theme(ctx, t);
-                        let _ = self.cfg().save_user();
+                    {
+                        let on = self.assist.open;
+                        let t = if on { RichText::new("Ask AI").strong().color(Color32::WHITE) } else { RichText::new("Ask AI").color(AMBER) };
+                        if ui.selectable_label(on, t).on_hover_text("Ask Claude about this tab and your setup").clicked() {
+                            self.assist.open = !on;
+                        }
+                        let light = self.edit.general.theme == "light";
+                        if ui.button(if light { "🌙 Dark" } else { "☀ Light" }).on_hover_text("Switch colour theme").clicked() {
+                            let t = if light { "dark" } else { "light" };
+                            self.edit.general.theme = t.into();
+                            self.cfg.lock().unwrap().general.theme = t.into();
+                            apply_theme(ctx, t);
+                            let _ = self.cfg().save_user();
+                        }
+                        let g = lock(&self.s);
+                        let b = &g.busy;
+                        if b.scan || b.movers || b.research || b.ai || b.news || b.brief || b.ibkr || b.quant {
+                            ui.spinner();
+                        }
                     }
-                    ui.separator();
-                    let g = lock(&self.s);
-                    if let Some(c) = &g.chart {
-                        let sym = c.symbol.clone().unwrap_or_else(|| "?".into());
-                        ui.label(RichText::new(format!("Chart: {sym} {}", num(c.price, 2))).color(AMBER));
-                    } else {
-                        ui.label(RichText::new("No TradingView chart").weak());
-                    }
-                    let b = &g.busy;
-                    if b.scan || b.movers || b.research || b.ai || b.news || b.brief || b.ibkr || b.quant {
-                        ui.spinner();
-                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true), |ui| {
+                        for (t, name) in [
+                            (Tab::Dashboard, "Dashboard"),
+                            (Tab::Targets, "Today's Targets"),
+                            (Tab::Quant, "Quant Lab"),
+                            (Tab::Movers, "Today's Movers"),
+                            (Tab::Ideas, "Stock Ideas"),
+                            (Tab::Analyze, "Analyze"),
+                            (Tab::News, "News"),
+                            (Tab::Agent, "AI Agent"),
+                            (Tab::Pool, "Agent Pool"),
+                            (Tab::Learning, "Learning"),
+                            (Tab::Trade, "Trade"),
+                            (Tab::Alerts, "Alerts"),
+                            (Tab::Algo, "Algo Trading"),
+                            (Tab::Settings, "Settings"),
+                        ] {
+                            let on = self.tab == t;
+                            let name = match t {
+                                Tab::Alerts => {
+                                    let n = lock(&self.s).alerts.unseen();
+                                    if n > 0 { format!("Alerts ({n})") } else { name.to_string() }
+                                }
+                                Tab::Algo if self.cfg().algo.armed => "Algo Trading ●".to_string(),
+                                _ => name.to_string(),
+                            };
+                            let txt = if on { RichText::new(name).strong().color(Color32::WHITE) } else { RichText::new(name) };
+                            if ui.selectable_label(on, txt).clicked() {
+                                self.tab = t;
+                            }
+                        }
+                    });
                 });
             });
             ui.add_space(4.0);
@@ -1997,6 +2004,11 @@ impl eframe::App for App {
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             let g = lock(&self.s);
             ui.horizontal(|ui| {
+                if let Some(c) = &g.chart {
+                    let sym = c.symbol.clone().unwrap_or_else(|| "?".into());
+                    ui.label(RichText::new(format!("Chart: {sym} {}", num(c.price, 2))).color(AMBER).small());
+                    ui.separator();
+                }
                 // An error stays up until data loads again (or for 2 minutes), so a past
                 // network blip doesn't look like the app is still disconnected.
                 let recovered = matches!((g.error_at, g.data_ok_at), (Some(e), Some(ok)) if ok > e);
@@ -2020,6 +2032,7 @@ impl eframe::App for App {
             });
         });
 
+        self.ui_assist(ctx);
         egui::CentralPanel::default().show(ctx, |ui| match self.tab {
             Tab::Dashboard => self.ui_dashboard(ui, ctx),
             Tab::Targets => self.ui_targets(ui, ctx),

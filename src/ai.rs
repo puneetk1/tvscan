@@ -321,6 +321,42 @@ Start your answer with exactly one line: `VERDICT: BUY`, `VERDICT: SELL`, `VERDI
 sections as short markdown: **Setup** (trend + breakout status), **Levels** (entry, stop, target, where to avoid), \
 **Catalysts**, **Investor sentiment**, **Risks / invalidation**.";
 
+const APP_SYSTEM: &str = "You are the AI assistant built into tvscan, a desktop trading research app for US and ASX stocks. \
+The user is looking at one tab of the app; you receive a JSON snapshot of that tab and of their setup (My stocks, broker, \
+algo-trading settings, alerts, Quant Lab, AI settings). Answer their question about what is on screen and about their setup: \
+explain what the numbers mean, what the app is doing and why (for example why the auto-trader did or did not trade), what to \
+check or change, and trade reads with entry, stop and target when asked. Refer to tabs and buttons by the names in the snapshot. \
+Use web search for current news when it helps, and cite it. Be concrete and brief, use short markdown. Never claim certainty: \
+this is research, not financial advice. You cannot click anything or place orders; tell the user which button or setting to use.";
+
+/// Ask the in-app assistant about a tab of the app. `history` is the earlier (question, answer)
+/// pairs of this conversation, oldest first.
+pub async fn ask_app(http: &reqwest::Client, opts: &AiOptions, tab: &str, context: &Value, history: &[(String, String)], question: &str) -> Result<AiReport> {
+    let mut user = String::new();
+    if !history.is_empty() {
+        user.push_str("Earlier in this conversation:\n");
+        for (q, a) in history.iter().rev().take(4).rev() {
+            let a: String = a.chars().take(1500).collect();
+            user.push_str(&format!("\nUser: {q}\nYou: {a}\n"));
+        }
+        user.push('\n');
+    }
+    user.push_str(&format!("The user is on the **{tab}** tab and asks: {question}\n\nSnapshot of the app:\n```json\n{}\n```", serde_json::to_string(context)?));
+    complete(http, opts, APP_SYSTEM, &user).await
+}
+
+/// Does tvscan have something to call the AI with (an API key, an `ant` login, or a local /
+/// keyless provider)? False means requests will fall back to the Claude Code CLI.
+pub fn has_credentials(opts: &AiOptions) -> bool {
+    match opts.provider().api {
+        Api::Anthropic => credential().is_some(),
+        Api::OpenAi => {
+            let p = opts.provider();
+            p.local || p.id == "custom" || api_key(p.id).is_some()
+        }
+    }
+}
+
 /// Ask Claude for a trade read on one stock.
 pub async fn analyze(
     http: &reqwest::Client,
@@ -426,7 +462,15 @@ async fn call_cli(system: &str, user: &str) -> Result<AiReport> {
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if !out.status.success() || text.is_empty() {
         let err = String::from_utf8_lossy(&out.stderr);
-        bail!("Claude CLI failed: {}{}", text, err.trim());
+        let all = format!("{text} {}", err.trim());
+        if all.to_lowercase().contains("not logged in") || all.contains("/login") {
+            bail!(
+                "No Claude API key is saved, so tvscan tried the Claude Code CLI, which is not logged in. \
+                 Add your Anthropic API key in Settings › AI (it is kept in the {}), or log in to the Claude Code CLI.",
+                crate::platform::KEY_STORE
+            );
+        }
+        bail!("Claude CLI failed: {}", all.trim());
     }
     Ok(AiReport { verdict: verdict_of(&text), text, model: "claude-code-cli".into(), ..Default::default() })
 }
