@@ -142,6 +142,9 @@ pub struct AlgoState {
     pub log: Vec<LogLine>,
     pub last_tick: String,
     pub status: String,
+    /// What the latest new bar showed, e.g. "Checked the Fri 12-04 close: 12 stocks, … no signals."
+    #[serde(default)]
+    pub last_check: String,
 }
 
 impl AlgoState {
@@ -432,6 +435,8 @@ impl Engine {
         }
         // Signals.
         let mut checked = 0;
+        // What each new bar showed, per bar ("Fri 12-04 close"): stocks, pairs checked, signals.
+        let mut checks: BTreeMap<String, (std::collections::BTreeSet<String>, usize, Vec<String>)> = BTreeMap::new();
         for sym in &syms {
             let mk = Market::of(sym);
             if !algo::in_session(mk, now, 0, 0) {
@@ -463,6 +468,14 @@ impl Engine {
                 if !fresh {
                     continue;
                 }
+                let bar_local = mk.at(bar_t);
+                let label = match info.tf {
+                    Tf::Daily => format!("{}{} close", if mk == Market::Us { "" } else { "ASX " }, bar_local.format("%a %m-%d")),
+                    Tf::Hourly => format!("{} {} hourly bar", bar_local.format("%a %H:%M"), mk.tz_label()),
+                };
+                let entry = checks.entry(label.clone()).or_default();
+                entry.0.insert(sym.clone());
+                entry.1 += 1;
                 let held = st.positions.iter().position(|p| &p.symbol == sym);
                 if let Some(k) = held {
                     if &st.positions[k].strategy != key {
@@ -472,6 +485,9 @@ impl Engine {
                     let bars_in = s.bars.iter().filter(|b| b.t > p.opened).count();
                     let pc = PosCtx { pos: if p.long { 1 } else { -1 }, bars_in, traded_today: true };
                     if algo::decide(key, &s, i, pc) == Sig::Exit {
+                        if let Some(c) = checks.get_mut(&label) {
+                            c.2.push(format!("{sym} {} EXIT", info.name));
+                        }
                         let why = format!("{} exit signal", info.name);
                         self.close(venue, st, k, &why, &mut ev).await;
                     }
@@ -484,6 +500,9 @@ impl Engine {
                     Sig::Short { stop, target } => (false, stop, target),
                     _ => continue,
                 };
+                if let Some(c) = checks.get_mut(&label) {
+                    c.2.push(format!("{sym} {} {}", info.name, if long { "LONG" } else { "SHORT" }));
+                }
                 // Entry windows: not in the first 5 minutes; intraday not in the last 45.
                 let before_close = if info.tf == Tf::Hourly { 45 } else { 0 };
                 if !algo::in_session(mk, now, 5, before_close) {
@@ -576,6 +595,17 @@ impl Engine {
                 st.positions.push(pos.clone());
                 ev.push(Event::Entry { pos, why });
             }
+        }
+        // One line per new bar: what was checked and what it found (also when nothing fired).
+        let mut last_summary = None;
+        for (label, (stocks, pairs, sigs)) in &checks {
+            let found = if sigs.is_empty() { "no signals".to_string() } else { format!("{} signal(s): {}", sigs.len(), sigs.join(", ")) };
+            let line = format!("Checked the {label}: {} stock(s), {pairs} stock/strategy pair(s), {found}.", stocks.len());
+            st.note(line.clone());
+            last_summary = Some(line);
+        }
+        if let Some(l) = last_summary {
+            st.last_check = l;
         }
         st.status = if checked == 0 {
             "Markets closed: waiting for the next session.".into()

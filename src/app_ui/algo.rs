@@ -84,6 +84,9 @@ impl App {
                     ui.label(RichText::new(format!("checked {}", st.last_tick)).weak().small());
                 }
             });
+            if !st.last_check.is_empty() {
+                ui.label(RichText::new(&st.last_check).color(BLUE));
+            }
             ui.label(
                 RichText::new(
                     "Set an amount, pick strategies (or the recommended ones after a backtest) and press Start: the algo checks your stocks every 30 seconds \
