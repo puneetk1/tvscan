@@ -36,6 +36,10 @@ pub struct Config {
     pub tipranks: crate::tipranks::TipranksCfg,
     #[serde(default)]
     pub broker: BrokerCfg,
+    #[serde(default)]
+    pub alerts: AlertsCfg,
+    #[serde(default)]
+    pub algo: AlgoCfg,
     #[serde(default = "crate::feeds::default_sources")]
     pub news_sources: Vec<crate::feeds::Source>,
     /// "My stocks": tickers you typed in yourself. Scanned on the dashboard (profile
@@ -171,6 +175,70 @@ pub struct QuantCfg {
 impl Default for QuantCfg {
     fn default() -> Self {
         Self { auto_run: true, selected: vec![], max_stocks: 20, last_slot: String::new() }
+    }
+}
+
+/// Trade alerts: which sources raise them and when they pop up as notifications.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct AlertsCfg {
+    /// Show alerts as desktop notifications (macOS Notification Centre / Windows notifications).
+    pub notify: bool,
+    pub from_quant: bool,
+    pub from_plans: bool,
+    pub from_pool: bool,
+    pub from_algo: bool,
+    /// Only alert at or above this confidence (0-100).
+    pub min_confidence: u8,
+}
+
+impl Default for AlertsCfg {
+    fn default() -> Self {
+        Self { notify: true, from_quant: true, from_plans: true, from_pool: true, from_algo: true, min_confidence: 50 }
+    }
+}
+
+/// The auto-trader on the Algo Trading tab.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct AlgoCfg {
+    /// Running: the algo trades on its own while this is on.
+    pub armed: bool,
+    /// Money the algo may use, in the account's currency.
+    pub capital: f64,
+    /// "sim" (simulated fills at live prices, no broker), "paper" (the broker's paper account)
+    /// or "live" (real money: needs allow_live).
+    pub mode: String,
+    /// Real-money trading was switched on by you on the Algo Trading tab.
+    pub allow_live: bool,
+    /// Strategy keys from the library (see `algo::STRATEGIES`).
+    pub strategies: Vec<String>,
+    /// Stocks to trade (empty = My stocks).
+    pub symbols: Vec<String>,
+    /// At most this many positions at once; each gets capital / max_positions.
+    pub max_positions: usize,
+    /// Most the algo may lose on one trade if the stop is hit, in % of capital.
+    pub risk_pct: f64,
+    /// Stop for the day (and close everything) after losing this much, in % of capital.
+    pub daily_loss_pct: f64,
+    /// Backtest period, in years (1 or 2).
+    pub years: u32,
+}
+
+impl Default for AlgoCfg {
+    fn default() -> Self {
+        Self {
+            armed: false,
+            capital: 10_000.0,
+            mode: "sim".into(),
+            allow_live: false,
+            strategies: vec![],
+            symbols: vec![],
+            max_positions: 4,
+            risk_pct: 1.0,
+            daily_loss_pct: 3.0,
+            years: 2,
+        }
     }
 }
 

@@ -11,6 +11,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tvscan::ai::{self, AiOptions, AiReport};
+use tvscan::alerts::{self, Alert, AlertBook, Idea};
+use tvscan::algo::{self, BtResult};
+use tvscan::autotrade::{self, AlgoState, Engine, Venue};
 use tvscan::bars::Timeframe;
 use tvscan::browser::{self, ChartInfo};
 use tvscan::config::{Config, MY_STOCKS};
@@ -40,6 +43,11 @@ const AMBER: Color32 = Color32::from_rgb(242, 163, 43); // caution / avoid
 const BLUE: Color32 = Color32::from_rgb(66, 153, 245); // info / upcoming
 const VIOLET: Color32 = Color32::from_rgb(167, 128, 245);
 const NEUTRAL: Color32 = Color32::from_rgb(140, 150, 168); // flat / no signal
+
+#[path = "../app_ui/alerts.rs"]
+mod alerts_ui;
+#[path = "../app_ui/algo.rs"]
+mod algo_ui;
 
 // ───────────────────────────── theme ─────────────────────────────
 
@@ -399,6 +407,15 @@ struct Busy {
     ai_test: bool,
     targets: bool,
     quant: bool,
+    idea: bool,
+    backtest: bool,
+}
+
+/// Something you asked the auto-trader to do; it runs on the trader's own loop.
+#[derive(Clone)]
+enum AlgoCmd {
+    CloseAll,
+    Close(String),
 }
 
 #[derive(Default)]
@@ -459,6 +476,18 @@ struct Shared {
     /// When the last error happened and when market data last loaded, for the status bar.
     error_at: Option<Instant>,
     data_ok_at: Option<Instant>,
+    /// Trade alerts (saved to disk) and the last trade idea you asked for.
+    alerts: AlertBook,
+    idea: Option<Arc<Idea>>,
+    idea_err: Option<String>,
+    idea_ai: Option<Result<AiReport, String>>,
+    /// Auto-trader state (saved to disk), backtest results and a pending command.
+    algo: AlgoState,
+    algo_bt: Vec<BtResult>,
+    algo_bt_note: String,
+    algo_cmd: Option<AlgoCmd>,
+    /// Broker account chosen on the Trade tab (the auto-trader uses it with IB Gateway).
+    trade_account: String,
 }
 
 type S = Arc<Mutex<Shared>>;
@@ -491,6 +520,8 @@ enum Tab {
     Pool,
     Learning,
     Trade,
+    Alerts,
+    Algo,
     Settings,
 }
 
@@ -545,6 +576,14 @@ struct App {
     sugg_open: Option<&'static str>,
     sugg_idx: usize,
     sugg_hover: bool,
+    /// Alerts tab: the stock you are asking about, and which alert cards are expanded.
+    idea_input: String,
+    alert_filter: u8,
+    /// Algo Trading tab: strategy whose backtest is charted, typed stock list, live-mode word.
+    algo_chart: Option<String>,
+    algo_syms_input: String,
+    live_word: String,
+    algo_kick: Arc<tokio::sync::Notify>,
 }
 
 impl App {
@@ -553,7 +592,7 @@ impl App {
         let has_key = ai::api_key(&cfg.ai.provider).is_some();
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(4).build().expect("tokio runtime");
         let sc = Scanner::new().expect("http client");
-        let s: S = Arc::new(Mutex::new(Shared { targets: TargetsReport::load(), quant: QuantReport::load(), ..Default::default() }));
+        let s: S = Arc::new(Mutex::new(Shared { targets: TargetsReport::load(), quant: QuantReport::load(), alerts: AlertBook::load(), algo: AlgoState::load(), ..Default::default() }));
         let profile = Arc::new(Mutex::new(cfg.general.default_profile.clone()));
         let cfg_a = Arc::new(Mutex::new(cfg.clone()));
         let skills = skills::discover(&cfg.claude);
@@ -614,6 +653,12 @@ impl App {
             quant_memory_view: false,
             quant_mem_market: tvscan::market::Market::Us,
             plans_kick: Arc::new(tokio::sync::Notify::new()),
+            idea_input: String::new(),
+            alert_filter: 0,
+            algo_chart: None,
+            algo_syms_input: String::new(),
+            live_word: String::new(),
+            algo_kick: Arc::new(tokio::sync::Notify::new()),
         };
         app.start_background(ctx);
         app
@@ -779,7 +824,9 @@ impl App {
                         let chart = lock(&s).chart.as_ref().and_then(|x| x.symbol.clone());
                         let es = p.cycle(&c, chart).await;
                         let props: Vec<String> = es.iter().filter(|e| e.proposed).map(|e| format!("{} {}", e.side, e.symbol)).collect();
-                        if !props.is_empty() && c.general.notify {
+                        if c.alerts.from_pool {
+                            push_alerts(&s, &c, es.iter().filter_map(alerts::from_pool).collect());
+                        } else if !props.is_empty() && c.general.notify {
                             notify("tvscan agent pool", &format!("Trade proposals: {}", props.join(", ")));
                         }
                         ctx.request_repaint();
@@ -803,6 +850,82 @@ impl App {
                         ctx.request_repaint();
                     }
                     tokio::time::sleep(Duration::from_secs(3600)).await;
+                }
+            });
+        }
+        // 4c. Quant Lab plans trigger during the session: re-check the stocks with a plan every
+        //     5 minutes while their market is open and alert when a BUY / SHORT plan goes live.
+        {
+            let (sc, s, cfg) = (self.sc.clone(), self.s.clone(), self.cfg.clone());
+            self.rt.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(45)).await;
+                loop {
+                    let c = cfg.lock().unwrap().clone();
+                    if c.alerts.from_quant && !lock(&s).busy.quant {
+                        let now = chrono::Utc::now().timestamp();
+                        let syms: Vec<String> = lock(&s)
+                            .quant
+                            .as_ref()
+                            .map(|r| r.stocks.iter().filter(|a| a.verdict != Verdict::NoTrade && algo::in_session(a.market, now, 5, 20)).map(|a| a.symbol.clone()).take(15).collect())
+                            .unwrap_or_default();
+                        for sym in syms {
+                            if let Ok(adv) = quant::study_one(sc.http(), &sym).await {
+                                if let Some(a) = alerts::from_quant(&adv) {
+                                    push_alerts(&s, &c, vec![a]);
+                                }
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_secs(300)).await;
+                }
+            });
+        }
+        // 7. Auto-trader: a pass every 30 seconds while it is running (and on Start / Stop / Close).
+        {
+            let (sc, s, cfg, ctx, kick) = (self.sc.clone(), self.s.clone(), self.cfg.clone(), ctx.clone(), self.algo_kick.clone());
+            self.rt.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                let mut engine = Engine::default();
+                loop {
+                    let c = cfg.lock().unwrap().clone();
+                    let cmd = lock(&s).algo_cmd.take();
+                    if c.algo.armed || cmd.is_some() {
+                        let venue = algo_venue(&c, &s, sc.http());
+                        let mut st = lock(&s).algo.clone();
+                        let mut evs = vec![];
+                        match (&venue, cmd) {
+                            (Ok(v), Some(AlgoCmd::CloseAll)) => evs.extend(engine.flatten(v, &mut st, "closed by you").await),
+                            (Ok(v), Some(AlgoCmd::Close(sym))) => evs.extend(engine.close_symbol(v, &mut st, &sym, "closed by you").await),
+                            (Err(e), Some(_)) => st.note(format!("Could not close: {e}")),
+                            _ => {}
+                        }
+                        if c.algo.armed {
+                            let syms = algo_symbols(&c);
+                            if c.algo.strategies.is_empty() {
+                                st.status = "Pick at least one strategy.".into();
+                            } else if syms.is_empty() {
+                                st.status = "No stocks to trade: add stocks to My stocks or list them here.".into();
+                            } else {
+                                match &venue {
+                                    Ok(v) => evs.extend(engine.tick(&sc, &c.algo, &syms, v, &mut st).await),
+                                    Err(e) => {
+                                        if st.status != *e {
+                                            st.note(e.clone());
+                                        }
+                                        st.status = e.clone();
+                                    }
+                                }
+                            }
+                        }
+                        let _ = st.save();
+                        lock(&s).algo = st;
+                        algo_events(&s, &c, evs);
+                        ctx.request_repaint();
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                        _ = kick.notified() => {}
+                    }
                 }
             });
         }
@@ -1369,6 +1492,12 @@ async fn refresh_plans(sc: &Scanner, s: &S, cfg: &Arc<Mutex<Config>>, ctx: &egui
     }
     lock(s).busy.plans = true;
     let (plans, errors) = plan::for_tickers(sc, &todo, &earnings).await;
+    let c = cfg.lock().unwrap().clone();
+    if c.alerts.from_plans {
+        // Breakout alerts for your own stocks only (not every scanner row).
+        let mine_q: HashSet<String> = mine.iter().map(|m| tvscan::market::qsym(m)).collect();
+        push_alerts(s, &c, plans.iter().filter(|p| mine_q.contains(&tvscan::market::qsym(&p.symbol))).filter_map(alerts::from_plan).collect());
+    }
     let mut g = lock(s);
     for p in plans {
         g.plans.insert(p.symbol.clone(), p);
@@ -1604,11 +1733,101 @@ async fn run_quant(http: reqwest::Client, s: &S, cfg: &Arc<Mutex<Config>>, ctx: 
                     &format!("{trades} of {} stocks have a tested plan for {} (playbook v{})", rep.stocks.len(), rep.for_day, rep.playbook_version),
                 );
             }
+            if c.alerts.from_quant {
+                push_alerts(s, &c, rep.stocks.iter().filter_map(alerts::from_quant).collect());
+            }
             lock(s).quant = Some(rep);
         }
         Err(e) => err(s, ctx, format!("Quant Lab: {e:#}")),
     }
     ctx.request_repaint();
+}
+
+/// Add alerts to the book and pop up the new ones in the notification area.
+fn push_alerts(s: &S, cfg: &Config, list: Vec<Alert>) {
+    if list.is_empty() {
+        return;
+    }
+    let mut fresh = vec![];
+    {
+        let mut g = lock(s);
+        for a in list {
+            let asked = a.source == "Trade idea" || a.source == "Algo";
+            if !asked && a.confidence < cfg.alerts.min_confidence {
+                continue;
+            }
+            if g.alerts.add(a.clone()) {
+                fresh.push(a);
+            }
+        }
+        if !fresh.is_empty() {
+            let _ = g.alerts.save();
+        }
+    }
+    if cfg.alerts.notify {
+        for a in fresh.iter().take(4) {
+            notify(&a.title(), &a.body());
+        }
+        if fresh.len() > 4 {
+            notify("tvscan · trade alerts", &format!("{} more alerts on the Alerts tab", fresh.len() - 4));
+        }
+    }
+}
+
+/// Stocks the auto-trader watches: its own list, else My stocks.
+fn algo_symbols(c: &Config) -> Vec<String> {
+    let v = if c.algo.symbols.is_empty() { c.my_stocks() } else { c.algo.symbols.clone() };
+    let mut seen = HashSet::new();
+    v.into_iter().filter(|t| seen.insert(tvscan::market::qsym(t))).collect()
+}
+
+/// Where the auto-trader's orders go, for its mode and the broker set on the Trade tab.
+fn algo_venue(c: &Config, s: &S, http: &reqwest::Client) -> Result<Venue, String> {
+    if c.algo.mode == "sim" {
+        return Ok(Venue::Sim);
+    }
+    match c.broker.kind.as_str() {
+        "alpaca" => Alpaca::new(http.clone(), c.broker.alpaca_paper).map(Venue::Alpaca).ok_or_else(|| "Save your Alpaca API keys on the Trade tab first.".to_string()),
+        "ibkr" if c.ibkr.mode == "tws" => {
+            let g = lock(s);
+            let t = g.tws.clone().filter(|t| t.is_connected()).ok_or_else(|| "Not connected to IB Gateway: start it and connect on the Trade tab.".to_string())?;
+            let acct = if g.trade_account.is_empty() { g.ib_accounts.first().cloned().unwrap_or_default() } else { g.trade_account.clone() };
+            if acct.is_empty() {
+                return Err("No IBKR account loaded yet: open the Trade tab.".into());
+            }
+            Ok(Venue::Tws(t, acct))
+        }
+        "ibkr" => Err("The auto-trader works with IB Gateway / TWS (socket API), not the Client Portal gateway: switch the IBKR connection in Settings.".into()),
+        _ => Err("The auto-trader needs Alpaca or Interactive Brokers (IB Gateway); other brokers can't take orders from tvscan.".into()),
+    }
+}
+
+/// Turn the auto-trader's entries, exits and stops into alerts and notifications.
+fn algo_events(s: &S, c: &Config, evs: Vec<autotrade::Event>) {
+    let mut list = vec![];
+    for e in evs {
+        match e {
+            autotrade::Event::Entry { pos, why } => {
+                if c.alerts.from_algo {
+                    list.extend(alerts::from_algo(&pos, &why));
+                }
+            }
+            autotrade::Event::Exit { trade } => {
+                if c.alerts.from_algo && c.alerts.notify {
+                    notify(
+                        &format!("Algo closed {} {}", if trade.long { "long" } else { "short" }, trade.symbol),
+                        &format!("{} @ {} ({}): {}{:.2} ({:+.2}%)", trade.qty, quant::fmt_px(trade.exit), trade.reason, if trade.pnl >= 0.0 { "+" } else { "-" }, trade.pnl.abs(), trade.pnl_pct),
+                    );
+                }
+            }
+            autotrade::Event::Halt { msg } => {
+                if c.alerts.notify {
+                    notify("tvscan · Algo Trading", &msg);
+                }
+            }
+        }
+    }
+    push_alerts(s, c, list);
 }
 
 async fn run_brief(sc: &Scanner, s: &S, c: &Config, ctx: &egui::Context, movers: serde_json::Value) {
@@ -1731,9 +1950,19 @@ impl eframe::App for App {
                     (Tab::Pool, "Agent Pool"),
                     (Tab::Learning, "Learning"),
                     (Tab::Trade, "Trade"),
+                    (Tab::Alerts, "Alerts"),
+                    (Tab::Algo, "Algo Trading"),
                     (Tab::Settings, "Settings"),
                 ] {
                     let on = self.tab == t;
+                    let name = match t {
+                        Tab::Alerts => {
+                            let n = lock(&self.s).alerts.unseen();
+                            if n > 0 { format!("Alerts ({n})") } else { name.to_string() }
+                        }
+                        Tab::Algo if self.cfg().algo.armed => "Algo Trading ●".to_string(),
+                        _ => name.to_string(),
+                    };
                     let txt = if on { RichText::new(name).strong().color(Color32::WHITE) } else { RichText::new(name) };
                     if ui.selectable_label(on, txt).clicked() {
                         self.tab = t;
@@ -1803,6 +2032,8 @@ impl eframe::App for App {
             Tab::Pool => self.ui_pool(ui, ctx),
             Tab::Learning => self.ui_learning(ui, ctx),
             Tab::Trade => self.ui_trade(ui, ctx),
+            Tab::Alerts => self.ui_alerts(ui, ctx),
+            Tab::Algo => self.ui_algo(ui, ctx),
             Tab::Settings => self.ui_settings(ui, ctx),
         });
 
@@ -3575,9 +3806,10 @@ impl App {
     }
 
     fn ui_trade(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        lock(&self.s).trade_account = self.account.clone();
         ui.horizontal(|ui| {
             ui.heading("Trade");
-            ui.label(RichText::new("Orders are only sent after you review and confirm them. Agents never place orders.").weak());
+            ui.label(RichText::new("Orders here are only sent after you review and confirm them. Agents never place orders; only the Algo Trading tab trades on its own, after you press Start.").weak());
         });
         ui.horizontal(|ui| {
             ui.label("Broker");

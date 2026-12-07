@@ -1745,6 +1745,32 @@ fn error_advice(sym: &str, mk: Market, e: String) -> Advice {
     }
 }
 
+/// Study one stock with the market's current playbook, without changing the memory or the
+/// saved report (for trade ideas you ask about).
+pub async fn study_one(http: &reqwest::Client, symbol: &str) -> Result<Advice> {
+    let sym = crate::market::qsym(symbol);
+    let mk = Market::of(&sym);
+    let mut mem = Memory::load_for(mk);
+    let b = bars::fetch_range(http, &sym, "5m", "60d").await?;
+    let days = sessions(&b, mk);
+    if days.len() < 8 {
+        anyhow::bail!("not enough 5-minute history");
+    }
+    let today = mk.now().date_naive();
+    let last = days.last().unwrap();
+    let (today_day, ctx_idx, plan_date) = if last.date == today && !last.complete {
+        (Some(last), days.len() - 1, today)
+    } else {
+        (None, days.len(), if last.date >= today { next_session(last.date) } else if matches!(today.weekday(), Weekday::Sat | Weekday::Sun) { next_session(today) } else { today })
+    };
+    let ctx = ctx_for(&days, ctx_idx).ok_or_else(|| anyhow::anyhow!("not enough history"))?;
+    let study_days: Vec<Day> = days.iter().filter(|d| d.complete).cloned().collect();
+    let findings = study(&sym, &study_days, &mut mem, today_day, &ctx);
+    let mut adv = advise(&sym, &days, findings, &ctx, px(last.close()));
+    adv.for_day = plan_date.format("%a %Y-%m-%d").to_string();
+    Ok(adv)
+}
+
 /// Symbols to study: the selection if any, else My stocks.
 pub fn selected(cfg: &crate::config::Config) -> Vec<String> {
     let mine: Vec<String> = cfg.my_stocks().iter().map(|s| crate::market::qsym(s)).collect();

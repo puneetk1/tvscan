@@ -32,6 +32,8 @@ One scan of the S&P 500 + NASDAQ-100 (about 517 stocks) takes about 300 ms. The 
 6. [Today's targets: intraday BUY and SHORT signals](#todays-targets-intraday-buy-and-short-signals)
 6. [Quant Lab: tested intraday plans from research agents](#quant-lab-tested-intraday-plans-from-research-agents)
 6. [ASX stocks (Australia)](#asx-stocks-australia)
+6. [Trade alerts and trade ideas](#trade-alerts-and-trade-ideas)
+6. [Algo trading: strategies, backtests and the auto-trader](#algo-trading-strategies-backtests-and-the-auto-trader)
 6. [Today's movers and investor mood](#todays-movers-and-investor-mood)
 7. [News sources](#news-sources)
 8. [AI analysis: Claude, OpenAI, Gemini or a local model](#ai-analysis-claude-openai-gemini-or-a-local-model)
@@ -391,6 +393,90 @@ tvscan stocks add ASX:CBA
 
 TradingView's ASX data is about 20 minutes delayed. The automatic Quant Lab runs at 08:30 and 16:20 New York time both fall before the 10:00 Sydney open, so ASX stocks get plans for their next session; press **Run research now** during the ASX session for live ARMED / TRIGGERED plans.
 
+## Trade alerts and trade ideas
+
+The **Alerts** tab collects one clear call per stock: **LONG or SHORT**, the entry, the stop, the target, the reward-to-risk, how to get out (for example "flat by 15:55 ET"), a confidence figure and the **track record** of the setup (for example "won 61% of 38 tested trades, avg +0.31R"). Each alert also lists its evidence, marked ▲ for long and ▼ for short. New alerts pop up in the notification area: Notification Centre on macOS, notifications on Windows.
+
+Alerts come from:
+
+- **Quant Lab:** a BUY / SHORT plan with levels. During the session the stocks with a plan are re-checked every 5 minutes, and you get an alert the moment a plan is armed or triggers.
+- **Chart breakouts:** a stock in My stocks turns ENTER on its daily chart.
+- **Agent pool:** trade proposals.
+- **Algo:** every trade the auto-trader opens, and every close.
+- **Trade ideas:** you ask about a stock.
+
+**Ask about a stock.** Type any ticker or company (`NVDA`, `Tesla`, `ASX:BHP`) and press **Get trade idea**. tvscan looks at the stock from every angle and makes one call: LONG, SHORT or NO TRADE. It weighs:
+
+- **Chart:** daily breakout or breakdown, trend, RSI, ADX and ATR.
+- **Strategy tests:** all eight algo strategies replayed on the stock's last two years, and what each one says now. Strategies that held up count more.
+- **Intraday:** the Quant Lab's study of 60 days of 5-minute bars.
+- **News and investor mood:** headline tone and catalysts.
+- **Earnings:** a report within 3 days lowers the confidence.
+- **Analysts:** consensus rating and average price target.
+- **Volume:** heavy buying or selling today.
+
+Where the Quant Lab's intraday plan agrees with the call, the idea uses its levels. Otherwise it uses the best agreeing strategy's levels, or a stop 1.5 ATR away and a target at 2R. **Open order ticket** fills in the Trade tab for you to review. **Ask Claude for a second opinion** sends the whole case to your AI provider.
+
+```bash
+tvscan idea NVDA
+tvscan idea ASX:BHP
+```
+
+Pick the sources, set a minimum confidence and turn notifications on or off under **Alert settings** on the Alerts tab, or in `[alerts]` in the config. If notifications don't show on macOS, allow them under **System Settings → Notifications**.
+
+## Algo trading: strategies, backtests and the auto-trader
+
+The **Algo Trading** tab trades a set amount on its own.
+
+1. **Money and limits:** set the amount, the mode, the most positions at once, the most one trade may lose at its stop (% of the amount) and the daily loss limit.
+2. **Stocks:** My stocks, or a list of your own.
+3. **Strategies:** tick one or more from the library. Each one shows what it does, its exact rules and where it works best.
+4. **Backtest:** replays every strategy on your stocks over the **last 1 or 2 years**, after costs, with an equity chart. A strategy is **validated** when it meets all three conditions:
+   - it made money in the first two thirds of the period **and** in the last third (data it could not have been tuned on);
+   - its profit factor is at least 1.1;
+   - it made enough trades.
+
+   Up to three validated strategies are **★ recommended**. **Use recommended** selects them.
+5. **Start:** the algo checks every 30 seconds, then opens and closes trades by itself.
+
+| Strategy | Style | Bars |
+|---|---|---|
+| EMA trend follower (20/50) | Trend following | Daily |
+| 20-day breakout (Turtle) | Breakout | Daily |
+| RSI(2) pullback (Connors) | Mean reversion | Daily |
+| Bollinger band reversion | Mean reversion | Daily |
+| MACD momentum | Momentum | Daily |
+| Supertrend (ATR trailing stop) | Trend following | Daily |
+| Opening-hour breakout | Intraday breakout | Hourly, flat by the close |
+| Gap and go | Intraday momentum | Hourly, flat by the close |
+
+Daily strategies are tested on 3 years of daily bars, one of them for warm-up. Intraday strategies use Yahoo's 730 days of hourly bars.
+
+**Modes:**
+
+- **Simulated:** fills at live prices inside tvscan, with no broker and no money.
+- **Paper account:** real orders to Alpaca paper or an IBKR paper account through IB Gateway. It refuses a live account.
+- **Live money:** only after you type `LIVE` on the tab to switch it on.
+
+**Safety rules,** enforced in the trading engine:
+
+- Every trade has a stop (a bracket order at the broker).
+- Position size is cut so a stop-out loses no more than your limit.
+- After the daily loss limit it closes everything and stops for the day.
+- Intraday trades close 10 minutes before the close.
+- It never trades a stock you already hold at the broker, and it only closes positions it opened itself.
+- **Close all algo positions** flattens everything at once.
+
+The algo runs while tvscan is open. Its positions and trade log are kept in `~/.config/tvscan/algo_state.json`.
+
+```bash
+tvscan algo --list                          # the strategy library
+tvscan algo AAPL MSFT ASX:BHP --years 2     # backtest every strategy
+tvscan algo NVDA --strategies rsi2,donchian --years 1
+```
+
+Backtests flatter what live trading gets, and none of this is investment advice. Run it in Simulated mode, then on a paper account, before you use real money.
+
 ## Today's movers and investor mood
 
 `tvscan movers` and the **Today's Movers** tab scan the S&P 500 + NASDAQ-100 for:
@@ -736,12 +822,16 @@ scripts/package-windows.ps1  builds the Windows .zip and installer (packaging/wi
 src/
   bin/tvscan-app.rs  desktop app (egui): tabs, background agent, daily scheduler, brokers
   bin/tvscan-chart.rs live TradingView chart window (WebView helper)
+  app_ui/      desktop app tabs: Alerts, Algo Trading
   main.rs      CLI, watch loop, alerts, export
   bars.rs      Yahoo price history (1D / 1H / 15m / 5m)
   indicators.rs EMA, RSI, MACD, ATR, ADX, CHOP, Bollinger, pivots
   signals.rs   breakout/breakdown signal, levels, avoid zones, Pine Script export
   movers.rs    daily "can move today" scan
   quant.rs     Quant Lab: six strategy agents, 5-minute backtests, today's plans, learning memory
+  alerts.rs    trade alerts (LONG / SHORT, entry, stop, target, evidence) and trade ideas
+  algo.rs      algo strategy library, 1-2 year backtester, live strategy signals
+  autotrade.rs auto-trader: sizing, stops, daily loss limit, broker orders
   targets.rs   today's targets: intraday BUY / SHORT / WATCH signals, sector spread, auto-refresh of My stocks
   sentiment.rs catalyst tagging, headline tone, analyst consensus, investor mood
   feeds.rs     news sources (TradingView + RSS/Atom)

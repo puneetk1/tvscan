@@ -185,6 +185,28 @@ enum Cmd {
         #[arg(long)]
         market: Option<String>,
     },
+    /// Trade idea: should you go LONG or SHORT on a stock now? Entry, stop, target and the evidence
+    Idea {
+        /// Ticker or company name (e.g. NVDA, "ASX:BHP")
+        symbol: String,
+    },
+    /// Algo strategies: list them, or backtest them on stocks over the last 1 or 2 years
+    Algo {
+        /// Stocks to test on (default: My stocks)
+        symbols: Vec<String>,
+        /// Strategy keys to test, comma separated (default: all)
+        #[arg(long)]
+        strategies: Option<String>,
+        /// Test period in years (1 or 2)
+        #[arg(long, default_value_t = 2)]
+        years: u32,
+        /// Capital for the equity figures
+        #[arg(long, default_value_t = 10000.0)]
+        capital: f64,
+        /// Only list the strategies and what they do
+        #[arg(long)]
+        list: bool,
+    },
     /// Trade plan per stock: ENTER, UPCOMING, WAIT, STAY AWAY or EXIT, with entry/stop/target
     Plan {
         /// Tickers (default: My stocks)
@@ -379,6 +401,8 @@ async fn run() -> Result<()> {
         Cmd::Stocks { action } => stocks_cmd(cfg, &source, action.unwrap_or(StocksCmd::List))?,
         Cmd::Plan { symbols, json } => plan_cmd(&cfg, symbols, json).await?,
         Cmd::Quant { symbols, json, memory, market } => quant_cmd(&cfg, symbols, json, memory, market).await?,
+        Cmd::Idea { symbol } => idea_cmd(&cfg, &symbol).await?,
+        Cmd::Algo { symbols, strategies, years, capital, list } => algo_cmd(&cfg, symbols, strategies, years, capital, list).await?,
     }
     Ok(())
 }
@@ -1190,5 +1214,60 @@ async fn learn_cmd(cfg: &Config, retrain: bool) -> Result<()> {
             print_report(&m.report);
         }
     }
+    Ok(())
+}
+
+async fn idea_cmd(cfg: &Config, symbol: &str) -> Result<()> {
+    let sc = tvscan::scanner::Scanner::new()?;
+    let i = tvscan::alerts::idea(&sc, &cfg.news_sources, symbol).await?;
+    println!("{} {} — {} @ {}", i.symbol, i.company, i.verdict, tvscan::quant::fmt_px(i.price));
+    println!("{}", i.summary);
+    if let Some(a) = &i.alert {
+        println!("\n{}\n{}\nExit: {}", a.title(), a.body(), a.exit);
+    }
+    println!("\nEvidence:");
+    for e in &i.evidence {
+        let t = match e.tone { 1 => "+", -1 => "-", _ => " " };
+        println!("  {t} [{}] {}", e.kind, e.text);
+    }
+    println!("\nStrategies on this stock (2 years):");
+    for b in &i.backtests {
+        let now = i.strategy_now.iter().find(|x| x.0 == b.name).map(|x| x.1.as_str()).unwrap_or("");
+        println!("  {}{:<30} {:>7.1}%  {:>3} trades  win {:>3.0}%  PF {:>5.2}  [{now}]", if b.recommended { "★ " } else { "  " }, b.name, b.total_ret_pct, b.trades, b.win_rate * 100.0, b.profit_factor);
+    }
+    Ok(())
+}
+
+async fn algo_cmd(cfg: &Config, symbols: Vec<String>, strategies: Option<String>, years: u32, capital: f64, list: bool) -> Result<()> {
+    use tvscan::algo;
+    if list {
+        for s in algo::STRATEGIES {
+            println!("{} ({}) — {} · {}\n  {}\n  Rules: {}\n  Best in: {}\n", s.name, s.key, s.style, s.tf.label(), s.what, s.rules, s.best_in);
+        }
+        return Ok(());
+    }
+    let syms = if symbols.is_empty() { cfg.my_stocks() } else { symbols };
+    if syms.is_empty() {
+        anyhow::bail!("give some stocks, or add stocks to My stocks");
+    }
+    let keys: Vec<String> = match strategies {
+        Some(s) => s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
+        None => algo::STRATEGIES.iter().map(|s| s.key.to_string()).collect(),
+    };
+    let sc = tvscan::scanner::Scanner::new()?;
+    let res = algo::backtest_all(sc.http(), &keys, &syms, years.clamp(1, 2), capital).await;
+    println!("Backtest on {} over {} year(s), {:.0} capital split evenly:\n", syms.join(", "), years, capital);
+    println!("  {:<32} {:>8} {:>8} {:>7} {:>6} {:>6} {:>7} {:>7} {:>8} {:>8}", "strategy", "return", "buy&hold", "trades", "win%", "PF", "maxDD", "sharpe", "1st 2/3", "last 1/3");
+    for r in &res {
+        println!(
+            "{} {:<32} {:>7.1}% {:>7.1}% {:>7} {:>5.0}% {:>6.2} {:>6.1}% {:>7.2} {:>7.1}% {:>7.1}%",
+            if r.recommended { "★" } else if r.validated { "✓" } else { " " },
+            r.name, r.total_ret_pct, r.buy_hold_pct, r.trades, r.win_rate * 100.0, r.profit_factor, r.max_dd_pct, r.sharpe, r.first_part_pct, r.last_part_pct
+        );
+        for e in r.errors.iter().take(3) {
+            println!("      ! {e}");
+        }
+    }
+    println!("\n★ recommended (validated, best risk-adjusted)  ✓ validated (profitable in both parts)");
     Ok(())
 }

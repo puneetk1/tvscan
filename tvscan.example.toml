@@ -244,6 +244,26 @@ auto_run = true          # research the selected stocks before the open and afte
 selected = []            # stocks from My stocks to research; empty = all of them
 max_stocks = 20
 
+[alerts]
+notify = true            # trade alerts pop up in the notification area (macOS / Windows)
+from_quant = true        # Quant Lab plans (BUY / SHORT with entry, stop, target)
+from_plans = true        # daily chart breakouts (ENTER)
+from_pool = true         # agent pool trade proposals
+from_algo = true         # what the auto-trader buys, shorts and closes
+min_confidence = 50      # only alert at or above this confidence (0-100)
+
+[algo]
+armed = false            # the auto-trader runs only after you press Start on the Algo Trading tab
+capital = 10000          # money the algo may use
+mode = "sim"             # "sim" (simulated, no broker) | "paper" (broker paper account) | "live"
+allow_live = false       # real money: switched on only on the Algo Trading tab
+strategies = []          # e.g. ["rsi2", "donchian", "orb_1h"]; see the strategy library
+symbols = []             # empty = My stocks
+max_positions = 4        # each position gets capital / max_positions
+risk_pct = 1.0           # most one trade may lose at its stop, % of capital
+daily_loss_pct = 3.0     # stop for the day and close everything after this loss, % of capital
+years = 2                # backtest period (1 or 2 years)
+
 [ibkr]
 mode = "tws"              # "tws" = IB Gateway / TWS socket API, "web" = Client Portal Gateway
 tws_host = "127.0.0.1"
