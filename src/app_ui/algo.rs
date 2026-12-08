@@ -95,6 +95,8 @@ impl App {
                 .weak(),
             );
             ui.add_space(6.0);
+            self.ui_algo_board(ui, &a, &st);
+            ui.add_space(6.0);
 
             // ── Setup ──
             card(ui, |ui| {
@@ -132,6 +134,12 @@ impl App {
                     ui.label("Stop for the day after losing");
                     ui.add_enabled(!a.armed, egui::DragValue::new(&mut b.daily_loss_pct).range(0.5..=20.0).speed(0.1).suffix("% of amount"))
                         .on_hover_text("Closes everything and stops trading until tomorrow");
+                    ui.end_row();
+                    ui.label("Trading hours");
+                    ui.checkbox(&mut b.extended_hours, "Also pre-market (4:00–9:30 ET) and after hours (16:15–19:45 ET)").on_hover_text(
+                        "US stocks only, daily strategies only. Orders outside regular hours are limit orders, and brokers do not trigger \
+                         stop orders then, so tvscan watches those stops itself: keep the app open while it holds such a position.",
+                    );
                     ui.end_row();
                 });
                 ui.label(
@@ -172,6 +180,7 @@ impl App {
                     || b.risk_pct != a.risk_pct
                     || b.daily_loss_pct != a.daily_loss_pct
                     || b.allow_live != a.allow_live
+                    || b.extended_hours != a.extended_hours
                 {
                     self.save_algo(|x| {
                         x.capital = b.capital;
@@ -180,7 +189,9 @@ impl App {
                         x.risk_pct = b.risk_pct;
                         x.daily_loss_pct = b.daily_loss_pct;
                         x.allow_live = b.allow_live;
+                        x.extended_hours = b.extended_hours;
                     });
+                    self.algo_kick.notify_one();
                 }
 
                 // Stocks.
@@ -499,6 +510,141 @@ impl App {
                 egui::CollapsingHeader::new("Activity log").default_open(false).show(ui, |ui| {
                     for l in st.log.iter().take(120) {
                         ui.label(RichText::new(format!("{}  {}", l.time, l.msg)).monospace().small());
+                    }
+                });
+            });
+        });
+    }
+}
+
+impl App {
+    /// "Live: what the algo is doing": market phase, next session, and every stock × strategy.
+    fn ui_algo_board(&mut self, ui: &mut egui::Ui, a: &tvscan::config::AlgoCfg, st: &AlgoState) {
+        card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Live: what the algo is doing").strong().size(15.0));
+                if !st.board_time.is_empty() {
+                    ui.label(RichText::new(format!("updated {}", st.board_time)).weak().small());
+                }
+                if !a.armed {
+                    badge(ui, "PREVIEW (stopped)", NEUTRAL);
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if !st.phase.is_empty() {
+                    ui.label(RichText::new(format!("Market: {}", st.phase)).strong());
+                }
+                if !st.next.is_empty() {
+                    ui.label(RichText::new(&st.next).color(AMBER));
+                }
+                ui.label(
+                    RichText::new(if a.extended_hours { "Pre-market and after hours: ON" } else { "Pre-market and after hours: off (switch on in section 1)" })
+                        .weak()
+                        .small(),
+                );
+            });
+            egui::CollapsingHeader::new("How and when it trades").id_salt("algo_how").show(ui, |ui| {
+                for line in [
+                    "Every 30 seconds it reads live prices, checks the stops and targets of open positions, then runs each strategy on each stock.",
+                    "Daily strategies (EMA trend, Turtle breakout, RSI(2), Bollinger, MACD, Supertrend) look at the last completed daily close. A signal from today's close is acted on once: after hours from 16:15 ET (when extended hours are on), otherwise from 9:35 ET the next morning, or in the pre-market from 4:00 ET.",
+                    "Hourly strategies (opening-range breakout, gap and go) look at the latest completed hourly bar and trade only in the regular session, flat 10 minutes before the close.",
+                    "Each signal gives a buy or short with a stop (and sometimes a target). The size is the smaller of amount ÷ most positions and the share count that loses at most your per-trade limit at the stop.",
+                    "Regular hours: a bracket order (entry, stop, target) goes to the broker. Pre-market and after hours: a limit order only, and tvscan watches the stop and target itself.",
+                    "It skips stocks you already hold, holds one position per stock, and stops for the day after the daily loss limit.",
+                    "Most days most stocks have no signal: these strategies fire a few times a month per stock. The board below shows how close each one is.",
+                ] {
+                    ui.label(RichText::new(format!("• {line}")).small());
+                }
+            });
+            ui.add_space(4.0);
+            if st.board.is_empty() {
+                ui.label(RichText::new("Loading prices and indicators for your stocks…").weak());
+                return;
+            }
+            let n_sig = st.board.iter().filter(|r| r.state.ends_with("SIGNAL")).count();
+            let n_in = st.board.iter().filter(|r| r.state.starts_with("IN ")).count();
+            ui.label(RichText::new(format!("{} stock/strategy pairs · {n_sig} with a signal · {n_in} open position(s)", st.board.len())).weak());
+            egui::ScrollArea::both().id_salt("algo_board").max_height(360.0).show(ui, |ui| {
+                egui::Grid::new("algo_board_grid").striped(true).num_columns(10).spacing([12.0, 4.0]).show(ui, |ui| {
+                    for (h, tip) in [
+                        ("Stock", ""),
+                        ("Strategy", ""),
+                        ("Price", "Live price: the pre-market or after-hours price in those hours."),
+                        ("Call", "STRONG BUY / STRONG SELL: the strategy has a signal and TradingView's technical rating agrees. BUY / SELL: a signal against the rating. WAIT: no signal yet. HOLD: already in the trade."),
+                        ("Can go", "Which side this strategy can take next on this stock (it depends on the trend: RSI(2) and Bollinger only buy above the 200-day average and only short below it)."),
+                        ("Entry", "Signal or open position: the entry price. Otherwise the price that would trigger the next trade. ~ means about here: the trigger is an indicator, not a price."),
+                        ("Stop", "Where the trade is cut for a loss."),
+                        ("Target / exit", "The profit target when the strategy has one, otherwise how it gets out. Hover for the rule."),
+                        ("Rating", "TradingView's technical rating for the stock (Strong Buy … Strong Sell). Hover for the analysts' consensus."),
+                        ("What it sees · what happens next", ""),
+                    ] {
+                        let l = ui.label(RichText::new(h).strong().small());
+                        if !tip.is_empty() {
+                            l.on_hover_text(tip);
+                        }
+                    }
+                    ui.end_row();
+                    let fp = |v: f64| if v > 0.0 { tvscan::quant::fmt_px(v) } else { "—".into() };
+                    let tone_col = |t: i8| match t {
+                        1 => GREEN,
+                        -1 => RED,
+                        _ => NEUTRAL,
+                    };
+                    for r in &st.board {
+                        ui.label(RichText::new(&r.symbol).strong());
+                        ui.label(RichText::new(&r.strategy).small());
+                        ui.label(fp(r.price)).on_hover_text(&r.phase);
+                        let col = tone_col(r.tone);
+                        let call_col = match r.call.as_str() {
+                            "STRONG BUY" | "BUY" | "HOLD LONG" => GREEN,
+                            "STRONG SELL" | "SELL" | "HOLD SHORT" => RED,
+                            _ => NEUTRAL,
+                        };
+                        let call = if r.call.is_empty() { "—" } else { r.call.as_str() };
+                        let mut txt = RichText::new(call).color(call_col).small();
+                        if r.call.starts_with("STRONG") || r.call.starts_with("HOLD") || r.call == "BUY" || r.call == "SELL" {
+                            txt = txt.strong();
+                        }
+                        ui.label(txt);
+                        let side_col = match r.side.as_str() {
+                            "Long" => GREEN,
+                            "Short" => RED,
+                            _ => NEUTRAL,
+                        };
+                        ui.label(RichText::new(if r.side.is_empty() { "—" } else { r.side.as_str() }).color(side_col).small());
+                        ui.label(RichText::new(if r.entry > 0.0 && r.approx { format!("~{}", fp(r.entry)) } else { fp(r.entry) }).small());
+                        let risk = if r.entry > 0.0 && r.stop > 0.0 { (r.entry - r.stop).abs() / r.entry * 100.0 } else { 0.0 };
+                        let sl = ui.label(RichText::new(fp(r.stop)).color(RED).small());
+                        if risk > 0.0 {
+                            sl.on_hover_text(format!("{risk:.1}% from the entry"));
+                        }
+                        let tl = if r.target > 0.0 {
+                            ui.label(RichText::new(fp(r.target)).color(GREEN).small())
+                        } else if r.exit.is_empty() {
+                            ui.label(RichText::new("—").small())
+                        } else {
+                            ui.label(RichText::new("exit rule").weak().small())
+                        };
+                        let mut tip = r.exit.clone();
+                        if r.target > 0.0 && r.entry > 0.0 && r.stop > 0.0 && (r.entry - r.stop).abs() > 0.0 {
+                            tip = format!("reward : risk {:.1} : 1. {tip}", (r.target - r.entry).abs() / (r.entry - r.stop).abs());
+                        }
+                        if !tip.is_empty() {
+                            tl.on_hover_text(tip);
+                        }
+                        let rl = ui.label(RichText::new(if r.rating.is_empty() { "—" } else { r.rating.as_str() }).color(tone_col(r.rating_tone)).small());
+                        if !r.analysts.is_empty() {
+                            rl.on_hover_text(&r.analysts);
+                        }
+                        ui.vertical(|ui| {
+                            ui.set_max_width(520.0);
+                            ui.label(RichText::new(&r.state).color(col).strong().small());
+                            ui.label(RichText::new(&r.detail).small());
+                            if !r.next.is_empty() {
+                                ui.label(RichText::new(&r.next).small().color(if r.tone != 0 { col } else { BLUE }));
+                            }
+                        });
+                        ui.end_row();
                     }
                 });
             });

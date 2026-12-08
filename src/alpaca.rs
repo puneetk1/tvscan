@@ -160,6 +160,11 @@ impl Alpaca {
         if t.order_type == OrderType::Limit {
             b["limit_price"] = json!(format!("{:.2}", t.limit_price.unwrap_or(0.0)));
         }
+        if t.outside_rth {
+            // Alpaca: extended hours needs a simple DAY limit order (no bracket legs).
+            b["extended_hours"] = json!(true);
+            b["time_in_force"] = json!("day");
+        }
         match (t.stop_loss, t.take_profit) {
             (Some(sl), Some(tp)) => {
                 b["order_class"] = json!("bracket");
@@ -214,7 +219,7 @@ mod tests {
     use super::*;
     #[test]
     fn bracket_body() {
-        let t = Ticket { symbol: "NASDAQ:NVDA".into(), side: Side::Buy, quantity: 10.0, order_type: OrderType::Limit, limit_price: Some(100.0), stop_loss: Some(95.0), take_profit: Some(110.0), tif: "DAY".into() };
+        let t = Ticket { symbol: "NASDAQ:NVDA".into(), side: Side::Buy, quantity: 10.0, order_type: OrderType::Limit, limit_price: Some(100.0), stop_loss: Some(95.0), take_profit: Some(110.0), tif: "DAY".into(), outside_rth: false };
         let b = Alpaca::order_body(&t);
         assert_eq!(b["symbol"], "NVDA");
         assert_eq!(b["order_class"], "bracket");

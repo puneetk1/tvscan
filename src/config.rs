@@ -223,6 +223,9 @@ pub struct AlgoCfg {
     pub daily_loss_pct: f64,
     /// Backtest period, in years (1 or 2).
     pub years: u32,
+    /// Also trade US stocks in the pre-market (4:00–9:30 ET) and after hours (16:00–20:00 ET).
+    /// Daily strategies only, with limit orders; tvscan watches the stops itself in those hours.
+    pub extended_hours: bool,
 }
 
 impl Default for AlgoCfg {
@@ -238,6 +241,7 @@ impl Default for AlgoCfg {
             risk_pct: 1.0,
             daily_loss_pct: 3.0,
             years: 2,
+            extended_hours: false,
         }
     }
 }

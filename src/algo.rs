@@ -852,6 +852,256 @@ pub fn live(key: &str, s: &Series) -> Option<LiveSig> {
 
 /// Is `t` (unix) inside the regular session of `mk`, at least `after_open` minutes after the
 /// open and `before_close` minutes before the close, on a weekday?
+/// Where a market is in its trading day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Closed,
+    /// US 4:00–9:30 ET.
+    Pre,
+    Regular,
+    /// US 16:00–20:00 ET.
+    Post,
+}
+
+impl Phase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Phase::Closed => "closed",
+            Phase::Pre => "pre-market",
+            Phase::Regular => "regular session",
+            Phase::Post => "after hours",
+        }
+    }
+    pub fn extended(self) -> bool {
+        matches!(self, Phase::Pre | Phase::Post)
+    }
+}
+
+/// The market's phase at `t` (unix seconds). Only US stocks have pre-market and after-hours.
+pub fn phase(mk: Market, t: i64) -> Phase {
+    let d = mk.at(t);
+    if matches!(d.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) {
+        return Phase::Closed;
+    }
+    let m = d.hour() * 60 + d.minute();
+    if m >= mk.open_min() && m < mk.close_min() {
+        Phase::Regular
+    } else if mk == Market::Us && (240..mk.open_min()).contains(&m) {
+        Phase::Pre
+    } else if mk == Market::Us && m >= mk.close_min() && m < 1200 {
+        Phase::Post
+    } else {
+        Phase::Closed
+    }
+}
+
+/// When the algo can next trade this market: (what opens, unix time). `ext` = extended hours on.
+pub fn next_session(mk: Market, t: i64, ext: bool) -> Option<(Phase, i64)> {
+    let ok = |ph: Phase| ph == Phase::Regular || (ext && ph.extended());
+    let mut x = t - t.rem_euclid(60) + 60;
+    let cur = phase(mk, t);
+    let mut prev = cur;
+    for _ in 0..(5 * 24 * 60) {
+        let ph = phase(mk, x);
+        if ph != prev && ok(ph) && !(ok(cur) && ph == cur) {
+            return Some((ph, x));
+        }
+        prev = ph;
+        x += 60;
+    }
+    None
+}
+
+/// What a strategy sees on bar `i` right now, in plain words, and how far it is from a signal.
+pub fn explain(key: &str, s: &Series, i: usize) -> String {
+    if i < 1 || i >= s.len() {
+        return "not enough price history yet".into();
+    }
+    let px = |v: f64| crate::quant::fmt_px(v);
+    let pct = |a: f64, b: f64| if b != 0.0 { (a / b - 1.0) * 100.0 } else { 0.0 };
+    let c = s.c[i];
+    match key {
+        "ema_trend" => {
+            let (e20, e50) = (s.ema20[i], s.ema50[i]);
+            if !ok(&[e20, e50]) {
+                return "warming up".into();
+            }
+            let trend = if e20 > e50 { "uptrend (EMA20 above EMA50)" } else { "downtrend (EMA20 below EMA50)" };
+            format!("close {} · EMA20 {} · EMA50 {} · {trend}. Fires when the close crosses back over EMA20 in the trend's direction.", px(c), px(e20), px(e50))
+        }
+        "donchian" => {
+            let (h, l) = (s.hi20[i], s.lo20[i]);
+            if !ok(&[h, l]) {
+                return "warming up".into();
+            }
+            format!("close {} · 20-day high {} ({:+.1}% away) · 20-day low {} ({:+.1}% away). Long on a close above the high, short below the low.", px(c), px(h), pct(h, c), px(l), pct(l, c))
+        }
+        "rsi2" => {
+            let (r, m) = (s.rsi2[i], s.sma200[i]);
+            if !ok(&[r, m]) {
+                return "warming up (needs 200 days)".into();
+            }
+            let side = if c > m { "above" } else { "below" };
+            let need = if c > m { "long when RSI(2) drops under 10" } else { "short when RSI(2) rises over 90" };
+            format!("RSI(2) {r:.0} · close {} is {side} the 200-day average {}: {need}.", px(c), px(m))
+        }
+        "bollinger" => {
+            let (lo, mid, up, m) = (s.bb_lo[i], s.bb_mid[i], s.bb_up[i], s.sma200[i]);
+            if !ok(&[lo, mid, up, m]) {
+                return "warming up (needs 200 days)".into();
+            }
+            let need = if c > m { format!("long on a close under the lower band ({:+.1}% away)", pct(lo, c)) } else { format!("short on a close over the upper band ({:+.1}% away)", pct(up, c)) };
+            format!("close {} · bands {} / {} / {} · {need}.", px(c), px(lo), px(mid), px(up))
+        }
+        "macd" => {
+            let (m, sg, e50) = (s.macd[i], s.macd_sig[i], s.ema50[i]);
+            if !ok(&[m, sg, e50]) {
+                return "warming up".into();
+            }
+            format!("MACD {m:.2} vs signal {sg:.2} ({}) · close {} EMA50. Fires on a cross in the direction of the EMA50 side.", if m > sg { "above" } else { "below" }, if c > e50 { "above" } else { "below" })
+        }
+        "supertrend" => {
+            let l = s.st_line[i];
+            if !l.is_finite() {
+                return "warming up".into();
+            }
+            let up = s.st_long[i];
+            format!(
+                "trend {} · Supertrend line {} ({:+.1}% from close {}). A {} fires when the close crosses the line.",
+                if up { "UP" } else { "DOWN" },
+                px(l),
+                pct(l, c),
+                px(c),
+                if up { "SHORT" } else { "LONG" }
+            )
+        }
+        "orb_1h" => {
+            let (h, l) = (s.or_hi[i], s.or_lo[i]);
+            if !ok(&[h, l]) {
+                return "waiting for today's first hour".into();
+            }
+            format!("first-hour range {} – {} · last hourly close {}. Long on a close above, short below.", px(l), px(h), px(c))
+        }
+        "gap_go" => {
+            let pc = s.prev_close[i];
+            if !pc.is_finite() || pc <= 0.0 {
+                return "waiting for today's first hour".into();
+            }
+            format!("today's gap {:+.1}% (needs more than ±1% and the first hour holding it).", pct(s.bars[i].o, pc))
+        }
+        _ => String::new(),
+    }
+}
+
+/// One side a strategy is set up to trade next: roughly where it gets in, its stop and target.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Leg {
+    pub long: bool,
+    pub entry: f64,
+    pub stop: f64,
+    pub target: Option<f64>,
+    /// The entry is the current close (the trigger is an indicator, not a price level).
+    pub approx: bool,
+}
+
+/// The trade(s) strategy `key` is set up for after bar `i`, and how it gets out.
+pub fn plan(key: &str, s: &Series, i: usize) -> (Vec<Leg>, String) {
+    if i < 1 || i >= s.len() {
+        return (vec![], String::new());
+    }
+    let px = |v: f64| crate::quant::fmt_px(v);
+    let c = s.c[i];
+    let a = s.atr[i];
+    if !a.is_finite() || a <= 0.0 {
+        return (vec![], String::new());
+    }
+    let leg = |long: bool, entry: f64, k: f64, target: Option<f64>, approx: bool| Leg {
+        long,
+        entry,
+        stop: if long { entry - k * a } else { entry + k * a },
+        target,
+        approx,
+    };
+    match key {
+        "ema_trend" => {
+            let (e20, e50) = (s.ema20[i], s.ema50[i]);
+            if !ok(&[e20, e50]) {
+                return (vec![], String::new());
+            }
+            let long = e20 > e50;
+            // Re-entry when the close crosses back over EMA20 in the trend's direction.
+            let entry = if long { e20.max(c) } else { e20.min(c) };
+            (vec![leg(long, entry, 3.0, None, false)], format!("exits on a close through EMA50 ({})", px(e50)))
+        }
+        "donchian" => {
+            let (h20, l20, h10, l10) = (s.hi20[i], s.lo20[i], s.hi10[i], s.lo10[i]);
+            if !ok(&[h20, l20, h10, l10]) {
+                return (vec![], String::new());
+            }
+            (
+                vec![leg(true, h20, 2.0, None, false), leg(false, l20, 2.0, None, false)],
+                format!("exits a long under the 10-day low ({}), a short over the 10-day high ({})", px(l10), px(h10)),
+            )
+        }
+        "rsi2" => {
+            let (s5, s200) = (s.sma5[i], s.sma200[i]);
+            if !ok(&[s5, s200]) {
+                return (vec![], String::new());
+            }
+            (vec![leg(c > s200, c, 3.5, None, true)], format!("exits on a close back across the 5-day average ({}) or after 10 days", px(s5)))
+        }
+        "bollinger" => {
+            let (lo, mid, up, s200) = (s.bb_lo[i], s.bb_mid[i], s.bb_up[i], s.sma200[i]);
+            if !ok(&[lo, mid, up, s200]) {
+                return (vec![], String::new());
+            }
+            let l = if c > s200 { leg(true, lo.min(c), 2.5, Some(mid), false) } else { leg(false, up.max(c), 2.5, Some(mid), false) };
+            (vec![l], format!("target the middle band ({}), or out after 15 days", px(mid)))
+        }
+        "macd" => {
+            let e50 = s.ema50[i];
+            if !ok(&[e50]) {
+                return (vec![], String::new());
+            }
+            (vec![leg(c > e50, c, 2.5, None, true)], "exits when MACD crosses back over its signal line".into())
+        }
+        "supertrend" => {
+            let line = s.st_line[i];
+            if !line.is_finite() {
+                return (vec![], String::new());
+            }
+            // An UP trend flips to a short when the close drops under the line, and vice versa.
+            let long = !s.st_long[i];
+            (vec![leg(long, line, 3.0, None, false)], "exits when the Supertrend flips back (a trailing line)".into())
+        }
+        "orb_1h" => {
+            let (h, l) = (s.or_hi[i], s.or_lo[i]);
+            if !ok(&[h, l]) || h <= l {
+                return (vec![], "waits for today's first hour".into());
+            }
+            (
+                vec![
+                    Leg { long: true, entry: h, stop: l, target: Some(h + 2.0 * (h - l)), approx: false },
+                    Leg { long: false, entry: l, stop: h, target: Some(l - 2.0 * (h - l)), approx: false },
+                ],
+                "target 2× the risk, flat before the close".into(),
+            )
+        }
+        "gap_go" => {
+            let pc = s.prev_close[i];
+            if !pc.is_finite() || pc <= 0.0 {
+                return (vec![], "waits for today's first hour".into());
+            }
+            let (o, h, l) = (s.bars[i].o, s.bars[i].h, s.bars[i].l);
+            let long = o >= pc;
+            let stop = if long { l } else { h };
+            let r = (c - stop).abs();
+            (vec![Leg { long, entry: c, stop, target: Some(if long { c + 2.0 * r } else { c - 2.0 * r }), approx: true }], "target 2× the risk, flat before the close".into())
+        }
+        _ => (vec![], String::new()),
+    }
+}
+
 pub fn in_session(mk: Market, t: i64, after_open: u32, before_close: u32) -> bool {
     let d = mk.at(t);
     if matches!(d.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) {
@@ -879,6 +1129,29 @@ mod tests {
             assert!(!s.what.is_empty() && !s.rules.is_empty() && !s.best_in.is_empty(), "{}", s.key);
         }
         assert!(info("rsi2").is_some());
+    }
+
+    #[test]
+    fn plans_put_stops_on_the_right_side() {
+        let c: Vec<f64> = (0..400).map(|k| 100.0 + k as f64 * 0.1 + (k as f64 * 0.7).sin() * 2.0).collect();
+        let b = bars_from(&c, 1_700_000_000, 86_400);
+        let s = Series::new(Tf::Daily, Market::Us, &b, 1_700_000_000 + 401 * 86_400);
+        let i = s.len() - 1;
+        for key in ["ema_trend", "donchian", "rsi2", "bollinger", "macd", "supertrend"] {
+            let (legs, exit) = plan(key, &s, i);
+            assert!(!legs.is_empty() && !exit.is_empty(), "{key}");
+            for l in legs {
+                assert!(l.entry > 0.0, "{key}");
+                if l.long {
+                    assert!(l.stop < l.entry && l.target.map_or(true, |t| t >= l.entry), "{key} {l:?}");
+                } else {
+                    assert!(l.stop > l.entry && l.target.map_or(true, |t| t <= l.entry), "{key} {l:?}");
+                }
+            }
+        }
+        // A rising stock above its 200-day average: RSI(2) and Bollinger only buy.
+        assert!(plan("rsi2", &s, i).0.iter().all(|l| l.long));
+        assert!(plan("bollinger", &s, i).0.iter().all(|l| l.long));
     }
 
     #[test]

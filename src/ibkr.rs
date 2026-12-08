@@ -70,6 +70,9 @@ pub struct Ticket {
     /// Bracket: profit target (child order)
     pub take_profit: Option<f64>,
     pub tif: String,
+    /// Also fill in pre-market and after-hours (US 4:00–9:30 and 16:00–20:00 ET). Limit orders only.
+    #[serde(default)]
+    pub outside_rth: bool,
 }
 
 impl Ticket {
@@ -361,7 +364,7 @@ mod tests {
         let v = json!([{"order_id": "123", "order_status": "PreSubmitted"}]);
         assert!(matches!(parse_outcome(v).unwrap(), Outcome::Placed { .. }));
         let t = Ticket { symbol: "AAPL".into(), side: Side::Buy, quantity: 10.0, order_type: OrderType::Limit,
-                         limit_price: Some(100.0), stop_loss: Some(105.0), take_profit: None, tif: "DAY".into() };
+                         limit_price: Some(100.0), stop_loss: Some(105.0), take_profit: None, tif: "DAY".into(), outside_rth: false };
         assert!(t.validate().is_err());
         assert!(is_paper("DU123456") && !is_paper("U123456"));
     }

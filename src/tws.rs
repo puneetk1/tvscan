@@ -232,6 +232,7 @@ impl Tws {
             tif,
             account: account.to_string(),
             transmit: !has_children,
+            outside_rth: t.outside_rth,
             ..Default::default()
         };
         let mut orders = vec![parent];

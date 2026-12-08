@@ -67,6 +67,19 @@ pub struct Plan {
     pub score: f64,
     pub why: Vec<String>,
     pub earnings_days: Option<f64>,
+    /// Which side the trend allows: "Long", "Short", "Long or short" or "None" (stay away).
+    #[serde(default)]
+    pub side: String,
+    /// The short trade: sell short on a close below `short_entry`, stop and target.
+    #[serde(default)]
+    pub short_entry: Option<f64>,
+    #[serde(default)]
+    pub short_stop: Option<f64>,
+    #[serde(default)]
+    pub short_target: Option<f64>,
+    /// The long trade as [entry, stop, target]: the active plan, or a close above the breakout level.
+    #[serde(default)]
+    pub long_levels: Option<[f64; 3]>,
 }
 
 fn r2(x: f64) -> f64 {
@@ -118,6 +131,11 @@ fn new_listing(sig: &Signal, earnings_ts: Option<i64>) -> Plan {
         score: sig.score,
         why,
         earnings_days,
+        side: if stance == Stance::StayAway { "None".into() } else { "Long".into() },
+        short_entry: None,
+        short_stop: None,
+        short_target: None,
+        long_levels: None,
     }
 }
 
@@ -242,6 +260,36 @@ pub fn from_signal(sig: &Signal, earnings_ts: Option<i64>, p: &Params) -> Plan {
         }
     };
     let exit_below = r2(stop.unwrap_or(support_exit));
+    // The short side: sell short on a close under the breakdown level, stop back above it.
+    let downtrend = close < i.ema50 && (i.ema200.is_nan() || i.ema50 < i.ema200);
+    let (short_entry, short_stop, short_target) = if sig.breakdown_level > 0.0 && atr > 0.0 {
+        let e = if stance == Stance::Exit { close } else { (sig.breakdown_level - 0.01).min(close) };
+        let mut st = (sig.breakdown_level + atr).min(i.ema20 + 0.5 * atr);
+        if !(st > e) {
+            st = e + atr;
+        }
+        (Some(r2(e)), Some(r2(st)), Some(r2((e - p.reward_r * (st - e)).max(0.01))))
+    } else {
+        (None, None, None)
+    };
+    let side = match stance {
+        Stance::StayAway => "None",
+        Stance::Enter | Stance::Upcoming => "Long",
+        Stance::Exit => "Short",
+        Stance::Wait if choppy => "None",
+        Stance::Wait if uptrend => "Long",
+        Stance::Wait if downtrend => "Short",
+        Stance::Wait => "Long or short",
+    }
+    .to_string();
+    let long_levels = match (entry, stop, target) {
+        (Some(e), Some(s), Some(t)) => Some([e, s, t]),
+        _ if sig.breakout_level > 0.0 && atr > 0.0 => {
+            let (e, s, t) = long_plan(r2(sig.breakout_level + 0.01).max(close));
+            Some([e, s, t])
+        }
+        _ => None,
+    };
     Plan {
         symbol: sig.symbol.clone(),
         stance,
@@ -257,6 +305,11 @@ pub fn from_signal(sig: &Signal, earnings_ts: Option<i64>, p: &Params) -> Plan {
         score: sig.score,
         why,
         earnings_days: earnings_days.map(|d| (d * 10.0).round() / 10.0),
+        side,
+        short_entry,
+        short_stop,
+        short_target,
+        long_levels,
     }
 }
 

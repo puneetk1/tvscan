@@ -80,7 +80,7 @@ Or open `dist/tvscan-<version>.dmg` and drag **tvscan** onto **Applications**. T
 
 | Tab | What you get |
 |---|---|
-| **Dashboard** | Live scanner table (choose a profile, refreshes every 30 s, `NEW` badge for names that just entered), plus the AI agent's current signal for your TradingView chart. A category bar (Tech, Mining & materials, Energy, Health, Retail, Consumer, Finance, Industrials, Communications, Utilities, Other) narrows the list; each row shows its category, the analyst consensus and the next earnings date with ☀ before the open or 🌙 after the close. Click any symbol to analyse it, or right-click for Analyze / Live chart / Add to My stocks. |
+| **Dashboard** | Live scanner table (choose a profile, refreshes every 30 s, `NEW` badge for names that just entered), plus the AI agent's current signal for your TradingView chart. A category bar (Tech, Mining & materials, Energy, Health, Retail, Consumer, Finance, Industrials, Communications, Utilities, Other) narrows the list; each row shows its category, the analyst consensus and the next earnings date with ☀ before the open or 🌙 after the close. Each row also shows a **Call** (STRONG BUY or STRONG SELL for a confirmed breakout or breakdown that TradingView's technical rating agrees with, otherwise the technical rating: Strong Buy … Strong Sell), whether the stock **can go** long, short, either or neither, and the entry, stop and target for that side. Click any symbol to analyse it, or right-click for Analyze / Live chart / Add to My stocks. |
 | **Quant Lab** | Six research agents test published intraday strategies on each stock you select from My stocks, using its last 60 days of 5-minute bars, and give today's side, entry, stop, target and exit time. They keep a memory, check their earlier plans against what happened, and update the playbook. See [Quant Lab](#quant-lab-tested-intraday-plans-from-research-agents). |
 | **Today's Targets** | Intraday **BUY**, **SHORT** and **WATCH** signals for stocks with a reason to move today (earnings beats and misses, analyst calls, regulators, debt and offerings, deals, guidance), spread across sectors. Refreshed before the open and after the close; the picks go into My stocks marked AUTO. See [Today's targets](#todays-targets-intraday-buy-and-short-signals). |
 | **Today's Movers** | Stocks likely to move today and why: catalyst (Earnings, Deal/M&A, Analyst, Regulatory, Guidance…), pre-market move, gap, relative volume, investor mood, and headlines with links. Runs on its own every weekday at 08:45 New York time. **✨ AI morning brief** asks Claude for a ranked summary. |
@@ -460,12 +460,22 @@ Daily strategies are tested on 3 years of daily bars, one of them for warm-up. I
 
 **Safety rules,** enforced in the trading engine:
 
-- Every trade has a stop (a bracket order at the broker).
+- Every trade has a stop: a bracket order at the broker in regular hours, or watched by tvscan in the pre-market and after hours.
 - Position size is cut so a stop-out loses no more than your limit.
 - After the daily loss limit it closes everything and stops for the day.
 - Intraday trades close 10 minutes before the close.
 - It never trades a stock you already hold at the broker, and it only closes positions it opened itself.
 - **Close all algo positions** flattens everything at once.
+
+**When it trades:**
+
+- Every 30 seconds it reads live prices, checks the stops and targets of open positions, then runs each strategy on each stock.
+- Daily strategies use the last completed daily close, and each close is acted on once. In the regular session that is from 9:35 ET. With **pre-market and after hours** switched on (section 1, US stocks only), it acts from 16:15 ET on the day's close, or in the pre-market from 4:00 ET. A signal that arrives before its window opens waits for it.
+- Hourly strategies trade in the regular session only.
+- In the pre-market and after hours, brokers take limit orders only and do not trigger stop orders, so the algo sends a plain limit order and watches the stop and target itself. Keep tvscan open while it holds such a position.
+- An entry order that has not filled after 30 minutes is cancelled, and no position is recorded.
+
+**Live board:** the top of the tab shows every stock × strategy. For each one it shows the live price (pre-market or after-hours price in those hours), what the strategy reads now (RSI, bands, Supertrend line and how far away), whether there is a signal, and what the algo will do next. It also shows the market phase and when the next session opens. While the algo is stopped, the board is a preview of what it would do. Each row also has a **Call** (STRONG BUY / BUY / SELL / STRONG SELL when there is a signal, strong when TradingView's technical rating agrees; WAIT or HOLD otherwise), the side the strategy **can go** (long, short or either, which depends on the trend), the planned **entry, stop and target** (an entry marked `~` is approximate because the trigger is an indicator, not a price), and the stock's TradingView technical rating with the analysts' consensus on hover.
 
 The algo runs while tvscan is open. Its positions and trade log are kept in `~/.config/tvscan/algo_state.json`.
 

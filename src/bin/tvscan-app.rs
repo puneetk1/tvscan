@@ -630,6 +630,7 @@ impl App {
                 stop_loss: None,
                 take_profit: None,
                 tif: "DAY".into(),
+                outside_rth: false,
             },
             use_stop: true,
             use_target: true,
@@ -891,6 +892,7 @@ impl App {
             self.rt.spawn(async move {
                 tokio::time::sleep(Duration::from_secs(10)).await;
                 let mut engine = Engine::default();
+                let mut last_preview: Option<Instant> = None;
                 loop {
                     let c = cfg.lock().unwrap().clone();
                     let cmd = lock(&s).algo_cmd.take();
@@ -925,6 +927,21 @@ impl App {
                         let _ = st.save();
                         lock(&s).algo = st;
                         algo_events(&s, &c, evs);
+                        ctx.request_repaint();
+                    } else if last_preview.map(|t: Instant| t.elapsed() > Duration::from_secs(60)).unwrap_or(true) {
+                        // Stopped: keep the live board current as a preview of what it would do.
+                        last_preview = Some(Instant::now());
+                        let syms = algo_symbols(&c);
+                        let mut st = lock(&s).algo.clone();
+                        engine.preview(&sc, &c.algo, &syms, &mut st).await;
+                        st.status = "Stopped: press Start to trade. The board below previews what it would do.".into();
+                        let mut g = lock(&s);
+                        g.algo.board = st.board;
+                        g.algo.board_time = st.board_time;
+                        g.algo.phase = st.phase;
+                        g.algo.next = st.next;
+                        g.algo.status = st.status;
+                        drop(g);
                         ctx.request_repaint();
                     }
                     tokio::select! {
@@ -1440,12 +1457,55 @@ fn plan_levels(p: &Plan) -> String {
     }
 }
 
+/// Strong Buy … Strong Sell: a confirmed breakout / breakdown, strong when TradingView's
+/// technical rating agrees; otherwise the technical rating itself.
+fn plan_call(p: Option<&Plan>, rating: Option<f64>) -> (&'static str, egui::Color32) {
+    let r = rating.unwrap_or(0.0);
+    match p.map(|p| p.stance) {
+        Some(Stance::Enter) => (if r >= 0.1 { "STRONG BUY" } else { "BUY" }, GREEN),
+        Some(Stance::Exit) => (if r <= -0.1 { "STRONG SELL" } else { "SELL" }, RED),
+        _ => match rating {
+            Some(x) if x >= 0.5 => ("Strong Buy", GREEN),
+            Some(x) if x >= 0.1 => ("Buy", GREEN),
+            Some(x) if x > -0.1 => ("Neutral", NEUTRAL),
+            Some(x) if x > -0.5 => ("Sell", RED),
+            Some(_) => ("Strong Sell", RED),
+            None => ("—", NEUTRAL),
+        },
+    }
+}
+
+/// Entry / stop / target for the side the trend allows.
+fn side_levels(p: &Plan) -> (String, egui::Color32) {
+    let long = p.long_levels.map(|[e, s, t]| format!("{} {e:.2} · stop {s:.2} · tgt {t:.2}", if p.stance == Stance::Enter { "buy" } else { "buy >" }));
+    let short = match (p.short_entry, p.short_stop, p.short_target) {
+        (Some(e), Some(s), Some(t)) => Some(format!("{} {e:.2} · stop {s:.2} · tgt {t:.2}", if p.stance == Stance::Exit { "short" } else { "short <" })),
+        _ => None,
+    };
+    match p.side.as_str() {
+        "Long" => (long.unwrap_or_else(|| plan_levels(p)), GREEN),
+        "Short" => (short.unwrap_or_else(|| plan_levels(p)), RED),
+        "Long or short" => match (long, short) {
+            (Some(l), Some(s)) => (format!("{l}  |  {s}"), NEUTRAL),
+            _ => (plan_levels(p), NEUTRAL),
+        },
+        "None" => (format!("stay out · exit < {:.2}", p.exit_below), AMBER),
+        _ => (plan_levels(p), stance_color(p.stance)),
+    }
+}
+
 /// Small coloured stance tag; hover shows the full plan.
 fn plan_tag(ui: &mut egui::Ui, p: &Plan) -> egui::Response {
     let r = chip(ui, p.stance.label(), stance_color(p.stance));
     let mut tip = p.headline.clone();
     if let (Some(e), Some(s), Some(t)) = (p.entry, p.stop, p.target) {
         tip.push_str(&format!("\nEntry {e:.2} · stop {s:.2} · target {t:.2}"));
+    }
+    if let (Some(e), Some(s), Some(t)) = (p.short_entry, p.short_stop, p.short_target) {
+        tip.push_str(&format!("\nShort side: below {e:.2} · stop {s:.2} · target {t:.2}"));
+    }
+    if !p.side.is_empty() {
+        tip.push_str(&format!("\nCan go: {}", p.side));
     }
     tip.push_str(&format!("\nHolders: exit on a close below {:.2}", p.exit_below));
     for w in &p.why {
@@ -2158,13 +2218,27 @@ impl App {
             .column(Column::exact(28.0))
             .column(Column::auto().at_least(60.0))
             .column(Column::auto().at_least(78.0))
+            .column(Column::auto().at_least(86.0))
+            .column(Column::auto().at_least(70.0))
             .columns(Column::auto().at_least(64.0), 9)
             .column(Column::auto().at_least(150.0))
             .column(Column::remainder())
             .header(26.0, |mut h| {
-                for t in ["#", "Symbol", "Plan", "Price", "Chg%", "Gap%", "Volume", "RelVol", "MCap", "RSI", "Analysts", "Earnings", "Entry / stop / target", "Category"] {
+                for t in ["#", "Symbol", "Plan", "Call", "Can go", "Price", "Chg%", "Gap%", "Volume", "RelVol", "MCap", "RSI", "Analysts", "Earnings", "Entry / stop / target", "Category"] {
                     h.col(|ui| {
-                        ui.label(RichText::new(t).strong().weak());
+                        let l = ui.label(RichText::new(t).strong().weak());
+                        match t {
+                            "Call" => {
+                                l.on_hover_text("STRONG BUY / STRONG SELL: a confirmed breakout (or breakdown) and TradingView's technical rating agrees. Otherwise TradingView's technical rating: Strong Buy, Buy, Neutral, Sell, Strong Sell.");
+                            }
+                            "Can go" => {
+                                l.on_hover_text("Which side the trend allows: Long (uptrend or a long setup), Short (downtrend or a breakdown), Long or short, or None (choppy or stay away).");
+                            }
+                            "Entry / stop / target" => {
+                                l.on_hover_text("For the side in 'Can go': buy on a close above (or short on a close below) the entry, the stop, and the target at the plan's reward:risk.");
+                            }
+                            _ => {}
+                        }
                     });
                 }
             })
@@ -2208,6 +2282,23 @@ impl App {
                         }
                     });
                     row.col(|ui| {
+                        let (call, col) = plan_call(pl, r.rating);
+                        let l = ui.label(RichText::new(call).color(col).strong());
+                        if let Some(x) = r.rating {
+                            l.on_hover_text(format!("TradingView technical rating {x:+.2} (−1 strong sell … +1 strong buy)"));
+                        }
+                    });
+                    row.col(|ui| {
+                        if let Some(p) = pl {
+                            let col = match p.side.as_str() {
+                                "Long" => GREEN,
+                                "Short" => RED,
+                                _ => NEUTRAL,
+                            };
+                            ui.label(RichText::new(if p.side.is_empty() { "—" } else { p.side.as_str() }).color(col));
+                        }
+                    });
+                    row.col(|ui| {
                         ui.label(num(r.close, 2));
                     });
                     row.col(|ui| pct(ui, r.change_pct));
@@ -2229,7 +2320,8 @@ impl App {
                     row.col(|ui| earnings_cell(ui, r.earnings_ts, r.earnings_time));
                     row.col(|ui| {
                         if let Some(p) = pl {
-                            ui.label(RichText::new(plan_levels(p)).color(stance_color(p.stance))).on_hover_text(&p.headline);
+                            let (txt, col) = side_levels(p);
+                            ui.label(RichText::new(txt).color(col)).on_hover_text(&p.headline);
                         }
                     });
                     row.col(|ui| {
