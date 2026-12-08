@@ -119,6 +119,9 @@ impl App {
                 "feed_errors": g.news_errors,
             }),
             Tab::Agent => json!({
+                "market_list": tvscan_agent_market(self),
+                "picked_stock": self.agent_desk.pick.lock().unwrap().research.as_ref().map(|r| r.context()),
+                "agent_watching_pick": g.agent_pick,
                 "watching": g.agent_symbol,
                 "signal": val(&g.agent_signal, 20),
                 "events": g.agent_events.iter().rev().take(30).map(|e| json!({
@@ -288,4 +291,8 @@ impl App {
             });
         }
     }
+}
+
+fn tvscan_agent_market(app: &App) -> &'static str {
+    super::agent_ui::MARKETS[app.agent_desk.market].0
 }

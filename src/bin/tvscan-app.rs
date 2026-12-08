@@ -50,6 +50,8 @@ mod alerts_ui;
 mod algo_ui;
 #[path = "../app_ui/assist.rs"]
 mod assist_ui;
+#[path = "../app_ui/agent.rs"]
+mod agent_ui;
 
 // ───────────────────────────── theme ─────────────────────────────
 
@@ -442,6 +444,8 @@ struct Shared {
     chart: Option<ChartInfo>,
     agent_signal: Option<Signal>,
     agent_symbol: String,
+    /// Stock picked on the AI Agent tab for the agent to watch (wins over the TradingView chart).
+    agent_pick: Option<String>,
     agent_events: Vec<AgentEvent>,
     ib_status: Option<ibkr::Status>,
     ib_accounts: Vec<String>,
@@ -588,6 +592,7 @@ struct App {
     algo_kick: Arc<tokio::sync::Notify>,
     /// "Ask AI" side panel shown on every tab.
     assist: assist_ui::Assist,
+    agent_desk: agent_ui::AgentDesk,
 }
 
 impl App {
@@ -665,6 +670,7 @@ impl App {
             live_word: String::new(),
             algo_kick: Arc::new(tokio::sync::Notify::new()),
             assist: Default::default(),
+            agent_desk: Default::default(),
         };
         app.start_background(ctx);
         app
@@ -697,7 +703,8 @@ impl App {
                         .await
                         .ok()
                         .flatten();
-                    let sym = chart.as_ref().and_then(|x| x.symbol.clone());
+                    let picked = lock(&s).agent_pick.clone();
+                    let sym = picked.or_else(|| chart.as_ref().and_then(|x| x.symbol.clone()));
                     {
                         let mut g = lock(&s);
                         g.chart = chart;
@@ -3827,87 +3834,6 @@ impl App {
                 }
             });
         });
-    }
-
-    fn ui_agent(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.heading("AI agent");
-        ui.label(RichText::new(
-            "The agent watches the chart open in TradingView. Every few minutes (and whenever you switch symbol) it pulls price history, \
-             applies EMA 20/50/200, RSI, MACD, ADX, Choppiness, Bollinger Bands, ATR and volume, and signals breakouts (BUY), \
-             breakdowns (SELL), setups to WATCH and conditions to AVOID. It never trades on its own.",
-        ).weak());
-        let mut c = self.cfg();
-        let mut changed = false;
-        ui.horizontal(|ui| {
-            changed |= ui.checkbox(&mut c.ai.auto_agent, "Agent on").changed();
-            ui.label("check every");
-            changed |= ui.add(egui::DragValue::new(&mut c.ai.agent_interval_min).range(1..=60).suffix(" min")).changed();
-            changed |= ui.checkbox(&mut c.ai.agent_uses_claude, "Ask the AI to confirm BUY/SELL signals").changed();
-        });
-        if changed {
-            self.edit.ai = c.ai.clone();
-            *self.cfg.lock().unwrap() = c.clone();
-            let _ = c.save_user();
-        }
-        let g = lock(&self.s);
-        if let Some(sig) = &g.agent_signal {
-            ui.horizontal(|ui| {
-                ui.label("Now watching");
-                ui.label(RichText::new(&sig.symbol).strong());
-                badge(ui, sig.action.label(), action_color(sig.action));
-                ui.label(format!("score {:.0}", sig.score));
-            });
-            let p = g.plans.get(&sig.symbol).cloned().unwrap_or_else(|| plan::from_signal(sig, None, &signals::Params::default()));
-            card(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.strong("Chart trade plan");
-                    badge(ui, p.stance.label(), stance_color(p.stance));
-                });
-                ui.label(RichText::new(&p.headline).color(stance_color(p.stance)));
-                let mut lv = vec![];
-                if let (Some(e), Some(st), Some(t)) = (p.entry, p.stop, p.target) {
-                    lv.push(format!("entry {e:.2} · stop {st:.2} · target {t:.2}"));
-                }
-                lv.push(format!("holders exit below {:.2}", p.exit_below));
-                for z in &sig.avoid_zones {
-                    lv.push(format!("avoid {:.2}–{:.2}", z.low, z.high));
-                }
-                ui.label(RichText::new(lv.join(" · ")).weak());
-            });
-        } else if g.chart.is_none() {
-            ui.label(RichText::new("Open a chart on tradingview.com in Chrome, Brave, Edge, Arc or Safari.").color(AMBER));
-            if ui.button("Open TradingView").clicked() {
-                let bc = self.cfg().browser;
-                std::thread::spawn(move || {
-                    let _ = browser::open_chart(&bc, None);
-                });
-            }
-        }
-        ui.separator();
-        ui.strong("Signal log");
-        let mut open = None;
-        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
-            for (i, e) in g.agent_events.iter().enumerate() {
-                card(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(&e.time).weak());
-                        if ui.link(RichText::new(&e.symbol).strong()).clicked() {
-                            open = Some(e.symbol.clone());
-                        }
-                        badge(ui, e.action.label(), action_color(e.action));
-                        ui.label(format!("score {:.0}", e.score));
-                        ui.label(RichText::new(&e.note).weak());
-                    });
-                    if let Some(a) = &e.ai {
-                        egui::CollapsingHeader::new(format!("AI: {}", a.verdict)).id_salt(format!("ag{i}")).show(ui, |ui| markdown(ui, &a.text));
-                    }
-                });
-            }
-        });
-        drop(g);
-        if let Some(s) = open {
-            self.analyze(ctx, s);
-        }
     }
 
     fn ui_trade(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
