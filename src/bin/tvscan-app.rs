@@ -55,11 +55,31 @@ mod assist_ui;
 mod agent_ui;
 #[path = "../app_ui/nav.rs"]
 mod nav_ui;
+#[path = "../app_ui/algo_guide.rs"]
+mod algo_guide_ui;
+#[path = "../app_ui/broker_connect.rs"]
+mod broker_connect_ui;
 
 // ───────────────────────────── theme ─────────────────────────────
 
 /// Colour theme: a calm dark navy (default) or a soft light paper theme,
 /// with larger text and more breathing room than egui's defaults.
+/// Use the Mac system font (SF Pro, the font of macOS itself) when it is there; it is easier to
+/// read than egui's built-in font. egui's own fonts stay as fallbacks for symbols and emoji.
+fn install_fonts(ctx: &egui::Context) {
+    use egui::{FontData, FontDefinitions, FontFamily};
+    let mut fonts = FontDefinitions::default();
+    let mut add = |name: &str, path: &str, fam: FontFamily| {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert(name.into(), std::sync::Arc::new(FontData::from_owned(bytes)));
+            fonts.families.entry(fam).or_default().insert(0, name.into());
+        }
+    };
+    add("sf", "/System/Library/Fonts/SFNS.ttf", FontFamily::Proportional);
+    add("sfmono", "/System/Library/Fonts/SFNSMono.ttf", FontFamily::Monospace);
+    ctx.set_fonts(fonts);
+}
+
 fn apply_theme(ctx: &egui::Context, theme: &str) {
     use egui::{FontFamily, FontId, Stroke, TextStyle};
     let light = theme == "light";
@@ -71,7 +91,7 @@ fn apply_theme(ctx: &egui::Context, theme: &str) {
             rgb(255, 255, 255), // cards / popups
             rgb(237, 240, 245), // text boxes, plot area
             rgb(214, 219, 228), // borders
-            rgb(28, 34, 46),    // text
+            rgb(22, 27, 38),    // text
             rgb(98, 108, 125),  // secondary text
             rgb(232, 236, 242),
             rgb(220, 226, 235),
@@ -84,7 +104,7 @@ fn apply_theme(ctx: &egui::Context, theme: &str) {
             rgb(26, 32, 46),
             rgb(11, 14, 21),
             rgb(39, 47, 64),
-            rgb(222, 228, 238),
+            rgb(228, 233, 242),
             rgb(142, 152, 171),
             rgb(32, 40, 56),
             rgb(42, 52, 72),
@@ -125,6 +145,9 @@ fn apply_theme(ctx: &egui::Context, theme: &str) {
     v.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, text);
     v.widgets.active.fg_stroke = Stroke::new(1.5_f32, text);
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, line);
+    // egui draws secondary ("weak") text halfway between the text colour and this one, so this
+    // sets how readable hints and labels are: about (165,175,192) on dark, (82,92,110) on light.
+    v.widgets.noninteractive.weak_bg_fill = if light { rgb(136, 150, 174) } else { rgb(108, 122, 146) };
     // Pin the theme so macOS light/dark mode does not override it.
     let pref = if light { egui::Theme::Light } else { egui::Theme::Dark };
     ctx.set_visuals_of(pref, v);
@@ -438,6 +461,8 @@ enum AlgoCmd {
 #[derive(Default)]
 struct Shared {
     busy: Busy,
+    /// Today's session times per market from the exchange feed, refreshed every few minutes.
+    live_hours: HashMap<tvscan::market::Market, tvscan::market::LiveHours>,
     scan: Vec<Row>,
     scan_matched: usize,
     scan_time: String,
@@ -593,6 +618,8 @@ struct App {
     act_filter: Option<Role>,
     alp_key_input: String,
     alp_secret_input: String,
+    /// Tiger private key being pasted (cleared once saved to the keychain).
+    tiger_key_input: String,
     has_tr_key: bool,
     ideas_list: &'static str,
     ideas_cat: Category,
@@ -623,6 +650,7 @@ impl App {
         let cfg_a = Arc::new(Mutex::new(cfg.clone()));
         let skills = skills::discover(&cfg.claude);
         let ctx = cc.egui_ctx.clone();
+        install_fonts(&ctx);
         apply_theme(&ctx, &cfg.general.theme);
         let pool = Pool::new(sc.clone(), &cfg.pool);
 
@@ -668,6 +696,7 @@ impl App {
             act_filter: None,
             alp_key_input: String::new(),
             alp_secret_input: String::new(),
+            tiger_key_input: String::new(),
             has_tr_key: tipranks::api_key().is_some(),
             ideas_list: "top_rated",
             ideas_cat: Category::All,
@@ -698,6 +727,24 @@ impl App {
     // ───────── background loops ─────────
 
     fn start_background(&self, ctx: egui::Context) {
+        // 0. live market hours (pre / regular / post) for the market bar
+        {
+            let (sc, s, ctx) = (self.sc.clone(), self.s.clone(), ctx.clone());
+            self.rt.spawn(async move {
+                loop {
+                    for mk in tvscan::market::Market::ALL {
+                        match tvscan::market::LiveHours::fetch(sc.http(), mk).await {
+                            Ok(h) => {
+                                lock(&s).live_hours.insert(mk, h);
+                            }
+                            Err(_) => {} // keep the last good times; the timetable covers gaps
+                        }
+                    }
+                    ctx.request_repaint();
+                    tokio::time::sleep(Duration::from_secs(180)).await;
+                }
+            });
+        }
         // 1. live scanner
         {
             let (sc, s, cfg, profile, ctx) = (self.sc.clone(), self.s.clone(), self.cfg.clone(), self.profile.clone(), ctx.clone());
@@ -1286,6 +1333,9 @@ impl App {
         match b.kind.as_str() {
             "alpaca" => format!("Alpaca ({})", if b.alpaca_paper { "paper" } else { "live" }),
             "other" => if b.other_name.is_empty() { "your broker".into() } else { b.other_name },
+            "moomoo" => format!("moomoo ({})", if b.moomoo_paper { "paper" } else { "live" }),
+            "tiger" => "Tiger Brokers".into(),
+            "saxo" => format!("Saxo ({})", if b.saxo_live { "LIVE" } else { "SIM" }),
             _ => "Interactive Brokers".into(),
         }
     }
@@ -1295,8 +1345,58 @@ impl App {
         match self.broker().as_str() {
             "alpaca" => self.cfg().broker.alpaca_paper,
             "other" => false,
+            "moomoo" => self.cfg().broker.moomoo_paper,
+            "tiger" => { let a = self.cfg().broker.tiger_account; a.len() >= 17 && a.chars().all(|c| c.is_ascii_digit()) }
+            "saxo" => !self.cfg().broker.saxo_live,
             _ => ibkr::is_paper(&self.account),
         }
+    }
+
+    /// moomoo / Tiger / Saxo connection for manual orders, when one of those is chosen.
+    fn api_broker(&self) -> Option<Result<tvscan::brokers::Api, String>> {
+        tvscan::brokers::Api::from_cfg(self.sc.http(), &self.cfg().broker, true)
+    }
+
+    fn api_refresh(&self, ctx: &egui::Context) {
+        let a = match self.api_broker() {
+            Some(Ok(a)) => a,
+            Some(Err(e)) => {
+                let mut g = lock(&self.s);
+                g.ib_status = None;
+                g.ib_msg = e;
+                return;
+            }
+            None => return,
+        };
+        let (s, ctx) = (self.s.clone(), ctx.clone());
+        lock(&s).busy.ibkr = true;
+        self.spawn(async move {
+            let sum = a.summary().await;
+            let (pos, ords) = tokio::join!(a.positions(), a.orders());
+            let mut g = lock(&s);
+            g.busy.ibkr = false;
+            match sum {
+                Ok(m) => {
+                    g.ib_status = Some(ibkr::Status { authenticated: true, connected: true, competing: false, message: m });
+                    g.ib_accounts = vec![a.name()];
+                    let mut notes = vec![];
+                    match pos {
+                        Ok(p) => g.ib_positions = p,
+                        Err(e) => notes.push(format!("positions: {e:#}")),
+                    }
+                    match ords {
+                        Ok(o) => g.ib_orders = o,
+                        Err(e) => notes.push(format!("orders: {e:#}")),
+                    }
+                    g.ib_msg = notes.join(" · ");
+                }
+                Err(e) => {
+                    g.ib_status = None;
+                    g.ib_msg = format!("{e:#}");
+                }
+            }
+            ctx.request_repaint();
+        });
     }
 
     fn alpaca(&self) -> Option<Alpaca> {
@@ -1343,6 +1443,9 @@ impl App {
         }
         if self.broker() == "other" {
             return;
+        }
+        if matches!(self.broker().as_str(), "moomoo" | "tiger" | "saxo") {
+            return self.api_refresh(ctx);
         }
         let c = self.cfg().ibkr;
         if c.mode == "tws" {
@@ -1415,6 +1518,29 @@ impl App {
                     g.ib_orders = o.unwrap_or_default();
                 }
                 c2.request_repaint();
+            });
+            return;
+        }
+        if let Some(r) = self.api_broker() {
+            let a = match r {
+                Ok(a) => a,
+                Err(e) => {
+                    lock(&self.s).ib_msg = e;
+                    return;
+                }
+            };
+            let (s, ctx2) = (self.s.clone(), ctx.clone());
+            lock(&s).busy.ibkr = true;
+            self.spawn(async move {
+                let r = a.place(&t).await;
+                apply_outcome(&s, &ctx2, r, &t.describe());
+                lock(&s).busy.ibkr = false;
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                let (p, o) = tokio::join!(a.positions(), a.orders());
+                let mut g = lock(&s);
+                g.ib_positions = p.unwrap_or_default();
+                g.ib_orders = o.unwrap_or_default();
+                ctx2.request_repaint();
             });
             return;
         }
@@ -1899,7 +2025,10 @@ fn algo_venue(c: &Config, s: &S, http: &reqwest::Client) -> Result<Venue, String
             Ok(Venue::Tws(t, acct))
         }
         "ibkr" => Err("The auto-trader works with IB Gateway / TWS (socket API), not the Client Portal gateway: switch the IBKR connection in Settings.".into()),
-        _ => Err("The auto-trader needs Alpaca or Interactive Brokers (IB Gateway); other brokers can't take orders from tvscan.".into()),
+        _ => match tvscan::brokers::Api::from_cfg(http, &c.broker, false) {
+            Some(r) => r.map(Venue::Api),
+            None => Err("The auto-trader needs a broker tvscan connects to directly (IBKR, moomoo, Tiger, Saxo or Alpaca). This one only takes orders you place yourself.".into()),
+        },
     }
 }
 
@@ -3815,35 +3944,13 @@ impl App {
     fn ui_trade(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         lock(&self.s).trade_account = self.account.clone();
         ui.label(RichText::new("Orders here are only sent after you review and confirm them. Agents never place orders; only Algo trading trades on its own, after you press Start.").weak().small());
-        ui.horizontal(|ui| {
-            ui.label("Broker");
-            let before = self.edit.broker.kind.clone();
-            for (k, l) in [("ibkr", "Interactive Brokers"), ("alpaca", "Alpaca"), ("other", "Any other broker")] {
-                ui.selectable_value(&mut self.edit.broker.kind, k.to_string(), l);
-            }
-            if self.edit.broker.kind != before {
-                self.cfg.lock().unwrap().broker = self.edit.broker.clone();
-                let _ = self.cfg().save_user();
-                let mut g = lock(&self.s);
-                g.ib_status = None;
-                g.ib_accounts.clear();
-                g.ib_positions.clear();
-                g.ib_orders.clear();
-                g.ib_msg.clear();
-                drop(g);
-                self.account.clear();
-                if self.edit.broker.kind == "alpaca" {
-                    self.alpaca_refresh(ctx);
-                }
-            }
-        });
+        self.ui_broker_picker(ui, ctx);
         ui.add_space(4.0);
-        if self.edit.broker.kind == "alpaca" {
-            self.ui_alpaca_connect(ui, ctx);
-        } else if self.edit.broker.kind == "other" {
-            self.ui_other_broker(ui);
-        } else {
-            self.ui_ibkr_connect(ui, ctx);
+        match self.edit.broker.kind.as_str() {
+            "alpaca" => self.ui_alpaca_connect(ui, ctx),
+            "other" => self.ui_other_broker(ui),
+            "moomoo" | "tiger" | "saxo" => self.ui_api_broker_connect(ui, ctx),
+            _ => self.ui_ibkr_connect(ui, ctx),
         }
         self.ui_trade_body(ui, ctx);
     }
@@ -3888,26 +3995,72 @@ impl App {
         });
     }
 
-    fn ui_other_broker(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("For any broker without a connection here: tvscan builds and checks the order (size, stop, target, max loss), then copies it and opens your broker so you can enter it there.").weak());
-        ui.horizontal(|ui| {
-            ui.label("Broker");
-            let shown = if self.edit.broker.other_name.is_empty() { "choose…".to_string() } else { self.edit.broker.other_name.clone() };
-            let mut changed = false;
-            egui::ComboBox::from_id_salt("other_broker").selected_text(shown).show_ui(ui, |ui| {
-                for (n, u) in alpaca::OTHER_BROKERS {
-                    if ui.selectable_label(self.edit.broker.other_name == *n, *n).clicked() {
-                        self.edit.broker.other_name = n.to_string();
-                        if !u.is_empty() {
-                            self.edit.broker.other_url = u.to_string();
+    /// Broker choice: direct connections first, then brokers tvscan prepares orders for.
+    fn ui_broker_picker(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        use tvscan::brokers::{Link, BROKERS};
+        let cur = tvscan::brokers::find(&self.edit.broker.kind, &self.edit.broker.other_name);
+        let before = (self.edit.broker.kind.clone(), self.edit.broker.other_name.clone());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Broker").strong());
+            let shown = cur.map(|b| b.name).unwrap_or("choose your broker…");
+            egui::ComboBox::from_id_salt("broker_pick").width(260.0).selected_text(shown).height(520.0).show_ui(ui, |ui| {
+                for (head, link) in [("CONNECT DIRECTLY: orders sent from tvscan", Link::Api), ("PREPARED ORDER: you place it in the broker's app (no API)", Link::Prepared)] {
+                    ui.label(RichText::new(head).small().strong().color(NEUTRAL));
+                    for b in BROKERS.iter().filter(|b| b.link == link) {
+                        let on = cur.map(|c| c.name == b.name).unwrap_or(false);
+                        let label = format!("{}   ·  {} · {}", b.name, b.region, b.markets());
+                        if ui.selectable_label(on, label).clicked() {
+                            self.edit.broker.kind = b.key.to_string();
+                            if b.link == Link::Prepared {
+                                self.edit.broker.other_name = b.name.to_string();
+                                self.edit.broker.other_url = b.url.to_string();
+                            }
                         }
-                        changed = true;
                     }
+                    ui.separator();
                 }
             });
+            if let Some(b) = cur {
+                match b.link {
+                    Link::Api => badge(ui, "DIRECT", GREEN),
+                    Link::Prepared => badge(ui, "PREPARED ORDER", AMBER),
+                };
+                chip(ui, &b.markets(), BLUE);
+                if b.paper {
+                    chip(ui, "paper account available", PURPLE);
+                }
+            }
+        });
+        if let Some(b) = cur {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(match b.link {
+                    Link::Api => format!("tvscan connects to {} directly. You need: {}", b.name, b.needs),
+                    Link::Prepared => format!("{} has no trading API for customers. tvscan builds and checks each order (size, stop, target, max loss), copies it and opens {} so you can place it there.", b.name, b.name),
+                }).weak());
+                ui.hyperlink_to(if b.link == Link::Api { "Setup page" } else { "Open broker" }, b.url);
+            });
+        }
+        if (self.edit.broker.kind.clone(), self.edit.broker.other_name.clone()) != before {
+            self.cfg.lock().unwrap().broker = self.edit.broker.clone();
+            let _ = self.cfg().save_user();
+            let mut g = lock(&self.s);
+            g.ib_status = None;
+            g.ib_accounts.clear();
+            g.ib_positions.clear();
+            g.ib_orders.clear();
+            g.ib_msg.clear();
+            drop(g);
+            self.account.clear();
+            if self.edit.broker.kind == "alpaca" {
+                self.alpaca_refresh(ctx);
+            }
+        }
+    }
+
+    fn ui_other_broker(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
             ui.label("Trading page");
-            changed |= ui.add(egui::TextEdit::singleline(&mut self.edit.broker.other_url).desired_width(320.0).hint_text("https://…")).lost_focus();
-            if changed {
+            if ui.add(egui::TextEdit::singleline(&mut self.edit.broker.other_url).desired_width(360.0).hint_text("https://…")).lost_focus() {
                 self.cfg.lock().unwrap().broker = self.edit.broker.clone();
                 let _ = self.cfg().save_user();
             }
@@ -4137,7 +4290,20 @@ impl App {
             }
             let tws_conn = lock(&self.s).tws.clone().filter(|_| self.edit.ibkr.mode == "tws" && self.broker() == "ibkr");
             let alp = if self.broker() == "alpaca" { self.alpaca() } else { None };
-            if let (Some(id), Some(a)) = (cancel.clone(), alp) {
+            let api = self.api_broker().and_then(|r| r.ok());
+            if let (Some(id), Some(a)) = (cancel.clone(), api) {
+                let (s, ctx2) = (self.s.clone(), ctx.clone());
+                self.spawn(async move {
+                    let r = a.cancel(&id).await;
+                    lock(&s).ib_msg = match r {
+                        Ok(_) => format!("Cancel requested for order {id}"),
+                        Err(e) => format!("Cancel failed: {e:#}"),
+                    };
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                    lock(&s).ib_orders = a.orders().await.unwrap_or_default();
+                    ctx2.request_repaint();
+                });
+            } else if let (Some(id), Some(a)) = (cancel.clone(), alp) {
                 let (s, ctx2) = (self.s.clone(), ctx.clone());
                 self.spawn(async move {
                     let r = a.cancel(&id).await;
@@ -4781,7 +4947,8 @@ impl App {
         if st.agents.iter().any(|a| a.busy) || st.cycle_running {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
-        egui::SidePanel::right("activity").resizable(true).default_width(430.0).show_inside(ui, |ui| {
+        let act_w = (ui.available_width() * 0.4).clamp(260.0, 430.0);
+        egui::SidePanel::right("activity").resizable(true).default_width(act_w).max_width(ui.available_width() * 0.55).show_inside(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.strong("Live activity");
                 if st.cycle_running {
@@ -4817,9 +4984,11 @@ impl App {
                 }
             });
         });
+        // Keep the left side inside its own area so nothing draws over the activity panel.
+        let left = ui.max_rect();
+        ui.set_clip_rect(left.intersect(ui.clip_rect()));
         let mut c = self.cfg();
         ui.horizontal_wrapped(|ui| {
-            
             let mut changed = ui.checkbox(&mut c.pool.enabled, "Running").changed();
             ui.label(format!("· workers {}/{} busy", st.workers_busy, st.workers));
             ui.label(format!("· last cycle {}", ago(st.last_cycle)));
@@ -4844,7 +5013,7 @@ impl App {
                 ui.spinner();
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Sizing: account $");
             let mut changed = ui.add(egui::DragValue::new(&mut c.pool.account_size).range(100.0..=1e8).speed(100.0)).changed();
             ui.label("risk per trade");
@@ -4853,7 +5022,7 @@ impl App {
             changed |= ui.add(egui::DragValue::new(&mut c.pool.max_position_pct).range(1.0..=100.0).suffix("%")).changed();
             ui.label("watchlist");
             let mut wl = c.pool.watchlist.join(", ");
-            if ui.add(egui::TextEdit::singleline(&mut wl).desired_width(240.0).hint_text("NVDA, AAPL")).changed() {
+            if ui.add(egui::TextEdit::singleline(&mut wl).desired_width(200.0).hint_text("NVDA, AAPL")).changed() {
                 c.pool.watchlist = wl.split(',').map(|x| x.trim().to_uppercase()).filter(|x| !x.is_empty()).collect();
                 changed = true;
             }
@@ -4868,8 +5037,10 @@ impl App {
 
         // Agents: what each one is doing right now (two rows of three cards).
         let weights = self.pool.journal.lock().unwrap().weights.clone();
-        let card_w = ((ui.available_width() - 24.0) / 3.0).max(180.0);
-        egui::Grid::new("agent_cards").num_columns(3).spacing([8.0, 8.0]).show(ui, |ui| {
+        let avail = ui.available_width();
+        let cols = ((avail / 210.0).floor() as usize).clamp(1, 3);
+        let card_w = (avail - 10.0 * (cols as f32 - 1.0)) / cols as f32 - 2.0;
+        egui::Grid::new("agent_cards").num_columns(cols).spacing([8.0, 8.0]).show(ui, |ui| {
             for (n, a) in st.agents.iter().enumerate() {
                 let col = role_color(a.role);
                 egui::Frame::new()
@@ -4902,7 +5073,7 @@ impl App {
                             });
                         });
                     });
-                if n % 3 == 2 {
+                if n % cols == cols - 1 {
                     ui.end_row();
                 }
             }

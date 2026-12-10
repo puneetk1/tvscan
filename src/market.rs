@@ -180,6 +180,40 @@ pub struct Status {
     pub note: Option<String>,
     /// Next change: ("Regular session opens", unix time).
     pub next: Option<(String, i64)>,
+    /// True when today's session times came from the exchange feed (Yahoo Finance), false when
+    /// they come from the built-in timetable.
+    pub live: bool,
+}
+
+/// Today's session times for a market as the exchange feed reports them (unix seconds).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiveHours {
+    pub pre: (i64, i64),
+    pub regular: (i64, i64),
+    pub post: (i64, i64),
+    /// When this was fetched.
+    pub fetched: i64,
+}
+
+impl LiveHours {
+    /// Yahoo Finance's index chart carries the exchange's current trading periods.
+    pub async fn fetch(http: &reqwest::Client, mk: Market) -> anyhow::Result<LiveHours> {
+        use anyhow::Context;
+        let sym = match mk {
+            Market::Us => "%5EIXIC",
+            Market::Asx => "%5EAXJO",
+        };
+        let url = format!("https://query1.finance.yahoo.com/v8/finance/chart/{sym}?range=1d&interval=5m&includePrePost=true");
+        let v: serde_json::Value = http.get(&url).send().await.context("market hours request failed")?.json().await.context("bad market hours response")?;
+        let p = &v["chart"]["result"][0]["meta"]["currentTradingPeriod"];
+        let span = |k: &str| -> Option<(i64, i64)> { Some((p[k]["start"].as_i64()?, p[k]["end"].as_i64()?)) };
+        Ok(LiveHours {
+            pre: span("pre").context("no pre-market period")?,
+            regular: span("regular").context("no regular period")?,
+            post: span("post").context("no post-market period")?,
+            fetched: Utc::now().timestamp(),
+        })
+    }
 }
 
 fn ymd(y: i32, m: u32, d: u32) -> chrono::NaiveDate {
@@ -277,13 +311,50 @@ impl Market {
         }
     }
 
-    /// Where the market is at `now` (unix seconds).
+    /// Where the market is at `now`, from the built-in timetable.
     pub fn status(&self, now: i64) -> Status {
+        self.status_with(now, None)
+    }
+
+    /// Where the market is at `now`. When `live` holds today's periods from the exchange feed,
+    /// today's sessions use those times (they already include holidays and early closes).
+    pub fn status_with(&self, now: i64, live: Option<&LiveHours>) -> Status {
         use chrono::Timelike;
         let t = self.at(now);
         let d = t.date_naive();
         let m = t.hour() * 60 + t.minute();
-        let sessions = self.sessions_on(d);
+        let mut sessions = self.sessions_on(d);
+        let mut is_live = false;
+        if let Some(l) = live {
+            let mins = |x: i64| -> (chrono::NaiveDate, u32) {
+                let t = self.at(x);
+                (t.date_naive(), t.hour() * 60 + t.minute())
+            };
+            let (rd, rs) = mins(l.regular.0);
+            let (_, re) = mins(l.regular.1);
+            // Only trust the feed for today: after a session day ends it keeps reporting that day.
+            if rd == d && re > rs {
+                let (_, ps) = mins(l.pre.0);
+                let (_, pe) = mins(l.pre.1);
+                let (_, qs) = mins(l.post.0);
+                let (_, qe) = mins(l.post.1);
+                let base = self.sessions_on(d);
+                let about = |i: usize, dflt: &'static str| base.get(i).map(|x| x.about).unwrap_or(dflt);
+                let names = match self {
+                    Market::Us => ["Pre-market", "Regular", "After hours"],
+                    Market::Asx => ["Pre-open", "Regular", "Post-close"],
+                };
+                // ASX reports no post period; it runs to 17:00.
+                let (qs, qe) = if qe > qs { (qs, qe) } else { (re, re.max(1020)) };
+                let (ps, pe) = if pe > ps { (ps, pe) } else { (rs.saturating_sub(180), rs) };
+                sessions = vec![
+                    Session { name: names[0], about: about(0, ""), start: ps, end: pe },
+                    Session { name: names[1], about: about(1, ""), start: rs, end: re },
+                    Session { name: names[2], about: about(2, ""), start: qs, end: qe },
+                ];
+                is_live = true;
+            }
+        }
         let current = sessions.iter().position(|s| m >= s.start && m < s.end);
         use chrono::Datelike;
         let closed_reason = if sessions.is_empty() {
@@ -291,8 +362,9 @@ impl Market {
         } else {
             None
         };
-        let note = (!sessions.is_empty() && self.close_on(d) != self.close_min()).then(|| {
-            let c = self.close_on(d);
+        let close_today = sessions.iter().find(|s| s.name == "Regular").map(|s| s.end).unwrap_or(self.close_min());
+        let note = (!sessions.is_empty() && close_today + 15 < self.close_min()).then(|| {
+            let c = close_today;
             format!("early close {}:{:02}", c / 60, c % 60)
         });
         // Next change: later today, else the first session of the next trading day.
@@ -321,7 +393,7 @@ impl Market {
                 }
             }
         }
-        Status { market: *self, sessions, current, closed_reason, note, next }
+        Status { market: *self, sessions, current, closed_reason, note, next, live: is_live }
     }
 }
 
@@ -380,6 +452,20 @@ mod tests {
         assert_eq!(s.current.map(|i| s.sessions[i].name), Some("Pre-open"));
         let s = Market::Asx.status(syd(2026, 12, 12, 12, 0));
         assert_eq!(s.closed_reason, Some("Weekend"));
+        // Live periods for today win over the timetable (e.g. an unscheduled early close).
+        let live = LiveHours {
+            pre: (ny(2026, 12, 8, 4, 0), ny(2026, 12, 8, 9, 30)),
+            regular: (ny(2026, 12, 8, 9, 30), ny(2026, 12, 8, 13, 0)),
+            post: (ny(2026, 12, 8, 13, 0), ny(2026, 12, 8, 17, 0)),
+            fetched: 0,
+        };
+        let s = Market::Us.status_with(ny(2026, 12, 8, 14, 0), Some(&live));
+        assert!(s.live);
+        assert_eq!(s.current.map(|i| s.sessions[i].name), Some("After hours"));
+        // Yesterday's periods are ignored.
+        let s = Market::Us.status_with(ny(2026, 12, 9, 14, 0), Some(&live));
+        assert!(!s.live);
+        assert_eq!(s.current.map(|i| s.sessions[i].name), Some("Regular"));
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //!   trades are intraday (same day) or swing (held for days).
 
 use super::*;
-use chrono::{TimeZone, Timelike};
+use chrono::TimeZone;
 use tvscan::market::{Market, Status};
 
 /// How long the trades a page suggests are meant to be held.
@@ -134,7 +134,7 @@ pub(crate) fn page_info(t: Tab) -> (&'static str, &'static str, Horizon) {
             "Every LONG and SHORT idea from the app in one feed: where to get in, the stop and target, how long to hold, and why. Each one also pops up as a notification.",
             Horizon::Both,
         ),
-        Tab::Trade => ("Orders & positions", "Connect Interactive Brokers or Alpaca, see your positions and open orders, and place orders. Nothing is sent until you review and confirm it.", Horizon::None),
+        Tab::Trade => ("Orders & positions", "Connect your broker (Interactive Brokers, moomoo, Tiger, Saxo or Alpaca directly; CommSec, nabtrade, CMC, Robinhood and others with a prepared order), see positions and open orders, and place orders. Nothing is sent until you review and confirm it.", Horizon::None),
         Tab::Algo => (
             "Algo trading",
             "Backtest strategies on your stocks, then let the auto-trader run them in a simulated, paper or live account. It checks every 30 seconds and trades only after you press Start.",
@@ -165,9 +165,33 @@ fn until(now: i64, t: i64) -> String {
     }
 }
 
-/// One market in the top bar: a status headline, its three sessions (the running one lit up),
-/// and when the next one starts or the current one ends. Hover anything for exact times.
-fn market_block(ui: &mut egui::Ui, st: &Status, now: i64) {
+const YELLOW: Color32 = Color32::from_rgb(234, 179, 8);
+
+/// Colour of a session state: green = regular session open, yellow = pre/post open, red = closed.
+fn state_col(name: Option<&str>) -> Color32 {
+    match name {
+        Some("Regular") => GREEN,
+        Some(_) => YELLOW,
+        None => RED,
+    }
+}
+
+/// A solid badge with high-contrast text.
+fn badge(ui: &mut egui::Ui, text: &str, fill: Color32) -> egui::Response {
+    let txt = if fill == YELLOW { Color32::from_rgb(30, 24, 0) } else { Color32::WHITE };
+    egui::Frame::new()
+        .fill(fill)
+        .corner_radius(5)
+        .inner_margin(egui::Margin::symmetric(8, 2))
+        .show(ui, |ui| ui.label(RichText::new(text).color(txt).strong().size(12.5)))
+        .response
+        .interact(egui::Sense::hover())
+}
+
+/// One market in the top bar: a solid status badge (green OPEN, yellow PRE-MARKET / AFTER HOURS,
+/// red CLOSED), the day's three sessions each with its own green / yellow / red dot, and when the
+/// next change comes. Times are live from the exchange feed when available.
+fn market_block(ui: &mut egui::Ui, st: &Status, now: i64, fetched: Option<i64>) {
     let mk = st.market;
     let (name, full) = match mk {
         Market::Us => ("NASDAQ / NYSE", "US stocks (NASDAQ and NYSE). Times are New York time (ET)."),
@@ -175,43 +199,45 @@ fn market_block(ui: &mut egui::Ui, st: &Status, now: i64) {
     };
     let local = mk.at(now);
     let cur = st.current.map(|i| st.sessions[i]);
-    let (status, col) = match cur {
-        Some(s) if s.name == "Regular" => ("OPEN".to_string(), GREEN),
-        Some(s) => (s.name.to_uppercase(), AMBER),
-        None => ("CLOSED".to_string(), NEUTRAL),
+    let col = state_col(cur.map(|s| s.name));
+    let status = match cur {
+        Some(s) if s.name == "Regular" => "OPEN".to_string(),
+        Some(s) => s.name.to_uppercase(),
+        None => "CLOSED".to_string(),
+    };
+    let source = if st.live {
+        format!("Session times: live from the exchange feed (Yahoo Finance), checked {} ago.", fetched.map(|f| until(f, now)).unwrap_or_else(|| "–".into()))
+    } else {
+        "Session times: built-in exchange timetable (live feed not reached yet or market not trading today).".to_string()
     };
     let dark = ui.visuals().dark_mode;
     egui::Frame::new()
         .fill(if dark { Color32::from_rgb(22, 28, 41) } else { Color32::WHITE })
-        .stroke(egui::Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.bg_stroke.color))
+        .stroke(egui::Stroke::new(1.5_f32, col.gamma_multiply(0.8)))
         .corner_radius(8)
         .inner_margin(egui::Margin::symmetric(9, 4))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                let (r, _) = ui.allocate_exact_size(egui::vec2(9.0, 9.0), egui::Sense::hover());
-                ui.painter().circle_filled(r.center(), 4.5, col);
-                ui.label(RichText::new(name).strong()).on_hover_text(full);
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new(name).strong().size(14.0)).on_hover_text(format!("{full}\n{source}"));
                 ui.label(RichText::new(format!("{} {}", local.format("%H:%M"), mk.tz_label())).small().color(ui.visuals().weak_text_color()))
                     .on_hover_text(local.format("%A %-d %B, %H:%M").to_string());
-                chip(ui, &status, col).on_hover_text(match (cur, st.closed_reason) {
-                    (Some(s), _) => format!("{} session is open now. {}", s.name, s.about),
-                    (None, Some(r)) => format!("Closed all day: {r}."),
-                    (None, None) => "No session is running right now.".to_string(),
+                badge(ui, &status, col).on_hover_text(match (cur, st.closed_reason) {
+                    (Some(s), _) => format!("{} session is open now. {}\n{source}", s.name, s.about),
+                    (None, Some(r)) => format!("Closed all day: {r}.\n{source}"),
+                    (None, None) => format!("No session is running right now.\n{source}"),
                 });
-                if st.closed_reason.is_none() {
-                    // The day's three sessions as a strip: lit = running, dim = over.
-                    ui.spacing_mut().item_spacing.x = 2.0;
+                if let Some(r) = st.closed_reason {
+                    ui.label(RichText::new(r).color(RED).small());
+                } else {
+                    ui.spacing_mut().item_spacing.x = 3.0;
                     for (i, s) in st.sessions.iter().enumerate() {
                         let open = st.current == Some(i);
-                        let done = !open && local.hour() * 60 + local.minute() >= s.end;
                         let short = match s.name {
                             "Pre-market" => "Pre",
-                            "After hours" => "After",
-                            "Regular" => "Regular",
+                            "After hours" => "Post",
                             n => n,
                         };
-                        let c = if open { if s.name == "Regular" { GREEN } else { AMBER } } else { NEUTRAL };
                         let your = |m: u32| -> String {
                             local
                                 .date_naive()
@@ -220,10 +246,10 @@ fn market_block(ui: &mut egui::Ui, st: &Status, now: i64) {
                                 .map(|x| x.with_timezone(&chrono::Local).format("%H:%M").to_string())
                                 .unwrap_or_default()
                         };
-                        session_pill(ui, short, c, open, done).on_hover_text(format!(
-                            "{}: {} now\n{}–{} {}  ({}–{} your time)\n{}",
+                        session_pill(ui, short, if open { state_col(Some(s.name)) } else { RED }, open).on_hover_text(format!(
+                            "{}: {}\n{}–{} {}  ({}–{} your time)\n{}",
                             s.name,
-                            if open { "OPEN" } else { "closed" },
+                            if open { "OPEN now" } else { "closed now" },
                             hm(s.start),
                             hm(s.end),
                             mk.tz_label(),
@@ -232,36 +258,38 @@ fn market_block(ui: &mut egui::Ui, st: &Status, now: i64) {
                             s.about
                         ));
                     }
-                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     if let Some(n) = &st.note {
-                        chip(ui, n, AMBER);
+                        chip(ui, n, YELLOW);
                     }
                 }
                 if let Some((what, t)) = &st.next {
                     let when = mk.at(*t);
                     let at = if when.date_naive() == local.date_naive() { when.format("%H:%M").to_string() } else { when.format("%a %H:%M").to_string() };
                     let what_short = what.replace("Regular opens", "Opens").replace("Regular ends", "Closes");
-                    ui.label(RichText::new(format!("{what_short} in {}", until(now, *t))).small().color(ui.visuals().weak_text_color()))
+                    ui.label(RichText::new(format!("{what_short} in {}", until(now, *t))).small().color(ui.visuals().text_color()))
                         .on_hover_text(format!("{what} at {at} {} ({} your time)", mk.tz_label(), when.with_timezone(&chrono::Local).format("%a %H:%M")));
                 }
             });
         });
 }
 
-fn session_pill(ui: &mut egui::Ui, text: &str, col: Color32, open: bool, done: bool) -> egui::Response {
-    let fill = if open { Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 50) } else { Color32::TRANSPARENT };
-    let stroke = if open { egui::Stroke::new(1.0_f32, col) } else { egui::Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.bg_stroke.color) };
-    let txt = if open {
-        RichText::new(text).color(col).strong().size(12.0)
-    } else {
-        RichText::new(text).size(12.0).color(if done { ui.visuals().weak_text_color().gamma_multiply(0.7) } else { ui.visuals().weak_text_color() })
-    };
+/// One session: a coloured dot (green open, yellow pre/post open, red closed) and its name.
+fn session_pill(ui: &mut egui::Ui, text: &str, col: Color32, open: bool) -> egui::Response {
+    let fill = if open { Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 45) } else { Color32::TRANSPARENT };
+    let stroke = egui::Stroke::new(1.0_f32, if open { col } else { ui.visuals().widgets.noninteractive.bg_stroke.color });
     egui::Frame::new()
         .fill(fill)
         .stroke(stroke)
         .corner_radius(5)
         .inner_margin(egui::Margin::symmetric(6, 1))
-        .show(ui, |ui| ui.label(txt))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+            ui.painter().circle_filled(r.center(), 4.0, col);
+            let t = if open { RichText::new(text).strong().size(12.0) } else { RichText::new(text).size(12.0).color(ui.visuals().weak_text_color()) };
+            ui.label(t);
+        })
         .response
         .interact(egui::Sense::hover())
 }
@@ -277,7 +305,7 @@ impl App {
         egui::SidePanel::left("nav")
             .resizable(false)
             .exact_width(width)
-            .frame(egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(8, 10)))
+            .frame(egui::Frame::new().fill(fill).inner_margin(egui::Margin { left: 12, right: 8, top: 10, bottom: 10 }))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if !compact {
@@ -375,12 +403,25 @@ impl App {
             ui.horizontal(|ui| {
                 let right = 150.0;
                 let w = (ui.available_width() - right).max(200.0);
-                ui.allocate_ui_with_layout(egui::vec2(w, 0.0), egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true), |ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    for mk in [Market::Us, Market::Asx] {
-                        market_block(ui, &mk.status(now), now);
+                // Side by side when both fit (widths measured last frame), else one per row.
+                let id = egui::Id::new("mk_block_w");
+                let prev: [f32; 2] = ui.ctx().data(|d| d.get_temp(id)).unwrap_or([520.0, 520.0]);
+                let stack = prev[0] + prev[1] + 12.0 > w;
+                let live = lock(&self.s).live_hours.clone();
+                let mut widths = prev;
+                let layout = if stack { egui::Layout::top_down(egui::Align::Min) } else { egui::Layout::left_to_right(egui::Align::Center) };
+                ui.allocate_ui_with_layout(egui::vec2(w, 0.0), layout, |ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(12.0, 4.0);
+                    for (k, mk) in [Market::Us, Market::Asx].into_iter().enumerate() {
+                        let l = live.get(&mk);
+                        let r = ui.scope(|ui| market_block(ui, &mk.status_with(now, l), now, l.map(|h| h.fetched))).response.rect;
+                        widths[k] = r.width();
                     }
                 });
+                if widths != prev {
+                    ui.ctx().data_mut(|d| d.insert_temp(id, widths));
+                    ui.ctx().request_repaint();
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let light = self.edit.general.theme == "light";
                     if ui.button(if light { "🌙" } else { "☀" }).on_hover_text(if light { "Switch to the dark theme" } else { "Switch to the light theme" }).clicked() {

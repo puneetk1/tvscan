@@ -33,6 +33,8 @@ pub enum Venue {
     Alpaca(Alpaca),
     /// IB Gateway / TWS with the account to trade.
     Tws(Arc<Tws>, String),
+    /// moomoo, Tiger or Saxo.
+    Api(crate::brokers::Api),
 }
 
 impl Venue {
@@ -41,6 +43,7 @@ impl Venue {
             Venue::Sim => "Simulated".into(),
             Venue::Alpaca(a) => format!("Alpaca {}", if a.paper { "paper" } else { "LIVE" }),
             Venue::Tws(_, acct) => format!("IBKR {} {acct}", if ibkr::is_paper(acct) { "paper" } else { "LIVE" }),
+            Venue::Api(a) => a.name(),
         }
     }
     pub fn paper(&self) -> bool {
@@ -48,6 +51,7 @@ impl Venue {
             Venue::Sim => true,
             Venue::Alpaca(a) => a.paper,
             Venue::Tws(_, acct) => ibkr::is_paper(acct),
+            Venue::Api(a) => a.paper(),
         }
     }
     async fn positions(&self) -> Result<Vec<Position>> {
@@ -55,6 +59,7 @@ impl Venue {
             Venue::Sim => Ok(vec![]),
             Venue::Alpaca(a) => a.positions().await,
             Venue::Tws(t, acct) => t.positions(acct).await,
+            Venue::Api(a) => a.positions().await,
         }
     }
     async fn orders(&self) -> Result<Vec<ibkr::LiveOrder>> {
@@ -62,6 +67,7 @@ impl Venue {
             Venue::Sim => Ok(vec![]),
             Venue::Alpaca(a) => a.orders().await,
             Venue::Tws(t, _) => t.orders().await,
+            Venue::Api(a) => a.orders().await,
         }
     }
     async fn place(&self, t: &Ticket) -> Result<Outcome> {
@@ -69,6 +75,7 @@ impl Venue {
             Venue::Sim => bail!("simulated"),
             Venue::Alpaca(a) => a.place(t).await,
             Venue::Tws(tw, acct) => tw.place(acct, t).await,
+            Venue::Api(a) => a.place(t).await,
         }
     }
     async fn cancel(&self, id: &str) -> Result<()> {
@@ -76,6 +83,14 @@ impl Venue {
             Venue::Sim => Ok(()),
             Venue::Alpaca(a) => a.cancel(id).await,
             Venue::Tws(t, _) => t.cancel(id).await,
+            Venue::Api(a) => a.cancel(id).await,
+        }
+    }
+    /// Takes a stop and target with the entry. If not, tvscan watches the stop itself.
+    pub fn brackets(&self) -> bool {
+        match self {
+            Venue::Api(a) => a.brackets(),
+            _ => true,
         }
     }
 }
@@ -475,6 +490,11 @@ impl Engine {
             let tradable = ph == Phase::Regular || (cfg.extended_hours && ph.extended());
             for key in &cfg.strategies {
                 let Some(info) = algo::info(key) else { continue };
+                // Per-stock pairing: skip strategies not paired with this stock (but keep managing
+                // a position one of them already holds).
+                if !cfg.allows(sym, key) && !st.positions.iter().any(|p| &p.symbol == sym && &p.strategy == key) {
+                    continue;
+                }
                 let mut row = BoardRow {
                     symbol: sym.clone(),
                     strategy: info.name.to_string(),
@@ -821,6 +841,11 @@ impl Engine {
             }
             for key in &cfg.strategies {
                 let Some(info) = algo::info(key) else { continue };
+                // Per-stock pairing: skip strategies not paired with this stock (but keep managing
+                // a position one of them already holds).
+                if !cfg.allows(sym, key) && !st.positions.iter().any(|p| &p.symbol == sym && &p.strategy == key) {
+                    continue;
+                }
                 // Hourly strategies need regular-session bars; after hours, wait until the
                 // final daily bar has printed (16:15) before using it.
                 if ph.extended() && info.tf == Tf::Hourly {
@@ -962,7 +987,9 @@ impl Engine {
                     seen: false,
                 };
                 let ext = ph.extended();
-                pos.soft = ext;
+                // No attached stop (after hours, or a broker that can't attach one): tvscan watches it.
+                let bare_entry = ext || !venue.brackets();
+                pos.soft = bare_entry;
                 if matches!(venue, Venue::Sim) {
                     pos.seen = true;
                 } else {
@@ -975,8 +1002,8 @@ impl Engine {
                         quantity: qty,
                         order_type: OrderType::Limit,
                         limit_price: Some(limit),
-                        stop_loss: (!ext).then_some(stop),
-                        take_profit: if ext { None } else { target },
+                        stop_loss: (!bare_entry).then_some(stop),
+                        take_profit: if bare_entry { None } else { target },
                         tif: if pos.intraday || ext { "DAY".into() } else { "GTC".into() },
                         outside_rth: ext,
                     };

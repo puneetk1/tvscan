@@ -201,18 +201,6 @@ impl Alpaca {
 
 /// Brokers without an API connection here: tvscan builds and checks the order, you copy it
 /// into the broker's own app or website.
-pub const OTHER_BROKERS: &[(&str, &str)] = &[
-    ("Charles Schwab / thinkorswim", "https://client.schwab.com/app/trade/tom/"),
-    ("Fidelity", "https://digital.fidelity.com/ftgw/digital/trade-equity"),
-    ("E*TRADE", "https://us.etrade.com/etx/hw/v2/accountshome"),
-    ("Robinhood", "https://robinhood.com/"),
-    ("Webull", "https://app.webull.com/trade"),
-    ("moomoo", "https://www.moomoo.com/"),
-    ("tastytrade", "https://trade.tastytrade.com/"),
-    ("Tradier", "https://dash.tradier.com/"),
-    ("Firstrade", "https://invest.firstrade.com/"),
-    ("Other", ""),
-];
 
 #[cfg(test)]
 mod tests {

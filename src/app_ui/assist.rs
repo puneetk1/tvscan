@@ -18,6 +18,8 @@ pub(crate) struct Turn {
 pub(crate) struct Assist {
     pub open: bool,
     pub input: String,
+    /// A question another part of the app asks on your behalf (sent on the next frame).
+    pub queued: Option<String>,
     pub turns: Arc<Mutex<Vec<Turn>>>,
 }
 
@@ -66,6 +68,7 @@ fn bt_row(b: &BtResult) -> Value {
         "profit_factor": b.profit_factor, "total_return_pct": b.total_ret_pct, "buy_hold_pct": b.buy_hold_pct,
         "max_drawdown_pct": b.max_dd_pct, "sharpe": b.sharpe, "first_part_pct": b.first_part_pct,
         "last_part_pct": b.last_part_pct, "validated": b.validated, "recommended": b.recommended,
+        "per_stock": b.per_symbol.iter().map(|(s, r, n)| json!({"stock": s, "return_pct": r, "trades": n})).collect::<Vec<_>>(),
     })
 }
 
@@ -262,6 +265,10 @@ impl App {
             });
         });
 
+        if let Some(q) = self.assist.queued.take() {
+            self.assist.input = q;
+            send = true;
+        }
         if send {
             let q = self.assist.input.trim().to_string();
             if q.is_empty() {

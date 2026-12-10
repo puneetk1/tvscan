@@ -6,6 +6,10 @@ use tvscan::algo::STRATEGIES;
 use tvscan::market::{qsym, Market};
 
 impl App {
+    pub(super) fn save_algo_pub(&mut self, f: impl FnOnce(&mut tvscan::config::AlgoCfg)) {
+        self.save_algo(f)
+    }
+
     fn save_algo(&mut self, f: impl FnOnce(&mut tvscan::config::AlgoCfg)) {
         let mut live = self.cfg.lock().unwrap();
         f(&mut live.algo);
@@ -94,6 +98,10 @@ impl App {
                 )
                 .weak(),
             );
+            ui.add_space(6.0);
+            self.ui_algo_checklist(ui, &c, &st, &bt, &syms);
+            ui.add_space(6.0);
+            self.ui_algo_running(ui, &a, &st, &syms);
             ui.add_space(6.0);
             self.ui_algo_board(ui, &a, &st);
             ui.add_space(6.0);
@@ -386,6 +394,9 @@ impl App {
                     }
                 }
             });
+            ui.add_space(8.0);
+
+            self.ui_algo_picker(ui, &a, &bt, &syms);
             ui.add_space(8.0);
 
             // ── Start / stop ──

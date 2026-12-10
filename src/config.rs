@@ -226,6 +226,20 @@ pub struct AlgoCfg {
     /// Also trade US stocks in the pre-market (4:00–9:30 ET) and after hours (16:00–20:00 ET).
     /// Daily strategies only, with limit orders; tvscan watches the stops itself in those hours.
     pub extended_hours: bool,
+    /// Optional "SYMBOL|strategy" pairs (Quant Lab keys, e.g. "AAPL|rsi2", "BHP.AX|supertrend").
+    /// Empty: every chosen strategy runs on every stock. Set: each stock trades only with the
+    /// strategies paired with it (usually its best one in the backtest).
+    pub pairs: Vec<String>,
+}
+
+impl AlgoCfg {
+    /// May strategy `key` trade `sym`?
+    pub fn allows(&self, sym: &str, key: &str) -> bool {
+        self.pairs.is_empty() || {
+            let want = format!("{}|{}", crate::market::qsym(sym), key);
+            self.pairs.iter().any(|p| p.eq_ignore_ascii_case(&want))
+        }
+    }
 }
 
 impl Default for AlgoCfg {
@@ -242,6 +256,7 @@ impl Default for AlgoCfg {
             daily_loss_pct: 3.0,
             years: 2,
             extended_hours: false,
+            pairs: vec![],
         }
     }
 }
@@ -257,11 +272,41 @@ pub struct BrokerCfg {
     /// For "other": the broker's name and the page to open for placing the order.
     pub other_name: String,
     pub other_url: String,
+    /// moomoo OpenD address and whether to use the simulated (paper) environment.
+    pub moomoo_host: String,
+    pub moomoo_port: u16,
+    pub moomoo_paper: bool,
+    /// Tiger Open API: your Tiger ID, account number and license ("TBAU", "TBNZ", "TBSG", …).
+    /// The private key is kept in the system keychain.
+    pub tiger_id: String,
+    pub tiger_account: String,
+    pub tiger_license: String,
+    pub tiger_paper: bool,
+    /// Saxo OpenAPI: your app's key (client id) and redirect URL from developer.saxo, and
+    /// whether to use the SIM (practice) or LIVE environment. Tokens are kept in the keychain.
+    pub saxo_app_key: String,
+    pub saxo_redirect: String,
+    pub saxo_live: bool,
 }
 
 impl Default for BrokerCfg {
     fn default() -> Self {
-        Self { kind: "ibkr".into(), alpaca_paper: true, other_name: String::new(), other_url: String::new() }
+        Self {
+            kind: "ibkr".into(),
+            alpaca_paper: true,
+            other_name: String::new(),
+            other_url: String::new(),
+            moomoo_host: "127.0.0.1".into(),
+            moomoo_port: 11111,
+            moomoo_paper: true,
+            tiger_id: String::new(),
+            tiger_account: String::new(),
+            tiger_license: String::new(),
+            tiger_paper: true,
+            saxo_app_key: String::new(),
+            saxo_redirect: "http://localhost:8765/tvscan".into(),
+            saxo_live: false,
+        }
     }
 }
 
@@ -486,5 +531,21 @@ impl Config {
                 bail!("profile '{name}' not found. Available: {}", names.join(", "))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod algo_pairs_tests {
+    use super::AlgoCfg;
+
+    #[test]
+    fn pairs_limit_strategies_per_stock() {
+        let mut a = AlgoCfg { strategies: vec!["rsi2".into(), "supertrend".into()], ..Default::default() };
+        assert!(a.allows("NASDAQ:AAPL", "rsi2") && a.allows("ASX:BHP", "supertrend"));
+        a.pairs = vec!["AAPL|rsi2".into(), "BHP.AX|supertrend".into()];
+        assert!(a.allows("NASDAQ:AAPL", "rsi2"));
+        assert!(!a.allows("AAPL", "supertrend"));
+        assert!(a.allows("ASX:BHP", "supertrend"));
+        assert!(!a.allows("NYSE:BHP", "supertrend"));
     }
 }
