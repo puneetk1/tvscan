@@ -3,7 +3,8 @@ name = "tvscan"
 version = "0.6.0"
 edition = "2021"
 description = "Fast TradingView chart reader + S&P 500 / NASDAQ-100 market scanner with Claude skills integration"
-license = "MIT"
+license-file = "LICENSE"
+publish = false
 readme = "README.md"
 
 [lib]
@@ -17,6 +18,10 @@ path = "src/main.rs"
 [[bin]]
 name = "tvscan-app"
 path = "src/bin/tvscan-app.rs"
+
+[[bin]]
+name = "tvscan-license"
+path = "src/bin/tvscan-license.rs"
 
 [[bin]]
 name = "tvscan-chart"
@@ -50,6 +55,9 @@ sha1 = "0.10"
 sha2 = "0.10"
 base64 = "0.22"
 rand = "0.8"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+hmac = "0.12"
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [profile.release]
 opt-level = 3

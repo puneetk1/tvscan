@@ -39,6 +39,7 @@ fn tab_name(t: Tab) -> &'static str {
         Tab::Alerts => "Alerts",
         Tab::Algo => "Algo Trading",
         Tab::Settings => "Settings",
+        Tab::License => "Licence",
     }
 }
 
@@ -170,6 +171,7 @@ impl App {
                 "strategy_library": tvscan::algo::STRATEGIES.iter().map(|s| json!({"key": s.key, "name": s.name, "what": s.what, "rules": s.rules, "best_in": s.best_in})).collect::<Vec<_>>(),
             }),
             Tab::Settings => json!({ "note": "Settings tab: AI provider and key, broker connection, news sources, alerts, Quant Lab. Keys are never shown here." }),
+            Tab::License => json!({ "note": "Licence page: tvscan is proprietary software of Rekognition Pty Ltd. Free 4-month trial, then a licence key issued by Rekognition for this computer.", "status": g.license.as_ref().map(|l| l.short()) }),
         }
     }
 

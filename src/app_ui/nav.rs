@@ -146,6 +146,7 @@ pub(crate) fn page_info(t: Tab) -> (&'static str, &'static str, Horizon) {
             Horizon::Swing,
         ),
         Tab::Learning => ("Agent pool: how they learn", "Is the pool getting better at picking stocks? Hit rate, average result and each agent's trust over time, plus the machine-learning model's scores and lessons.", Horizon::None),
+        Tab::License => ("Licence", "tvscan is proprietary software of Rekognition Pty Ltd. Each computer needs a licence: the first 4 months are free, then ask Rekognition for a licence key or an extension.", Horizon::None),
         Tab::Settings => ("Settings", "AI provider and keys, TipRanks, scan schedules, the scanner and browser, and recent errors. Your keys are kept in the system keychain.", Horizon::None),
     }
 }
@@ -301,25 +302,44 @@ impl App {
         let compact = self.nav_compact.unwrap_or(narrow);
         let width = if compact { 62.0 } else { 214.0 };
         let dark = ctx.style().visuals.dark_mode;
-        let fill = if dark { Color32::from_rgb(12, 16, 24) } else { Color32::from_rgb(236, 240, 246) };
+        // Rekognition navy, as in the logo's shield.
+        let fill = if dark { Color32::from_rgb(11, 18, 42) } else { license_ui::BRAND_NAVY };
         egui::SidePanel::left("nav")
             .resizable(false)
             .exact_width(width)
             .frame(egui::Frame::new().fill(fill).inner_margin(egui::Margin { left: 12, right: 8, top: 10, bottom: 10 }))
             .show(ctx, |ui| {
+                // Sidebar text is light on navy in both themes.
+                ui.visuals_mut().override_text_color = Some(Color32::from_rgb(226, 233, 250));
+                ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::from_rgb(36, 54, 108);
+                ui.visuals_mut().widgets.hovered.weak_bg_fill = Color32::from_rgb(48, 70, 136);
+                let tex = self.shield(ctx);
                 ui.horizontal(|ui| {
                     if !compact {
-                        ui.label(RichText::new("tvscan").strong().size(22.0).color(AMBER));
-                        ui.label(RichText::new("trading desk").weak().small());
+                        ui.add(egui::Image::new(&tex).fit_to_exact_size(egui::vec2(34.0, 34.0)));
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.label(RichText::new("tvscan").strong().size(19.0).color(Color32::WHITE));
+                            ui.label(RichText::new("by REKOGNITION").size(10.5).strong().color(license_ui::BRAND_SKY).extra_letter_spacing(0.6));
+                        });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("«").on_hover_text("Fold the menu to icons").clicked() {
                                 self.nav_compact = Some(true);
                             }
                         });
-                    } else if ui.small_button("»").on_hover_text("Show the menu names").clicked() {
-                        self.nav_compact = Some(false);
+                    } else {
+                        ui.vertical_centered(|ui| {
+                            ui.add(egui::Image::new(&tex).fit_to_exact_size(egui::vec2(30.0, 30.0)));
+                            if ui.small_button("»").on_hover_text("Show the menu names").clicked() {
+                                self.nav_compact = Some(false);
+                            }
+                        });
                     }
                 });
+                if !compact {
+                    ui.add_space(4.0);
+                    license_ui::brand_rule(ui, ui.available_width() - 4.0, 2.0);
+                }
                 ui.add_space(8.0);
                 let unseen = lock(&self.s).alerts.unseen();
                 let armed = self.cfg().algo.armed;
@@ -330,7 +350,7 @@ impl App {
                         if compact {
                             ui.separator();
                         } else {
-                            ui.label(RichText::new(*group).size(11.5).strong().color(NEUTRAL));
+                            ui.label(RichText::new(*group).size(11.5).strong().color(Color32::from_rgb(128, 156, 214)).extra_letter_spacing(0.8));
                             ui.add_space(2.0);
                         }
                         for it in items.iter() {
@@ -353,6 +373,16 @@ impl App {
                     if self.nav_button(ui, "🔧", "Settings", on, compact, None).on_hover_text("AI provider and keys, TipRanks, schedules, scanner and browser").clicked() {
                         self.tab = Tab::Settings;
                     }
+                    let lic = lock(&self.s).license.clone();
+                    let lbadge = match &lic {
+                        Some(tvscan::license::Status::Locked { .. }) => Some(("!".to_string(), RED)),
+                        Some(tvscan::license::Status::Trial { days_left, .. }) => Some((format!("{days_left}d"), if *days_left <= 14 { AMBER } else { license_ui::BRAND_BLUE })),
+                        _ => None,
+                    };
+                    let on = self.tab == Tab::License;
+                    if self.nav_button(ui, "🔑", "Licence", on, compact, lbadge).on_hover_text(lic.map(|l| l.short()).unwrap_or_default()).clicked() {
+                        self.tab = Tab::License;
+                    }
                 });
             });
     }
@@ -362,22 +392,14 @@ impl App {
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::click());
         let dark = ui.visuals().dark_mode;
         let p = ui.painter();
+        let _ = dark;
         if on {
-            let bg = if dark { Color32::from_rgb(30, 58, 104) } else { Color32::from_rgb(214, 228, 250) };
-            p.rect_filled(rect, 7.0, bg);
-            p.rect_filled(egui::Rect::from_min_size(rect.min + egui::vec2(0.0, 7.0), egui::vec2(3.0, h - 14.0)), 2.0, BLUE);
+            p.rect_filled(rect, 7.0, Color32::from_rgb(44, 78, 168));
+            p.rect_filled(egui::Rect::from_min_size(rect.min + egui::vec2(0.0, 7.0), egui::vec2(3.0, h - 14.0)), 2.0, license_ui::BRAND_SKY);
         } else if resp.hovered() {
-            p.rect_filled(rect, 7.0, if dark { Color32::from_rgb(24, 31, 45) } else { Color32::from_rgb(225, 231, 240) });
+            p.rect_filled(rect, 7.0, Color32::from_rgb(38, 56, 112));
         }
-        let text_col = if on {
-            if dark {
-                Color32::WHITE
-            } else {
-                Color32::from_rgb(20, 60, 140)
-            }
-        } else {
-            ui.visuals().text_color()
-        };
+        let text_col = if on { Color32::WHITE } else { Color32::from_rgb(206, 216, 240) };
         if compact {
             p.text(rect.center(), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(17.0), text_col);
         } else {
@@ -475,9 +497,9 @@ impl App {
                 }
             });
         }
-        ui.add_space(4.0);
-        ui.separator();
-        ui.add_space(2.0);
+        ui.add_space(6.0);
+        license_ui::brand_rule(ui, ui.available_width(), 2.0);
+        ui.add_space(6.0);
     }
 }
 

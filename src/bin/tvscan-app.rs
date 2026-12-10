@@ -40,7 +40,7 @@ use tvscan::skills;
 const GREEN: Color32 = Color32::from_rgb(22, 178, 130); // up / buy / target
 const RED: Color32 = Color32::from_rgb(239, 83, 80); // down / sell / stop
 const AMBER: Color32 = Color32::from_rgb(242, 163, 43); // caution / avoid
-const BLUE: Color32 = Color32::from_rgb(66, 153, 245); // info / upcoming
+const BLUE: Color32 = Color32::from_rgb(59, 130, 246); // info / links: Rekognition blue
 const VIOLET: Color32 = Color32::from_rgb(167, 128, 245);
 const PURPLE: Color32 = Color32::from_rgb(160, 120, 245); // multi-day / swing
 const NEUTRAL: Color32 = Color32::from_rgb(140, 150, 168); // flat / no signal
@@ -59,6 +59,8 @@ mod nav_ui;
 mod algo_guide_ui;
 #[path = "../app_ui/broker_connect.rs"]
 mod broker_connect_ui;
+#[path = "../app_ui/license_ui.rs"]
+mod license_ui;
 
 // ───────────────────────────── theme ─────────────────────────────
 
@@ -86,29 +88,29 @@ fn apply_theme(ctx: &egui::Context, theme: &str) {
     let rgb = Color32::from_rgb;
     let (bg, panel, raised, sunken, line, text, weak, w_fill, w_hover, w_active) = if light {
         (
-            rgb(244, 246, 250), // window background
-            rgb(250, 251, 253), // panels
+            rgb(243, 246, 252), // window background
+            rgb(249, 251, 255), // panels
             rgb(255, 255, 255), // cards / popups
-            rgb(237, 240, 245), // text boxes, plot area
-            rgb(214, 219, 228), // borders
-            rgb(22, 27, 38),    // text
-            rgb(98, 108, 125),  // secondary text
-            rgb(232, 236, 242),
-            rgb(220, 226, 235),
-            rgb(205, 213, 225),
+            rgb(237, 242, 250), // text boxes, plot area
+            rgb(212, 220, 236), // borders
+            rgb(20, 30, 62),    // text: Rekognition navy, darker
+            rgb(92, 104, 132),  // secondary text
+            rgb(230, 236, 248),
+            rgb(216, 226, 244),
+            rgb(200, 214, 240),
         )
     } else {
         (
-            rgb(14, 18, 27),
-            rgb(19, 24, 35),
-            rgb(26, 32, 46),
-            rgb(11, 14, 21),
-            rgb(39, 47, 64),
-            rgb(228, 233, 242),
-            rgb(142, 152, 171),
-            rgb(32, 40, 56),
-            rgb(42, 52, 72),
-            rgb(52, 64, 88),
+            rgb(10, 15, 32),
+            rgb(14, 21, 42),
+            rgb(20, 29, 56),
+            rgb(8, 12, 26),
+            rgb(34, 47, 84),
+            rgb(228, 234, 248),
+            rgb(140, 154, 186),
+            rgb(26, 37, 70),
+            rgb(34, 48, 90),
+            rgb(44, 62, 112),
         )
     };
     let mut v = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
@@ -116,7 +118,7 @@ fn apply_theme(ctx: &egui::Context, theme: &str) {
     let _ = weak; // egui derives weak text from the main text colour
     v.window_fill = raised;
     v.panel_fill = panel;
-    v.faint_bg_color = if light { rgb(240, 243, 248) } else { rgb(23, 29, 42) }; // striped rows
+    v.faint_bg_color = if light { rgb(240, 244, 251) } else { rgb(17, 25, 48) }; // striped rows
     v.extreme_bg_color = sunken;
     v.code_bg_color = sunken;
     v.hyperlink_color = BLUE;
@@ -125,8 +127,8 @@ fn apply_theme(ctx: &egui::Context, theme: &str) {
     v.window_stroke = Stroke::new(1.0_f32, line);
     v.window_corner_radius = 10.into();
     v.menu_corner_radius = 8.into();
-    v.selection.bg_fill = if light { rgb(59, 130, 246) } else { rgb(37, 99, 190) };
-    v.selection.stroke = Stroke::new(1.0_f32, if light { rgb(20, 90, 190) } else { rgb(160, 200, 255) });
+    v.selection.bg_fill = if light { rgb(59, 130, 246) } else { rgb(40, 96, 200) };
+    v.selection.stroke = Stroke::new(1.0_f32, if light { rgb(27, 42, 94) } else { rgb(79, 195, 247) });
     let _ = bg;
     for (w, fill, stroke_col) in [
         (&mut v.widgets.noninteractive, panel, line),
@@ -147,7 +149,7 @@ fn apply_theme(ctx: &egui::Context, theme: &str) {
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, line);
     // egui draws secondary ("weak") text halfway between the text colour and this one, so this
     // sets how readable hints and labels are: about (165,175,192) on dark, (82,92,110) on light.
-    v.widgets.noninteractive.weak_bg_fill = if light { rgb(136, 150, 174) } else { rgb(108, 122, 146) };
+    v.widgets.noninteractive.weak_bg_fill = if light { rgb(130, 144, 176) } else { rgb(104, 120, 160) };
     // Pin the theme so macOS light/dark mode does not override it.
     let pref = if light { egui::Theme::Light } else { egui::Theme::Dark };
     ctx.set_visuals_of(pref, v);
@@ -255,7 +257,7 @@ fn levels(v: &[f64]) -> String {
 
 fn main() -> eframe::Result<()> {
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 920.0]).with_min_inner_size([900.0, 600.0]).with_title("tvscan"),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 920.0]).with_min_inner_size([900.0, 600.0]).with_title("tvscan · Rekognition Pty Ltd"),
         ..Default::default()
     };
     eframe::run_native("tvscan", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
@@ -460,6 +462,8 @@ enum AlgoCmd {
 
 #[derive(Default)]
 struct Shared {
+    /// Licence status (trial / licensed / locked), checked at start and every few minutes.
+    license: Option<tvscan::license::Status>,
     busy: Busy,
     /// Today's session times per market from the exchange feed, refreshed every few minutes.
     live_hours: HashMap<tvscan::market::Market, tvscan::market::LiveHours>,
@@ -567,6 +571,7 @@ enum Tab {
     Alerts,
     Algo,
     Settings,
+    License,
 }
 
 // ───────────────────────────── app ─────────────────────────────
@@ -604,6 +609,8 @@ struct App {
     pending_open: Option<String>,
     /// Sidebar folded to icons (None: decide by window width).
     nav_compact: Option<bool>,
+    /// Licence page inputs and the owner's admin panel.
+    lic: license_ui::LicUi,
     /// How long the trade on the ticket is meant to be held (from the plan that filled it).
     ticket_hold: String,
     /// Quant Lab: stock whose details are open, and which view (plans / memory).
@@ -654,7 +661,7 @@ impl App {
         apply_theme(&ctx, &cfg.general.theme);
         let pool = Pool::new(sc.clone(), &cfg.pool);
 
-        let app = Self {
+        let mut app = Self {
             rt,
             sc,
             s,
@@ -706,6 +713,7 @@ impl App {
             news_mine_only: false,
             pending_open: None,
             nav_compact: None,
+            lic: Default::default(),
             ticket_hold: String::new(),
             quant_open: None,
             quant_memory_view: false,
@@ -720,8 +728,17 @@ impl App {
             assist: Default::default(),
             agent_desk: Default::default(),
         };
+        lock(&app.s).license = Some(tvscan::license::status());
+        if !app.licensed() {
+            app.tab = Tab::License;
+        }
         app.start_background(ctx);
         app
+    }
+
+    /// Licensed or in the free trial.
+    fn licensed(&self) -> bool {
+        lock(&self.s).license.as_ref().map(|l| l.usable()).unwrap_or(false)
     }
 
     // ───────── background loops ─────────
@@ -959,6 +976,20 @@ impl App {
                 }
             });
         }
+        // Licence: re-checked every 10 minutes (trial days, expiry, clock).
+        {
+            let (s, ctx) = (self.s.clone(), ctx.clone());
+            self.rt.spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(600)).await;
+                    let st = tokio::task::spawn_blocking(tvscan::license::status).await.ok();
+                    if let Some(st) = st {
+                        lock(&s).license = Some(st);
+                        ctx.request_repaint();
+                    }
+                }
+            });
+        }
         // 7. Auto-trader: a pass every 30 seconds while it is running (and on Start / Stop / Close).
         {
             let (sc, s, cfg, ctx, kick) = (self.sc.clone(), self.s.clone(), self.cfg.clone(), ctx.clone(), self.algo_kick.clone());
@@ -979,7 +1010,10 @@ impl App {
                             (Err(e), Some(_)) => st.note(format!("Could not close: {e}")),
                             _ => {}
                         }
-                        if c.algo.armed {
+                        let licensed = lock(&s).license.as_ref().map(|l| l.usable()).unwrap_or(false);
+                        if c.algo.armed && !licensed {
+                            st.status = "Paused: a tvscan licence is needed (Licence page). Open positions keep their broker stops.".into();
+                        } else if c.algo.armed {
                             let syms = algo_symbols(&c);
                             if c.algo.strategies.is_empty() {
                                 st.status = "Pick at least one strategy.".into();
@@ -1490,6 +1524,10 @@ impl App {
     }
 
     fn ib_place(&mut self, ctx: &egui::Context) {
+        if !self.licensed() {
+            lock(&self.s).ib_msg = "A tvscan licence is needed to place orders (Licence page).".into();
+            return;
+        }
         let mut t = self.ticket.clone();
         if !self.use_stop {
             t.stop_loss = None;
@@ -2162,10 +2200,15 @@ fn markdown(ui: &mut egui::Ui, text: &str) {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_secs(2));
+        // No licence and no trial left: only the Licence page is open.
+        if !self.licensed() && self.tab != Tab::License {
+            self.tab = Tab::License;
+        }
 
         self.ui_sidebar(ctx);
         self.ui_topbar(ctx);
 
+        let mut go_license = false;
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             let g = lock(&self.s);
             ui.horizontal(|ui| {
@@ -2194,9 +2237,22 @@ impl eframe::App for App {
                         ui.label(RichText::new("· TradingView & Yahoo (may be delayed). Research only, not investment advice.").small().weak());
                     }
                 }
+                let lic = g.license.as_ref().map(|l| (l.short(), l.usable()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new("© Rekognition Pty Ltd").small().color(license_ui::BRAND_BLUE));
+                    if let Some((t, ok)) = lic {
+                        if ui.add(egui::Label::new(RichText::new(t).small().color(if ok { ui.visuals().weak_text_color() } else { RED })).sense(egui::Sense::click())).on_hover_text("Open the Licence page").clicked() {
+                            go_license = true;
+                        }
+                        ui.label(RichText::new("·").small().weak());
+                    }
+                });
             });
         });
 
+        if go_license {
+            self.tab = Tab::License;
+        }
         self.ui_assist(ctx);
         egui::CentralPanel::default().show(ctx, |ui| {
             self.ui_page_header(ui);
@@ -2215,6 +2271,7 @@ impl eframe::App for App {
                 Tab::Alerts => self.ui_alerts(ui, ctx),
                 Tab::Algo => self.ui_algo(ui, ctx),
                 Tab::Settings => self.ui_settings(ui, ctx),
+                Tab::License => self.ui_license(ui, ctx),
             }
         });
 

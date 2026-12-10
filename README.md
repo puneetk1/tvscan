@@ -1,5 +1,9 @@
 # tvscan
 
+<img src="assets/rekognition-logo.png" alt="Rekognition" width="360">
+
+**tvscan is proprietary software of Rekognition Pty Ltd. All rights reserved.** Use requires a licence: each installation is free for the first 4 months, then a licence key from Rekognition is needed (see *Licence* in the app). See [LICENSE](LICENSE).
+
 A fast market scanner and trading assistant for US stocks, written in Rust. You can use it as a **desktop app for Mac and Windows** or as a **command-line tool** (`tvscan`). **[Download the latest version](https://github.com/puneetk1/tvscan/releases/latest)**: the Windows installer (`…-windows-x64-setup.exe`), a Windows `.zip`, or the Mac `.dmg`. It:
 
 - **Reads the TradingView chart open in your browser** (Chrome, Brave, Edge, Arc or Safari on macOS), or opens TradingView for you if no chart is open. On Windows it opens TradingView in your default browser and shows TradingView's live chart in its own window.

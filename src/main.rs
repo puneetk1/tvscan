@@ -311,6 +311,17 @@ impl Overrides {
 
 #[tokio::main]
 async fn main() {
+    let lic = tvscan::license::status();
+    if !lic.usable() {
+        let why = match &lic {
+            tvscan::license::Status::Locked { reason, .. } => reason.clone(),
+            _ => String::new(),
+        };
+        eprintln!("{} {why}", "licence needed:".red().bold());
+        eprintln!("tvscan is proprietary software of Rekognition Pty Ltd. Open the tvscan app, go to Licence, and request a licence key.");
+        eprintln!("Machine code: {}", tvscan::license::machine_code());
+        std::process::exit(2);
+    }
     if let Err(e) = run().await {
         eprintln!("{} {e:#}", "error:".red().bold());
         std::process::exit(1);

@@ -1,21 +1,35 @@
-MIT License
+tvscan - Proprietary Software Licence
+Copyright (c) 2026 Rekognition Pty Ltd. All rights reserved.
 
-Copyright (c) 2026 tvscan contributors
+tvscan, including its source code, binaries, documentation, logos and other materials
+(the "Software"), is the proprietary property of Rekognition Pty Ltd ("Rekognition").
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+1. Licence required. The Software may only be installed and used under a valid licence
+   key issued by Rekognition for the specific computer on which it is used. Each new
+   installation may be used free of charge for an evaluation period of four (4) months
+   from its first run. After that period a licence key from Rekognition is required.
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+2. Restrictions. Except as expressly permitted by Rekognition in writing, you may not:
+   copy, modify, translate or create derivative works of the Software; reverse engineer,
+   decompile or disassemble it; remove, disable or circumvent its licence checks or any
+   notices; or sell, rent, lease, sublicense, distribute or otherwise make it available
+   to any third party.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+3. Ownership. The Software is licensed, not sold. Rekognition retains all right, title
+   and interest in it, including all intellectual property rights.
+
+4. Termination. A licence ends automatically on its expiry date or if you breach these
+   terms. On termination you must stop using the Software.
+
+5. No advice; no warranty. The Software provides research tools only and is not
+   financial or investment advice. It is provided "as is" without warranty of any kind,
+   to the maximum extent permitted by law, including the Australian Consumer Law. You are
+   solely responsible for any trading decisions and orders.
+
+6. Limitation of liability. To the maximum extent permitted by law, Rekognition is not
+   liable for any loss or damage, including trading losses, arising from use of the
+   Software.
+
+7. Governing law. These terms are governed by the laws of Australia.
+
+Licence requests and extensions: contact Rekognition Pty Ltd.

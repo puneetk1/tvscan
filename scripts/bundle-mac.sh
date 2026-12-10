@@ -8,6 +8,12 @@ cd "$(dirname "$0")/.."
 VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
 APP=dist/tvscan.app
 
+# Where licence requests are emailed: set REKOGNITION_LICENSE_EMAIL, or keep it in
+# ~/.config/rekognition/build.env (not in the repository).
+if [ -z "${REKOGNITION_LICENSE_EMAIL:-}" ] && [ -f "$HOME/.config/rekognition/build.env" ]; then
+  . "$HOME/.config/rekognition/build.env"
+fi
+export REKOGNITION_LICENSE_EMAIL="${REKOGNITION_LICENSE_EMAIL:-}"
 cargo build --release --bins
 
 rm -rf "$APP"
