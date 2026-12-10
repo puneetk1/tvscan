@@ -18,9 +18,9 @@ pub enum Market {
 impl Market {
     pub const ALL: [Market; 2] = [Market::Us, Market::Asx];
 
-    /// Market of a ticker: "ASX:BHP", "BHP.AX" → ASX; "NASDAQ:AAPL", "AAPL" → US.
+    /// Market of a ticker: "ASX:BHP", "BHP.AX" (and "BHP:ASX") → ASX; "NASDAQ:AAPL", "AAPL" → US.
     pub fn of(ticker: &str) -> Market {
-        let t = ticker.trim().to_ascii_uppercase();
+        let t = canon(ticker);
         if t.starts_with("ASX:") || t.ends_with(".AX") {
             Market::Asx
         } else {
@@ -399,8 +399,24 @@ impl Market {
 
 /// The key a stock goes by in the Quant Lab and its memory: "AAPL" for US stocks,
 /// "BHP.AX" for ASX stocks (so the NYSE and ASX listings of BHP never mix).
-pub fn qsym(ticker: &str) -> String {
+/// Exchange prefixes tvscan understands in "EXCHANGE:SYMBOL" tickers.
+const EXCHANGES: &[&str] = &["ASX", "NASDAQ", "NYSE", "AMEX", "NYSEARCA", "ARCA", "BATS", "CBOE", "OTC"];
+
+/// A ticker in the "EXCHANGE:SYMBOL" order: "VAS:ASX" → "ASX:VAS", "AAPL:NASDAQ" → "NASDAQ:AAPL".
+/// Upper-cased and trimmed; anything else is left as typed (so the US stock "ASX" stays "ASX").
+pub fn canon(ticker: &str) -> String {
     let t = ticker.trim().trim_start_matches('$').to_ascii_uppercase();
+    if let Some((a, b)) = t.split_once(':') {
+        let (a, b) = (a.trim(), b.trim());
+        if EXCHANGES.contains(&b) && !EXCHANGES.contains(&a) && !a.is_empty() {
+            return format!("{b}:{a}");
+        }
+    }
+    t
+}
+
+pub fn qsym(ticker: &str) -> String {
+    let t = canon(ticker);
     let bare = t.rsplit(':').next().unwrap_or(&t).trim().to_string();
     match Market::of(&t) {
         Market::Asx => format!("{}.AX", bare.trim_end_matches(".AX")),
@@ -410,7 +426,7 @@ pub fn qsym(ticker: &str) -> String {
 
 /// TradingView ticker for a key or ticker: "BHP.AX" → "ASX:BHP"; others unchanged.
 pub fn tv_ticker(sym: &str) -> String {
-    let t = sym.trim().to_ascii_uppercase();
+    let t = canon(sym);
     match t.strip_suffix(".AX") {
         Some(b) => format!("ASX:{}", b.rsplit(':').next().unwrap_or(b)),
         None => t,
@@ -433,6 +449,20 @@ mod tests {
         assert_eq!(qsym("$nvda"), "NVDA");
         assert_eq!(tv_ticker("BHP.AX"), "ASX:BHP");
         assert_eq!(tv_ticker("NASDAQ:AAPL"), "NASDAQ:AAPL");
+        // Exchange written after the symbol.
+        assert_eq!(canon("VAS:ASX"), "ASX:VAS");
+        assert_eq!(canon(" gear:asx "), "ASX:GEAR");
+        assert_eq!(canon("AAPL:NASDAQ"), "NASDAQ:AAPL");
+        assert_eq!(canon("ASX:NAB"), "ASX:NAB");
+        assert_eq!(Market::of("NDQ:ASX"), Market::Asx);
+        assert_eq!(qsym("VAS:ASX"), "VAS.AX");
+        assert_eq!(qsym("AAPL:NASDAQ"), "AAPL");
+        // The US stock ASX (ASE Technology) is still a US stock.
+        assert_eq!(qsym("ASX"), "ASX");
+        assert_eq!(qsym("NYSE:ASX"), "ASX");
+        assert_eq!(Market::of("NYSE:ASX"), Market::Us);
+        assert_eq!(crate::scanner::bare("VAS:ASX"), "VAS");
+        assert_eq!(crate::bars::yahoo_symbol("GEAR:ASX"), "GEAR.AX");
     }
 
     #[test]

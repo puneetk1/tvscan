@@ -556,7 +556,8 @@ impl Scanner {
 
 /// "NASDAQ:AAPL" -> "AAPL"
 pub fn bare(s: &str) -> String {
-    s.rsplit(':').next().unwrap_or(s).trim().to_ascii_uppercase()
+    let s = crate::market::canon(s);
+    s.rsplit(':').next().unwrap_or(&s).trim().to_string()
 }
 
 /// "before the open" / "after the close" / "time not confirmed" for TradingView's earnings time code.

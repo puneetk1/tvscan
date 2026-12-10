@@ -5488,13 +5488,15 @@ impl App {
 /// Without commas, short words are tickers ("AAPL NVDA msft") and anything else is one company name.
 fn split_entries(input: &str) -> Vec<String> {
     let input = input.trim();
+    // "VAS:ASX" → "ASX:VAS"; names and plain tickers are unchanged.
+    let fix = |w: &str| if w.contains(':') { tvscan::market::canon(w) } else { w.to_string() };
     if input.contains(',') || input.contains(';') {
-        return input.split([',', ';']).map(|w| w.trim().to_string()).filter(|w| !w.is_empty()).collect();
+        return input.split([',', ';']).map(|w| w.trim()).filter(|w| !w.is_empty()).map(fix).collect();
     }
     let words: Vec<&str> = input.split_whitespace().collect();
     let tickerish = |w: &str| w.trim_start_matches('$').len() <= 6 && w.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '$' | '-'));
     if words.len() > 1 && !words.iter().all(|w| tickerish(w)) {
         return vec![input.to_string()];
     }
-    words.into_iter().map(str::to_string).collect()
+    words.into_iter().map(fix).collect()
 }

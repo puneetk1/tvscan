@@ -58,7 +58,8 @@ pub fn yahoo_symbol(s: &str) -> String {
     if crate::market::Market::of(s) == crate::market::Market::Asx {
         return crate::market::qsym(s);
     }
-    let b = s.rsplit(':').next().unwrap_or(s).trim().to_ascii_uppercase();
+    let s = crate::market::canon(s);
+    let b = s.rsplit(':').next().unwrap_or(&s).trim().to_string();
     b.replace('.', "-")
 }
 
