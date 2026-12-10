@@ -42,6 +42,7 @@ const RED: Color32 = Color32::from_rgb(239, 83, 80); // down / sell / stop
 const AMBER: Color32 = Color32::from_rgb(242, 163, 43); // caution / avoid
 const BLUE: Color32 = Color32::from_rgb(66, 153, 245); // info / upcoming
 const VIOLET: Color32 = Color32::from_rgb(167, 128, 245);
+const PURPLE: Color32 = Color32::from_rgb(160, 120, 245); // multi-day / swing
 const NEUTRAL: Color32 = Color32::from_rgb(140, 150, 168); // flat / no signal
 
 #[path = "../app_ui/alerts.rs"]
@@ -52,6 +53,8 @@ mod algo_ui;
 mod assist_ui;
 #[path = "../app_ui/agent.rs"]
 mod agent_ui;
+#[path = "../app_ui/nav.rs"]
+mod nav_ui;
 
 // ───────────────────────────── theme ─────────────────────────────
 
@@ -206,6 +209,16 @@ fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
         .corner_radius(8)
         .inner_margin(egui::Margin::same(12))
         .show(ui, add);
+}
+
+/// A section heading inside a page: a clear title and one plain line on what the section is.
+fn section(ui: &mut egui::Ui, title: &str, about: &str) {
+    ui.add_space(4.0);
+    ui.label(RichText::new(title).strong().size(16.5));
+    if !about.is_empty() {
+        ui.label(RichText::new(about).color(ui.visuals().weak_text_color()));
+    }
+    ui.add_space(2.0);
 }
 
 /// Price formatting for display: NaN/inf show as a dash instead of "NaN".
@@ -564,6 +577,10 @@ struct App {
     news_mine_only: bool,
     /// Symbol clicked somewhere that should open in Analyze on the next frame.
     pending_open: Option<String>,
+    /// Sidebar folded to icons (None: decide by window width).
+    nav_compact: Option<bool>,
+    /// How long the trade on the ticket is meant to be held (from the plan that filled it).
+    ticket_hold: String,
     /// Quant Lab: stock whose details are open, and which view (plans / memory).
     quant_open: Option<String>,
     quant_memory_view: bool,
@@ -659,6 +676,8 @@ impl App {
             sugg_hover: false,
             news_mine_only: false,
             pending_open: None,
+            nav_compact: None,
+            ticket_hold: String::new(),
             quant_open: None,
             quant_memory_view: false,
             quant_mem_market: tvscan::market::Market::Us,
@@ -1501,6 +1520,13 @@ fn side_levels(p: &Plan) -> (String, egui::Color32) {
     }
 }
 
+/// Page explanation, folded away so the data comes first.
+fn about(ui: &mut egui::Ui, text: &str) {
+    egui::CollapsingHeader::new(RichText::new("How this page works").weak()).id_salt(("about", ui.id())).show(ui, |ui| {
+        ui.label(RichText::new(text).weak());
+    });
+}
+
 /// Small coloured stance tag; hover shows the full plan.
 fn plan_tag(ui: &mut egui::Ui, p: &Plan) -> egui::Response {
     let r = chip(ui, p.stance.label(), stance_color(p.stance));
@@ -1515,6 +1541,9 @@ fn plan_tag(ui: &mut egui::Ui, p: &Plan) -> egui::Response {
         tip.push_str(&format!("\nCan go: {}", p.side));
     }
     tip.push_str(&format!("\nHolders: exit on a close below {:.2}", p.exit_below));
+    if !p.hold.is_empty() {
+        tip.push_str(&format!("\nHow long: {}", p.hold));
+    }
     for w in &p.why {
         tip.push_str(&format!("\n• {w}"));
     }
@@ -2005,68 +2034,8 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_secs(2));
 
-        egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("tvscan").strong().size(20.0).color(AMBER));
-                ui.add_space(6.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    {
-                        let on = self.assist.open;
-                        let t = if on { RichText::new("Ask AI").strong().color(Color32::WHITE) } else { RichText::new("Ask AI").color(AMBER) };
-                        if ui.selectable_label(on, t).on_hover_text("Ask Claude about this tab and your setup").clicked() {
-                            self.assist.open = !on;
-                        }
-                        let light = self.edit.general.theme == "light";
-                        if ui.button(if light { "🌙 Dark" } else { "☀ Light" }).on_hover_text("Switch colour theme").clicked() {
-                            let t = if light { "dark" } else { "light" };
-                            self.edit.general.theme = t.into();
-                            self.cfg.lock().unwrap().general.theme = t.into();
-                            apply_theme(ctx, t);
-                            let _ = self.cfg().save_user();
-                        }
-                        let g = lock(&self.s);
-                        let b = &g.busy;
-                        if b.scan || b.movers || b.research || b.ai || b.news || b.brief || b.ibkr || b.quant {
-                            ui.spinner();
-                        }
-                    }
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true), |ui| {
-                        for (t, name) in [
-                            (Tab::Dashboard, "Dashboard"),
-                            (Tab::Targets, "Today's Targets"),
-                            (Tab::Quant, "Quant Lab"),
-                            (Tab::Movers, "Today's Movers"),
-                            (Tab::Ideas, "Stock Ideas"),
-                            (Tab::Analyze, "Analyze"),
-                            (Tab::News, "News"),
-                            (Tab::Agent, "AI Agent"),
-                            (Tab::Pool, "Agent Pool"),
-                            (Tab::Learning, "Learning"),
-                            (Tab::Trade, "Trade"),
-                            (Tab::Alerts, "Alerts"),
-                            (Tab::Algo, "Algo Trading"),
-                            (Tab::Settings, "Settings"),
-                        ] {
-                            let on = self.tab == t;
-                            let name = match t {
-                                Tab::Alerts => {
-                                    let n = lock(&self.s).alerts.unseen();
-                                    if n > 0 { format!("Alerts ({n})") } else { name.to_string() }
-                                }
-                                Tab::Algo if self.cfg().algo.armed => "Algo Trading ●".to_string(),
-                                _ => name.to_string(),
-                            };
-                            let txt = if on { RichText::new(name).strong().color(Color32::WHITE) } else { RichText::new(name) };
-                            if ui.selectable_label(on, txt).clicked() {
-                                self.tab = t;
-                            }
-                        }
-                    });
-                });
-            });
-            ui.add_space(4.0);
-        });
+        self.ui_sidebar(ctx);
+        self.ui_topbar(ctx);
 
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             let g = lock(&self.s);
@@ -2100,21 +2069,24 @@ impl eframe::App for App {
         });
 
         self.ui_assist(ctx);
-        egui::CentralPanel::default().show(ctx, |ui| match self.tab {
-            Tab::Dashboard => self.ui_dashboard(ui, ctx),
-            Tab::Targets => self.ui_targets(ui, ctx),
-            Tab::Quant => self.ui_quant(ui, ctx),
-            Tab::Movers => self.ui_movers(ui, ctx),
-            Tab::Ideas => self.ui_ideas(ui, ctx),
-            Tab::Analyze => self.ui_analyze(ui, ctx),
-            Tab::News => self.ui_news(ui, ctx),
-            Tab::Agent => self.ui_agent(ui, ctx),
-            Tab::Pool => self.ui_pool(ui, ctx),
-            Tab::Learning => self.ui_learning(ui, ctx),
-            Tab::Trade => self.ui_trade(ui, ctx),
-            Tab::Alerts => self.ui_alerts(ui, ctx),
-            Tab::Algo => self.ui_algo(ui, ctx),
-            Tab::Settings => self.ui_settings(ui, ctx),
+        egui::CentralPanel::default().show(ctx, |ui| {
+            self.ui_page_header(ui);
+            match self.tab {
+                Tab::Dashboard => self.ui_dashboard(ui, ctx),
+                Tab::Targets => self.ui_targets(ui, ctx),
+                Tab::Quant => self.ui_quant(ui, ctx),
+                Tab::Movers => self.ui_movers(ui, ctx),
+                Tab::Ideas => self.ui_ideas(ui, ctx),
+                Tab::Analyze => self.ui_analyze(ui, ctx),
+                Tab::News => self.ui_news(ui, ctx),
+                Tab::Agent => self.ui_agent(ui, ctx),
+                Tab::Pool => self.ui_pool(ui, ctx),
+                Tab::Learning => self.ui_learning(ui, ctx),
+                Tab::Trade => self.ui_trade(ui, ctx),
+                Tab::Alerts => self.ui_alerts(ui, ctx),
+                Tab::Algo => self.ui_algo(ui, ctx),
+                Tab::Settings => self.ui_settings(ui, ctx),
+            }
         });
 
         self.ui_order_windows(ctx);
@@ -2130,7 +2102,7 @@ impl App {
     fn ui_dashboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let c = self.cfg();
         ui.horizontal(|ui| {
-            ui.heading("Live scanner");
+            ui.label(RichText::new("Live scanner").strong());
             let mut p = self.profile.lock().unwrap().clone();
             let before = p.clone();
             let shown = if p == MY_STOCKS { "My stocks".to_string() } else { p.clone() };
@@ -2328,7 +2300,7 @@ impl App {
                     row.col(|ui| {
                         if let Some(p) = pl {
                             let (txt, col) = side_levels(p);
-                            ui.label(RichText::new(txt).color(col)).on_hover_text(&p.headline);
+                            ui.label(RichText::new(txt).color(col)).on_hover_text(format!("{}\n\nHow long: {}", p.headline, p.hold));
                         }
                     });
                     row.col(|ui| {
@@ -2529,7 +2501,7 @@ impl App {
             (g.targets.clone(), g.busy.targets, g.plans.clone())
         };
         ui.horizontal_wrapped(|ui| {
-            ui.heading("Today's targets");
+            
             if ui.add_enabled(!busy, egui::Button::new("⟳ Refresh now")).clicked() {
                 self.refresh_targets(ctx);
             }
@@ -2546,13 +2518,11 @@ impl App {
                 .weak(),
             );
         });
-        ui.label(
-            RichText::new(
+        about(
+            ui,
                 "Intraday BUY and SHORT signals for stocks with a reason to move today: earnings beats and misses, analyst upgrades and downgrades, \
                  regulators and lawsuits, debt, offerings and dilution, deals and guidance, confirmed by the pre-market or after-hours move and volume. \
                  Picked from the S&P 500 and NASDAQ-100, at most a few per sector.",
-            )
-            .weak(),
         );
         let Some(rep) = rep else {
             ui.add_space(8.0);
@@ -2615,6 +2585,7 @@ impl App {
                         badge(ui, "MY STOCK", BLUE);
                     }
                     if let Some(p) = plans.get(&t.symbol) {
+                        ui.label(RichText::new("multi-day plan:").weak().small()).on_hover_text("The stock's daily-chart (swing) plan, for reference. Today's target above is a same-day trade.");
                         plan_tag(ui, p);
                     }
                 });
@@ -2656,7 +2627,7 @@ impl App {
             let own: Vec<&Target> = rep.all.iter().filter(|t| t.mine && !rep.picks.contains(&t.symbol) && !auto.contains(&t.symbol)).collect();
             if !own.is_empty() {
                 ui.add_space(6.0);
-                ui.label(RichText::new("Signals on My stocks").strong().size(15.0));
+                section(ui, "Signals on My stocks", "Same-day setups found on the stocks you follow, strongest first.");
                 let mut own = own;
                 own.sort_by(|a, b| (b.bias != Bias::Watch, b.strength).partial_cmp(&(a.bias != Bias::Watch, a.strength)).unwrap_or(std::cmp::Ordering::Equal));
                 for (i, t) in own.into_iter().enumerate() {
@@ -2700,7 +2671,7 @@ impl App {
         let mem = quant::Memory::load_for(self.quant_mem_market);
         let has_asx = c.my_stocks().iter().any(|t| Market::of(t) == Market::Asx);
         ui.horizontal_wrapped(|ui| {
-            ui.heading("Quant Lab");
+            
             if ui.add_enabled(!busy, egui::Button::new("⟳ Run research now")).clicked() {
                 self.run_quant_now(ctx);
             }
@@ -2728,14 +2699,12 @@ impl App {
                 .weak(),
             );
         });
-        ui.label(
-            RichText::new(
+        about(
+            ui,
                 "Six research agents each test one published intraday strategy on every selected stock: opening-range breakout on stocks in play, \
                  noise-boundary momentum, VWAP trend, gap and go / gap fade, the last half-hour, and RSI(2) mean reversion. The lead agent picks what has \
                  worked on that stock and turns it into today's entry, stop, target and exit time. The agents remember what they learn and update the playbook. \
                  US and ASX stocks (add them as ASX:BHP or BHP.AX) are researched on their own session times, and each market keeps its own playbook.",
-            )
-            .weak(),
         );
         // Stock selection.
         let mine: Vec<String> = c.my_stocks().iter().map(|t| qsym(t)).collect();
@@ -3049,7 +3018,7 @@ impl App {
 
     fn ui_movers(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal(|ui| {
-            ui.heading("Stocks that can move today");
+            
             let busy = lock(&self.s).busy.movers;
             if ui.add_enabled(!busy, egui::Button::new("⟳ Scan now")).clicked() {
                 let (sc, s, cfg, ctx) = (self.sc.clone(), self.s.clone(), self.cfg.clone(), ctx.clone());
@@ -3073,7 +3042,7 @@ impl App {
                     .weak(),
             );
         });
-        ui.label(RichText::new("Earnings in the window, deals, analyst calls, regulatory news, guidance, gaps and unusual volume across the S&P 500 + NASDAQ-100, plus every one of My stocks (always listed first). Mood blends headline tone, analyst consensus and the move. Each card shows its trade plan.").weak());
+        about(ui, "Earnings in the window, deals, analyst calls, regulatory news, guidance, gaps and unusual volume across the S&P 500 + NASDAQ-100, plus every one of My stocks (always listed first). Mood blends headline tone, analyst consensus and the move. Each card shows the stock's multi-day (swing) plan; same-day trades are on the Intraday targets view.");
         ui.separator();
 
         let (rep, brief, plans) = {
@@ -3151,7 +3120,7 @@ impl App {
     /// Stock ideas from TipRanks: top-rated by the best analysts, trending, perfect Smart Scores.
     fn ui_ideas(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal(|ui| {
-            ui.heading("Stock ideas");
+            
             ui.label(RichText::new("from TipRanks analysts").weak());
         });
         if !self.has_tr_key {
@@ -3448,6 +3417,11 @@ impl App {
                         ui.label("Holders exit");
                         ui.label(RichText::new(format!("close below {:.2}", the_plan.exit_below)).color(RED));
                         ui.end_row();
+                        ui.label("How long");
+                        let intraday = sig.timeframe != Timeframe::Daily;
+                        ui.label(RichText::new(if intraday { "Intraday: flat before the close".to_string() } else { format!("Swing: up to {} trading days", plan::SWING_MAX_DAYS) }).color(if intraday { BLUE } else { PURPLE }).strong())
+                            .on_hover_text(&the_plan.hold);
+                        ui.end_row();
                         ui.label("Stay away");
                         let zones: Vec<String> = sig.avoid_zones.iter().map(|z| format!("{:.2}–{:.2}", z.low, z.high)).collect();
                         ui.label(RichText::new(if zones.is_empty() { "none".into() } else { zones.join(", ") }).color(AMBER)).on_hover_text("Price zones where entries usually fail (see the reasons below)");
@@ -3739,6 +3713,9 @@ impl App {
             self.ticket.take_profit = sig.target;
             self.use_stop = sig.stop.is_some();
             self.use_target = sig.target.is_some();
+            let intraday = sig.timeframe != Timeframe::Daily;
+            self.ticket.tif = if intraday { "DAY".into() } else { "GTC".into() };
+            self.ticket_hold = plan::hold_rule(sig.timeframe, sig.breakdown_level);
             self.tab = Tab::Trade;
         }
         if ask {
@@ -3748,8 +3725,7 @@ impl App {
 
     fn ui_news(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         egui::SidePanel::left("sources").default_width(360.0).show_inside(ui, |ui| {
-            ui.heading("News sources");
-            ui.label(RichText::new("TradingView plus any RSS/Atom feed. Use {symbol} in a URL for per-stock feeds.").weak());
+            section(ui, "News sources", "Where headlines come from: TradingView plus any RSS/Atom feed. Put {symbol} in a feed URL for per-stock news.");
             let mut changed = false;
             let mut remove: Option<usize> = None;
             for (i, src) in self.edit.news_sources.iter_mut().enumerate() {
@@ -3838,10 +3814,7 @@ impl App {
 
     fn ui_trade(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         lock(&self.s).trade_account = self.account.clone();
-        ui.horizontal(|ui| {
-            ui.heading("Trade");
-            ui.label(RichText::new("Orders here are only sent after you review and confirm them. Agents never place orders; only the Algo Trading tab trades on its own, after you press Start.").weak());
-        });
+        ui.label(RichText::new("Orders here are only sent after you review and confirm them. Agents never place orders; only Algo trading trades on its own, after you press Start.").weak().small());
         ui.horizontal(|ui| {
             ui.label("Broker");
             let before = self.edit.broker.kind.clone();
@@ -4072,7 +4045,14 @@ impl App {
 
         ui.columns(2, |cols| {
             let ui = &mut cols[0];
-            ui.strong("Order ticket");
+            section(ui, "Order ticket", "Fill in a trade, then press Review: nothing is sent until you confirm.");
+            if !self.ticket_hold.is_empty() {
+                let swing = self.ticket_hold.starts_with("Swing");
+                ui.horizontal_wrapped(|ui| {
+                    chip(ui, if swing { "SWING" } else { "INTRADAY" }, if swing { PURPLE } else { BLUE });
+                    ui.label(RichText::new(&self.ticket_hold).small());
+                });
+            }
             egui::Grid::new("ticket").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                 ui.label("Symbol");
                 ui.add(egui::TextEdit::singleline(&mut self.ticket.symbol).desired_width(100.0));
@@ -4129,7 +4109,7 @@ impl App {
             }
 
             let ui = &mut cols[1];
-            ui.strong("Positions");
+            section(ui, "Positions", "What you hold now, with the unrealised profit or loss.");
             for p in &positions {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&p.symbol).strong());
@@ -4142,7 +4122,7 @@ impl App {
                 ui.label(RichText::new("none").weak());
             }
             ui.separator();
-            ui.strong("Open orders");
+            section(ui, "Open orders", "Orders waiting at the broker. Cancel any of them here.");
             let mut cancel: Option<String> = None;
             for o in &orders {
                 ui.horizontal(|ui| {
@@ -4269,7 +4249,7 @@ impl App {
     fn ui_settings(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
         let _ctx = _ctx;
         egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
-            ui.heading("AI provider");
+            section(ui, "AI provider", "");
             ui.label(RichText::new("The AI analyst, morning brief and agent pool can use Claude, OpenAI, Gemini, Grok, DeepSeek, Mistral, Groq, OpenRouter, any OpenAI-compatible API, or a model running on this computer (Ollama, LM Studio).").weak());
             let before = self.edit.ai.provider.clone();
             egui::Grid::new("ai").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
@@ -4420,7 +4400,7 @@ impl App {
                 }
             }
             ui.separator();
-            ui.heading("TipRanks");
+            section(ui, "TipRanks", "");
             ui.label(RichText::new("Analyst ratings, Smart Score, stock ideas and earnings history from TipRanks' official API, with your own API key.").weak());
             ui.horizontal(|ui| {
                 ui.label("TipRanks API key");
@@ -4463,7 +4443,7 @@ impl App {
             });
             ui.label(RichText::new("Premium and Ultimate subscribers get a free monthly allowance (about 100–200 calls); paid API plans allow more. Per TipRanks' API terms, tvscan shows the data with attribution, keeps it in memory only, and never feeds it to the agents' learning.").weak().small());
             ui.separator();
-            ui.heading("Daily movers scan");
+            section(ui, "Daily movers scan", "When the app scans for today's movers (feeds Today › Movers & mood).");
             egui::Grid::new("daily").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                 ui.label("Automatic");
                 ui.checkbox(&mut self.edit.daily.enabled, "Run every weekday");
@@ -4479,7 +4459,7 @@ impl App {
                 ui.end_row();
             });
             ui.separator();
-            ui.heading("Today's targets");
+            section(ui, "Today's targets", "When the intraday targets are rebuilt and whether picks are added to My stocks.");
             egui::Grid::new("targets_cfg").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                 ui.label("Automatic");
                 ui.checkbox(&mut self.edit.targets.enabled, "Refresh before the open and after the close on weekdays");
@@ -4501,7 +4481,7 @@ impl App {
                 ui.end_row();
             });
             ui.separator();
-            ui.heading("Quant Lab");
+            section(ui, "Quant Lab", "When the intraday strategy research runs.");
             egui::Grid::new("quant_cfg").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                 ui.label("Automatic");
                 ui.checkbox(&mut self.edit.quant.auto_run, "Research the selected stocks before the open and after the close (same times as Today's targets)");
@@ -4511,7 +4491,7 @@ impl App {
                 ui.end_row();
             });
             ui.separator();
-            ui.heading("Scanner & browser");
+            section(ui, "Scanner & browser", "How often the scanner refreshes, how many rows it shows, and which browser opens charts.");
             egui::Grid::new("gen").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                 ui.label("Refresh every");
                 ui.add(egui::DragValue::new(&mut self.edit.general.refresh_secs).range(10..=3600).suffix(" s"));
@@ -4563,7 +4543,7 @@ impl App {
                 ui.label(&self.settings_msg);
             }
             ui.separator();
-            ui.heading("Recent errors");
+            section(ui, "Recent errors", "The last problems the app ran into (network, broker, AI). Useful when something looks stuck.");
             for e in lock(&self.s).errors.iter().rev().take(15) {
                 ui.label(RichText::new(e).small().color(RED));
             }
@@ -4839,7 +4819,7 @@ impl App {
         });
         let mut c = self.cfg();
         ui.horizontal_wrapped(|ui| {
-            ui.heading("Agent pool");
+            
             let mut changed = ui.checkbox(&mut c.pool.enabled, "Running").changed();
             ui.label(format!("· workers {}/{} busy", st.workers_busy, st.workers));
             ui.label(format!("· last cycle {}", ago(st.last_cycle)));
@@ -4968,6 +4948,7 @@ impl App {
                         }
                         ui.label(format!("confidence {:.2}", e.confidence));
                         ui.label(format!("{} sh @ {:.2} · stop {:.2} · target {:.2} · risk ${:.0}", e.shares, e.entry, e.stop, e.target, e.risk_usd));
+                        chip(ui, &format!("SWING · up to {} days", plan::SWING_MAX_DAYS), PURPLE).on_hover_text("The agents vote on daily bars and grade each idea 10 trading days later: hold it for days, not hours.");
                         if let Some(v) = &e.claude_verdict {
                             badge(ui, &format!("AI: {v}"), BLUE);
                         }
@@ -5022,6 +5003,9 @@ impl App {
             self.ticket.take_profit = Some(e.target);
             self.use_stop = true;
             self.use_target = true;
+            // Pool proposals are graded over 10 daily bars: a swing trade, so GTC.
+            self.ticket.tif = "GTC".into();
+            self.ticket_hold = format!("Swing (multi-day): the agents' horizon is {} trading days (target 2 ATR, stop 1 ATR). Out at the stop or the target, or after {} days.", plan::SWING_MAX_DAYS, plan::SWING_MAX_DAYS);
             self.tab = Tab::Trade;
         }
         if let Some(t) = open {
@@ -5033,7 +5017,7 @@ impl App {
         let st = self.pool.state.lock().unwrap().clone();
         let model = self.pool.model.read().unwrap().clone();
         ui.horizontal(|ui| {
-            ui.heading("How the agents learn");
+            
             let training = st.training.is_some() || st.agents.iter().any(|a| a.role == Role::Learner && a.busy);
             if ui.add_enabled(!training, egui::Button::new("⟳ Retrain model now")).clicked() {
                 let (p, cfg, ctx) = (self.pool.clone(), self.cfg(), ctx.clone());

@@ -880,15 +880,16 @@ impl Phase {
 /// The market's phase at `t` (unix seconds). Only US stocks have pre-market and after-hours.
 pub fn phase(mk: Market, t: i64) -> Phase {
     let d = mk.at(t);
-    if matches!(d.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) {
+    if !mk.trading_day(d.date_naive()) {
         return Phase::Closed;
     }
+    let close = mk.close_on(d.date_naive());
     let m = d.hour() * 60 + d.minute();
-    if m >= mk.open_min() && m < mk.close_min() {
+    if m >= mk.open_min() && m < close {
         Phase::Regular
     } else if mk == Market::Us && (240..mk.open_min()).contains(&m) {
         Phase::Pre
-    } else if mk == Market::Us && m >= mk.close_min() && m < 1200 {
+    } else if mk == Market::Us && m >= close && m < close + 240 {
         Phase::Post
     } else {
         Phase::Closed

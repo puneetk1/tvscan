@@ -163,14 +163,11 @@ impl App {
     }
 
     pub(crate) fn ui_agent(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.heading("AI agent");
-        ui.label(
-            RichText::new(
-                "Pick a market and a stock (or type any ticker). The agent reads its daily chart (EMA 20/50/200, RSI, MACD, ADX, Choppiness, Bollinger Bands, ATR, volume), \
-                 the news and the analysts, and gives a signal and a trade plan. Ask the AI anything about it below. Press Watch to let the agent re-check it every few \
-                 minutes and log BUY / SELL changes. It never trades on its own.",
-            )
-            .weak(),
+        about(
+            ui,
+            "Pick a market and a stock (or type any ticker). The agent reads its daily chart (EMA 20/50/200, RSI, MACD, ADX, Choppiness, Bollinger Bands, ATR, volume), \
+             the news and the analysts, and gives a signal and a multi-day (swing) trade plan: hold up to 10 trading days. Ask the AI anything about it below. Press Watch \
+             to let the agent re-check it every few minutes and log BUY / SELL changes. It never trades on its own. For intraday bars (1H, 15m, 5m) use Full chart analysis.",
         );
         // ── Agent settings ──
         let mut c = self.cfg();
@@ -352,6 +349,12 @@ impl App {
                 let (lv, col) = side_levels(&pl);
                 ui.label(RichText::new(lv).color(col));
                 ui.label(RichText::new(format!("Holders: exit on a close below {:.2}", pl.exit_below)).weak());
+                if pl.side != "None" {
+                    ui.horizontal_wrapped(|ui| {
+                        chip(ui, &format!("SWING · up to {} days", plan::SWING_MAX_DAYS), PURPLE);
+                        ui.label(RichText::new(&pl.hold).small().weak());
+                    });
+                }
             });
             // What the agent sees
             card(ui, |ui| {

@@ -80,6 +80,23 @@ pub struct Plan {
     /// The long trade as [entry, stop, target]: the active plan, or a close above the breakout level.
     #[serde(default)]
     pub long_levels: Option<[f64; 3]>,
+    /// How long the trade is meant to be held, e.g. "Swing: 2–10 trading days …".
+    #[serde(default)]
+    pub hold: String,
+}
+
+/// Longest hold for a daily-chart (swing) plan before it is re-checked, in trading days.
+pub const SWING_MAX_DAYS: u32 = 10;
+
+/// Holding rule for a plan built on `tf` bars.
+pub fn hold_rule(tf: crate::bars::Timeframe, exit_below: f64) -> String {
+    if tf == crate::bars::Timeframe::Daily {
+        format!(
+            "Swing (multi-day): hold up to {SWING_MAX_DAYS} trading days. Out at the target, the stop, a daily close below {exit_below:.2}, or after {SWING_MAX_DAYS} days if neither hit. Use a GTC order."
+        )
+    } else {
+        "Intraday: same-day trade on intraday bars. Out at the target or the stop, and flat before the close (never held overnight). Use a DAY order.".to_string()
+    }
 }
 
 fn r2(x: f64) -> f64 {
@@ -136,6 +153,7 @@ fn new_listing(sig: &Signal, earnings_ts: Option<i64>) -> Plan {
         short_stop: None,
         short_target: None,
         long_levels: None,
+        hold: hold_rule(sig.timeframe, low),
     }
 }
 
@@ -310,6 +328,7 @@ pub fn from_signal(sig: &Signal, earnings_ts: Option<i64>, p: &Params) -> Plan {
         short_stop,
         short_target,
         long_levels,
+        hold: hold_rule(sig.timeframe, exit_below),
     }
 }
 

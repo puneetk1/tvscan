@@ -120,7 +120,7 @@ impl App {
         let mut act: Option<AlertAct> = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.heading("Trade Alerts");
+                
                 let n_new = list.iter().filter(|a| !a.seen).count();
                 if n_new > 0 {
                     badge(ui, &format!("{n_new} new"), AMBER);
@@ -142,7 +142,7 @@ impl App {
 
             // ── Ask about a stock ──
             card(ui, |ui| {
-                ui.label(RichText::new("Ask about a stock: should I trade it long or short?").strong().size(15.0));
+                ui.label(RichText::new("Ask about a stock: should I trade it long or short?").strong().size(16.5));
                 ui.horizontal(|ui| {
                     let resp = ui.add(egui::TextEdit::singleline(&mut self.idea_input).desired_width(260.0).hint_text("🔍 ticker or company (NVDA, Tesla, ASX:BHP)"));
                     let typed = self.idea_input.clone();
@@ -299,7 +299,7 @@ impl App {
 
             // ── Feed ──
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Alerts").strong().size(15.0));
+                ui.label(RichText::new("Alert feed").strong().size(16.5)).on_hover_text("Newest first. Filter by side or by where the idea came from");
                 for (k, name) in [(0u8, "All"), (1, "Long"), (2, "Short"), (3, "Quant Lab"), (4, "Chart breakout"), (5, "Agent pool"), (6, "Algo"), (7, "Trade idea")] {
                     if ui.selectable_label(self.alert_filter == k, name).clicked() {
                         self.alert_filter = k;

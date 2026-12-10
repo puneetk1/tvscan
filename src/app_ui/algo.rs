@@ -63,7 +63,7 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             // ── Header ──
             ui.horizontal_wrapped(|ui| {
-                ui.heading("Algo Trading");
+                
                 if a.armed && halted {
                     badge(ui, "STOPPED FOR TODAY", RED);
                 } else if a.armed {
@@ -100,7 +100,7 @@ impl App {
 
             // ── Setup ──
             card(ui, |ui| {
-                ui.label(RichText::new("1 · Money and limits").strong().size(15.0));
+                section(ui, "1 · Money and limits", "How much the algo may use, the account it trades in, and how much it may lose.");
                 let mut b = a.clone();
                 egui::Grid::new("algo_setup").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
                     ui.label("Amount the algo may use");
@@ -196,7 +196,7 @@ impl App {
 
                 // Stocks.
                 ui.add_space(6.0);
-                ui.label(RichText::new("2 · Stocks").strong().size(15.0));
+                section(ui, "2 · Stocks", "Which stocks it watches: your own list, or My stocks.");
                 ui.horizontal_wrapped(|ui| {
                     let own = !a.symbols.is_empty();
                     ui.label(if own { "Trading this list:" } else { "Trading My stocks:" });
@@ -227,7 +227,7 @@ impl App {
             // ── Strategy library ──
             card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("3 · Strategies").strong().size(15.0));
+                    ui.label(RichText::new("3 · Strategies").strong().size(16.5)).on_hover_text("The trading rules the algo follows; ★ marks the ones the backtest recommends");
                     let rec: Vec<String> = bt.iter().filter(|r| r.recommended).map(|r| r.key.clone()).collect();
                     if ui
                         .add_enabled(!a.armed && !rec.is_empty(), egui::Button::new("★ Use recommended"))
@@ -284,7 +284,7 @@ impl App {
             // ── Backtest ──
             card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("4 · Backtest on past data").strong().size(15.0));
+                    section(ui, "4 · Backtest on past data", "Test the strategies on past prices before trusting them with money.");
                     let mut y = a.years.clamp(1, 2);
                     ui.radio_value(&mut y, 1, "last 1 year");
                     ui.radio_value(&mut y, 2, "last 2 years");
@@ -390,7 +390,7 @@ impl App {
 
             // ── Start / stop ──
             card(ui, |ui| {
-                ui.label(RichText::new("5 · Run it").strong().size(15.0));
+                section(ui, "5 · Run it", "Start or stop the auto-trader. It trades only while this is on.");
                 let problem = if a.strategies.is_empty() {
                     Some("Pick at least one strategy (section 3).")
                 } else if syms.is_empty() {
@@ -445,7 +445,7 @@ impl App {
                 let today_pnl = st.realised_on(&day) + st.unrealised();
                 let wins = st.trades.iter().filter(|t| t.pnl > 0.0).count();
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Positions and results").strong().size(15.0));
+                    ui.label(RichText::new("Positions and results").strong().size(16.5)).on_hover_text("Trades the algo has open and closed, and its profit or loss");
                     let pc = |v: f64| if v >= 0.0 { GREEN } else { RED };
                     chip(ui, &format!("Today {:+.2}", today_pnl), pc(today_pnl));
                     chip(ui, &format!("Open {:+.2}", st.unrealised()), pc(st.unrealised()));
@@ -522,7 +522,7 @@ impl App {
     fn ui_algo_board(&mut self, ui: &mut egui::Ui, a: &tvscan::config::AlgoCfg, st: &AlgoState) {
         card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Live: what the algo is doing").strong().size(15.0));
+                ui.label(RichText::new("Live: what the algo is doing").strong().size(16.5)).on_hover_text("Every stock and strategy the algo watches, what it sees now and what would make it trade");
                 if !st.board_time.is_empty() {
                     ui.label(RichText::new(format!("updated {}", st.board_time)).weak().small());
                 }

@@ -156,6 +156,175 @@ impl Market {
     }
 }
 
+/// One part of a trading day, in local market minutes after midnight.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Session {
+    pub name: &'static str,
+    /// What happens in it, in plain words.
+    pub about: &'static str,
+    pub start: u32,
+    pub end: u32,
+}
+
+/// Where a market is right now: today's sessions, which one is running, and what changes next.
+#[derive(Debug, Clone)]
+pub struct Status {
+    pub market: Market,
+    /// Today's sessions (empty on a weekend or holiday).
+    pub sessions: Vec<Session>,
+    /// Index into `sessions` of the one running now.
+    pub current: Option<usize>,
+    /// Why the market is shut today ("Weekend", "Christmas Day"), if it is.
+    pub closed_reason: Option<&'static str>,
+    /// Shortened day ("early close 13:00").
+    pub note: Option<String>,
+    /// Next change: ("Regular session opens", unix time).
+    pub next: Option<(String, i64)>,
+}
+
+fn ymd(y: i32, m: u32, d: u32) -> chrono::NaiveDate {
+    chrono::NaiveDate::from_ymd_opt(y, m, d).expect("valid date")
+}
+
+impl Market {
+    /// Exchange holidays (full days closed) for 2026 and 2027.
+    pub fn holiday(&self, d: chrono::NaiveDate) -> Option<&'static str> {
+        let list: &[((i32, u32, u32), &str)] = match self {
+            // NYSE / NASDAQ.
+            Market::Us => &[
+                ((2026, 1, 1), "New Year's Day"),
+                ((2026, 1, 19), "Martin Luther King Jr. Day"),
+                ((2026, 2, 16), "Presidents' Day"),
+                ((2026, 4, 3), "Good Friday"),
+                ((2026, 5, 25), "Memorial Day"),
+                ((2026, 6, 19), "Juneteenth"),
+                ((2026, 7, 3), "Independence Day (observed)"),
+                ((2026, 9, 7), "Labor Day"),
+                ((2026, 11, 26), "Thanksgiving"),
+                ((2026, 12, 25), "Christmas Day"),
+                ((2027, 1, 1), "New Year's Day"),
+                ((2027, 1, 18), "Martin Luther King Jr. Day"),
+                ((2027, 2, 15), "Presidents' Day"),
+                ((2027, 3, 26), "Good Friday"),
+                ((2027, 5, 31), "Memorial Day"),
+                ((2027, 6, 18), "Juneteenth (observed)"),
+                ((2027, 7, 5), "Independence Day (observed)"),
+                ((2027, 9, 6), "Labor Day"),
+                ((2027, 11, 25), "Thanksgiving"),
+                ((2027, 12, 24), "Christmas Day (observed)"),
+            ],
+            Market::Asx => &[
+                ((2026, 1, 1), "New Year's Day"),
+                ((2026, 1, 26), "Australia Day"),
+                ((2026, 4, 3), "Good Friday"),
+                ((2026, 4, 6), "Easter Monday"),
+                ((2026, 6, 8), "King's Birthday"),
+                ((2026, 12, 25), "Christmas Day"),
+                ((2026, 12, 28), "Boxing Day (observed)"),
+                ((2027, 1, 1), "New Year's Day"),
+                ((2027, 1, 26), "Australia Day"),
+                ((2027, 3, 26), "Good Friday"),
+                ((2027, 3, 29), "Easter Monday"),
+                ((2027, 6, 14), "King's Birthday"),
+                ((2027, 12, 27), "Christmas Day (observed)"),
+                ((2027, 12, 28), "Boxing Day (observed)"),
+            ],
+        };
+        list.iter().find(|((y, m, dd), _)| ymd(*y, *m, *dd) == d).map(|(_, n)| *n)
+    }
+
+    /// Is `d` (local market date) a trading day?
+    pub fn trading_day(&self, d: chrono::NaiveDate) -> bool {
+        use chrono::Datelike;
+        !matches!(d.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) && self.holiday(d).is_none()
+    }
+
+    /// Regular-session close on `d`, in local minutes (early closes before holidays).
+    pub fn close_on(&self, d: chrono::NaiveDate) -> u32 {
+        let early: &[(i32, u32, u32)] = match self {
+            // 13:00 ET: day after Thanksgiving, Christmas Eve.
+            Market::Us => &[(2026, 11, 27), (2026, 12, 24), (2027, 11, 26)],
+            // 14:10 Sydney: Christmas Eve and New Year's Eve.
+            Market::Asx => &[(2026, 12, 24), (2026, 12, 31), (2027, 12, 24), (2027, 12, 31)],
+        };
+        if early.iter().any(|(y, m, dd)| ymd(*y, *m, *dd) == d) {
+            match self {
+                Market::Us => 780,
+                Market::Asx => 850,
+            }
+        } else {
+            self.close_min()
+        }
+    }
+
+    /// The day's sessions on a trading day `d`.
+    pub fn sessions_on(&self, d: chrono::NaiveDate) -> Vec<Session> {
+        if !self.trading_day(d) {
+            return vec![];
+        }
+        let close = self.close_on(d);
+        match self {
+            Market::Us => vec![
+                Session { name: "Pre-market", about: "Extended-hours trading before the open (thinner volume, wider spreads).", start: 240, end: 570 },
+                Session { name: "Regular", about: "The main session on NYSE and NASDAQ.", start: 570, end: close },
+                Session { name: "After hours", about: "Extended-hours trading after the close (thinner volume, wider spreads).", start: close, end: close + 240 },
+            ],
+            Market::Asx => vec![
+                Session { name: "Pre-open", about: "Orders can be placed and changed, but nothing trades until the opening auction at 10:00.", start: 420, end: 600 },
+                Session { name: "Regular", about: "Normal trading. Stocks open in a staggered auction from 10:00 to about 10:10.", start: 600, end: close },
+                Session { name: "Post-close", about: "Closing auction (about 10 minutes after the close), then orders can be changed or cancelled until 17:00. No normal trading.", start: close, end: close + 60 },
+            ],
+        }
+    }
+
+    /// Where the market is at `now` (unix seconds).
+    pub fn status(&self, now: i64) -> Status {
+        use chrono::Timelike;
+        let t = self.at(now);
+        let d = t.date_naive();
+        let m = t.hour() * 60 + t.minute();
+        let sessions = self.sessions_on(d);
+        let current = sessions.iter().position(|s| m >= s.start && m < s.end);
+        use chrono::Datelike;
+        let closed_reason = if sessions.is_empty() {
+            Some(self.holiday(d).unwrap_or(if matches!(d.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) { "Weekend" } else { "Closed" }))
+        } else {
+            None
+        };
+        let note = (!sessions.is_empty() && self.close_on(d) != self.close_min()).then(|| {
+            let c = self.close_on(d);
+            format!("early close {}:{:02}", c / 60, c % 60)
+        });
+        // Next change: later today, else the first session of the next trading day.
+        let at = |day: chrono::NaiveDate, min: u32| -> i64 {
+            let naive = day.and_hms_opt(min / 60, min % 60, 0).expect("valid time");
+            self.tz().from_local_datetime(&naive).earliest().map(|x| x.timestamp()).unwrap_or(now)
+        };
+        let mut next = None;
+        for s in &sessions {
+            if m < s.start {
+                next = Some((format!("{} opens", s.name), at(d, s.start)));
+                break;
+            }
+            if m < s.end {
+                next = Some((format!("{} ends", s.name), at(d, s.end)));
+                break;
+            }
+        }
+        if next.is_none() {
+            let mut day = d;
+            for _ in 0..10 {
+                day = day.succ_opt().unwrap_or(day);
+                if let Some(s) = self.sessions_on(day).first() {
+                    next = Some((format!("{} opens", s.name), at(day, s.start)));
+                    break;
+                }
+            }
+        }
+        Status { market: *self, sessions, current, closed_reason, note, next }
+    }
+}
+
 /// The key a stock goes by in the Quant Lab and its memory: "AAPL" for US stocks,
 /// "BHP.AX" for ASX stocks (so the NYSE and ASX listings of BHP never mix).
 pub fn qsym(ticker: &str) -> String {
@@ -192,6 +361,25 @@ mod tests {
         assert_eq!(qsym("$nvda"), "NVDA");
         assert_eq!(tv_ticker("BHP.AX"), "ASX:BHP");
         assert_eq!(tv_ticker("NASDAQ:AAPL"), "NASDAQ:AAPL");
+    }
+
+    #[test]
+    fn market_status() {
+        let ny = |y, mo, d, h, mi| Market::Us.tz().with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap().timestamp();
+        let syd = |y, mo, d, h, mi| Market::Asx.tz().with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap().timestamp();
+        let s = Market::Us.status(ny(2026, 12, 8, 5, 0));
+        assert_eq!(s.current.map(|i| s.sessions[i].name), Some("Pre-market"));
+        assert_eq!(s.next.as_ref().map(|n| n.0.as_str()), Some("Pre-market ends"));
+        let s = Market::Us.status(ny(2026, 12, 25, 11, 0));
+        assert_eq!(s.closed_reason, Some("Christmas Day"));
+        assert_eq!(s.next.as_ref().map(|n| n.1), Some(ny(2026, 12, 28, 4, 0)));
+        let s = Market::Us.status(ny(2026, 12, 24, 14, 0));
+        assert_eq!(s.current.map(|i| s.sessions[i].name), Some("After hours"));
+        assert!(s.note.is_some());
+        let s = Market::Asx.status(syd(2026, 12, 9, 8, 0));
+        assert_eq!(s.current.map(|i| s.sessions[i].name), Some("Pre-open"));
+        let s = Market::Asx.status(syd(2026, 12, 12, 12, 0));
+        assert_eq!(s.closed_reason, Some("Weekend"));
     }
 
     #[test]

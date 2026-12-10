@@ -195,7 +195,12 @@ pub fn from_plan(p: &crate::plan::Plan) -> Option<Alert> {
     }
     let (entry, stop, target) = (p.entry?, p.stop?, p.target?);
     let mut al = Alert::new("Chart breakout", &p.symbol, true, "BUY (confirmed daily breakout)".into(), entry, stop, target);
-    al.exit = format!("Exit on a daily close below {}", fmt_px(p.exit_below));
+    al.exit = format!(
+        "Swing, up to {} trading days: out at the stop or target, on a daily close below {}, or after {} days. Use a GTC order.",
+        crate::plan::SWING_MAX_DAYS,
+        fmt_px(p.exit_below),
+        crate::plan::SWING_MAX_DAYS
+    );
     al.confidence = p.score.clamp(0.0, 100.0) as u8;
     al.track_record = format!("signal score {:.0}/100", p.score);
     al.evidence.push(ev("Chart", p.headline.clone(), 1));
@@ -215,7 +220,11 @@ pub fn from_pool(e: &crate::pool::Entry) -> Option<Alert> {
     }
     let long = e.side.eq_ignore_ascii_case("long") || e.side.eq_ignore_ascii_case("buy");
     let mut al = Alert::new("Agent pool", &e.ticker, long, format!("{} {} shares", if long { "BUY" } else { "SHORT" }, e.shares), e.entry, e.stop, e.target);
-    al.exit = "Stop and target as bracket orders; re-check before the close.".into();
+    al.exit = format!(
+        "Swing, up to {} trading days (the agents grade ideas 10 daily bars later): stop and target as GTC bracket orders; out after {} days if neither hits.",
+        crate::plan::SWING_MAX_DAYS,
+        crate::plan::SWING_MAX_DAYS
+    );
     al.confidence = (e.confidence * if e.confidence <= 1.0 { 100.0 } else { 1.0 }).clamp(0.0, 100.0) as u8;
     let agree = e.votes.len();
     al.track_record = format!("{agree} agents voted");
