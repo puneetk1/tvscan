@@ -1,6 +1,6 @@
 [package]
 name = "tvscan"
-version = "0.8.2"
+version = "0.8.3"
 edition = "2021"
 description = "Fast TradingView chart reader + S&P 500 / NASDAQ-100 market scanner with Claude skills integration"
 license-file = "LICENSE"

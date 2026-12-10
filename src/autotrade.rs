@@ -376,6 +376,8 @@ pub struct Engine {
     waiting: HashSet<String>,
     /// TradingView technical rating and analyst mark per symbol, from the last quote pass.
     ratings: HashMap<String, (Option<f64>, Option<f64>)>,
+    /// Daily closes rebuilt from hourly bars per symbol ("Thu 12-10"), when the source had none.
+    filled: HashMap<String, String>,
 }
 
 impl Engine {
@@ -393,7 +395,20 @@ impl Engine {
         let fresh = self.cache.get(&key).map(|(t, _)| now - t < max_age && settled(*t)).unwrap_or(false);
         if !fresh {
             let b = match tf {
-                Tf::Daily => bars::fetch_range(http, sym, "1d", "2y").await?,
+                Tf::Daily => {
+                    let mut d = bars::fetch_range(http, sym, "1d", "2y").await?;
+                    // Days the source has no daily close for: rebuild them from hourly bars.
+                    if let Ok(h) = bars::fetch_range(http, sym, "60m", "1mo").await {
+                        let filled = algo::fill_daily_from_hourly(&mut d, &h, mk, now);
+                        if !filled.is_empty() {
+                            let days: Vec<String> = filled.iter().map(|x| x.format("%a %m-%d").to_string()).collect();
+                            self.filled.insert(sym.to_string(), days.join(", "));
+                        } else {
+                            self.filled.remove(sym);
+                        }
+                    }
+                    d
+                }
                 Tf::Hourly => bars::fetch_range(http, sym, "60m", "1mo").await?,
             };
             self.cache.insert(key.clone(), (now, b));
@@ -566,6 +581,11 @@ impl Engine {
                 let i = s.len() - 1;
                 let bar_t = s.bars[i].t;
                 row.detail = algo::explain(key, &s, i);
+                if info.tf == Tf::Daily {
+                    if let Some(d) = self.filled.get(sym) {
+                        row.detail.push_str(&format!(" · {d} close rebuilt from hourly bars (missing at the data source)"));
+                    }
+                }
                 let (legs, exit) = algo::plan(key, &s, i);
                 row.exit = exit;
                 row.side = match (legs.iter().any(|l| l.long), legs.iter().any(|l| !l.long)) {

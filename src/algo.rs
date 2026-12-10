@@ -224,6 +224,48 @@ fn session_hourly(b: &[Bar], mk: Market, now: i64) -> Vec<Bar> {
         .collect()
 }
 
+/// Rebuild daily bars the data source left out (Yahoo sometimes has no close for a day, mostly
+/// on ETFs) from that day's regular-session hourly bars: first open, highest high, lowest low,
+/// last close, summed volume. Only days whose hourly bars reach the final hour of the session
+/// are rebuilt, and only up to the latest finished session. Returns the dates filled.
+pub fn fill_daily_from_hourly(daily: &mut Vec<Bar>, hourly: &[Bar], mk: Market, now: i64) -> Vec<NaiveDate> {
+    let have: std::collections::HashSet<NaiveDate> = daily.iter().map(|b| mk.at(b.t).date_naive()).collect();
+    let (today, now_m) = local(mk, now);
+    let mut days: BTreeMap<NaiveDate, Vec<Bar>> = BTreeMap::new();
+    for b in hourly {
+        let (d, m) = local(mk, b.t);
+        if m >= mk.open_min() && m < mk.close_min() && !have.contains(&d) && (d < today || now_m >= mk.close_min()) {
+            days.entry(d).or_default().push(*b);
+        }
+    }
+    let first = daily.first().map(|b| mk.at(b.t).date_naive());
+    let mut filled = vec![];
+    for (d, mut bs) in days {
+        if first.map(|f| d < f).unwrap_or(false) {
+            continue;
+        }
+        bs.sort_by_key(|b| b.t);
+        let last_m = local(mk, bs[bs.len() - 1].t).1;
+        // The session must be covered to its last hour, or the "close" would be a mid-day price.
+        if last_m + 60 < mk.close_min() {
+            continue;
+        }
+        daily.push(Bar {
+            t: bs[0].t,
+            o: bs[0].o,
+            h: bs.iter().map(|b| b.h).fold(f64::MIN, f64::max),
+            l: bs.iter().map(|b| b.l).fold(f64::MAX, f64::min),
+            c: bs[bs.len() - 1].c,
+            v: bs.iter().map(|b| b.v).sum(),
+        });
+        filled.push(d);
+    }
+    if !filled.is_empty() {
+        daily.sort_by_key(|b| b.t);
+    }
+    filled
+}
+
 /// Drop today's daily bar while the market is still open (it is not a finished bar yet).
 fn complete_daily(b: &[Bar], mk: Market, now: i64) -> Vec<Bar> {
     let n = mk.at(now);
@@ -1171,6 +1213,33 @@ mod tests {
         assert!(r.trades >= 1, "{r:?}");
         assert!(r.total_ret_pct > 20.0, "{}", r.total_ret_pct);
         assert!(r.equity.len() > 10);
+    }
+
+    #[test]
+    fn daily_gap_filled_from_hourly() {
+        use chrono::TimeZone;
+        let mk = Market::Asx;
+        let at = |d: u32, h: u32| mk.tz().with_ymd_and_hms(2026, 12, d, h, 0, 0).unwrap().timestamp();
+        let bar = |t: i64, c: f64| Bar { t, o: c - 0.5, h: c + 1.0, l: c - 1.0, c, v: 100.0 };
+        // Daily: Mon 7, Tue 8, Wed 9, (Thu 10 missing), Fri 11 in progress.
+        let mut daily = vec![bar(at(7, 10), 113.3), bar(at(8, 10), 113.16), bar(at(9, 10), 112.64)];
+        // Hourly for Thu 10: 10:00 … 15:00; Fri 11: 10:00 only.
+        let mut hourly: Vec<Bar> = (10..=15).map(|h| bar(at(10, h), 112.0 + h as f64 * 0.1)).collect();
+        hourly.push(bar(at(11, 10), 111.0));
+        let now = at(11, 10) + 30 * 60;
+        let filled = fill_daily_from_hourly(&mut daily, &hourly, mk, now);
+        assert_eq!(filled.len(), 1, "only Thursday, not today's unfinished session");
+        assert_eq!(daily.len(), 4);
+        let th = daily[3];
+        assert!((th.c - 113.5).abs() < 1e-9, "close is the last hourly close");
+        assert!((th.o - (113.0 - 0.5)).abs() < 1e-9);
+        assert!((th.h - 114.5).abs() < 1e-9 && (th.l - 112.0).abs() < 1e-9);
+        assert_eq!(th.v, 600.0);
+        // A day cut short (no last hour) is not rebuilt; existing days are untouched.
+        let mut daily2 = vec![bar(at(9, 10), 112.64)];
+        let short: Vec<Bar> = (10..=13).map(|h| bar(at(10, h), 112.0)).collect();
+        assert!(fill_daily_from_hourly(&mut daily2, &short, mk, now).is_empty());
+        assert_eq!(daily2.len(), 1);
     }
 
     #[test]
