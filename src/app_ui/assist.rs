@@ -28,6 +28,7 @@ fn tab_name(t: Tab) -> &'static str {
         Tab::Dashboard => "Dashboard",
         Tab::Targets => "Today's Targets",
         Tab::Quant => "Quant Lab",
+        Tab::Flow => "Order flow",
         Tab::Movers => "Today's Movers",
         Tab::Ideas => "Stock Ideas",
         Tab::Analyze => "Analyze",
@@ -110,6 +111,10 @@ impl App {
                 "chart_open": g.chart.as_ref().map(|c| json!({"symbol": c.symbol, "price": c.price})),
             }),
             Tab::Targets => json!({ "targets": val(&g.targets, 40) }),
+            Tab::Flow => {
+                let r = self.flow_read();
+                json!({ "order_flow": r.as_ref().map(tvscan::orderflow::summary), "note": "Footprint is estimated from 1-minute / 1-hour bars (no bid/ask tape)." })
+            }
             Tab::Quant => json!({ "quant_report": val(&g.quant, 30), "open_stock": self.quant_open }),
             Tab::Movers => json!({ "movers": val(&g.movers, 30) }),
             Tab::Ideas => json!({ "list": self.ideas_list, "category": format!("{:?}", self.ideas_cat), "scan_rows": val(&g.scan, 30) }),
@@ -220,6 +225,7 @@ impl App {
                         .hint_text(match tab {
                             Tab::Algo => "e.g. Why hasn't it taken any trades today?",
                             Tab::Quant => "e.g. Which of these plans is strongest and why?",
+                            Tab::Flow => "e.g. Is this level being absorbed? Where would you put the stop?",
                             Tab::Trade => "e.g. How much am I risking on my open positions?",
                             Tab::Alerts => "e.g. Should I take this trade?",
                             _ => "Ask about this tab… (Enter to send, Shift+Enter for a new line)",

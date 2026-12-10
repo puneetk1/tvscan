@@ -61,6 +61,8 @@ mod algo_guide_ui;
 mod broker_connect_ui;
 #[path = "../app_ui/license_ui.rs"]
 mod license_ui;
+#[path = "../app_ui/flow.rs"]
+mod flow;
 
 // ───────────────────────────── theme ─────────────────────────────
 
@@ -560,6 +562,7 @@ enum Tab {
     Dashboard,
     Targets,
     Quant,
+    Flow,
     Movers,
     Ideas,
     Analyze,
@@ -611,6 +614,7 @@ struct App {
     nav_compact: Option<bool>,
     /// Licence page inputs and the owner's admin panel.
     lic: license_ui::LicUi,
+    flow: flow::FlowUi,
     /// How long the trade on the ticket is meant to be held (from the plan that filled it).
     ticket_hold: String,
     /// Quant Lab: stock whose details are open, and which view (plans / memory).
@@ -714,6 +718,7 @@ impl App {
             pending_open: None,
             nav_compact: None,
             lic: Default::default(),
+            flow: Default::default(),
             ticket_hold: String::new(),
             quant_open: None,
             quant_memory_view: false,
@@ -2260,6 +2265,7 @@ impl eframe::App for App {
                 Tab::Dashboard => self.ui_dashboard(ui, ctx),
                 Tab::Targets => self.ui_targets(ui, ctx),
                 Tab::Quant => self.ui_quant(ui, ctx),
+                Tab::Flow => self.ui_flow(ui, ctx),
                 Tab::Movers => self.ui_movers(ui, ctx),
                 Tab::Ideas => self.ui_ideas(ui, ctx),
                 Tab::Analyze => self.ui_analyze(ui, ctx),

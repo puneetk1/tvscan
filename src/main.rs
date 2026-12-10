@@ -207,6 +207,19 @@ enum Cmd {
         #[arg(long)]
         list: bool,
     },
+    /// Order flow: estimated footprint, volume profile, VWAP, big-trader zones and entry/exit advice
+    Flow {
+        symbol: String,
+        /// Daily footprint (interday) instead of minute candles (intraday)
+        #[arg(long)]
+        interday: bool,
+        /// Intraday footprint candle size in minutes
+        #[arg(long, default_value_t = 5)]
+        minutes: i64,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Trade plan per stock: ENTER, UPCOMING, WAIT, STAY AWAY or EXIT, with entry/stop/target
     Plan {
         /// Tickers (default: My stocks)
@@ -410,6 +423,17 @@ async fn run() -> Result<()> {
         Cmd::Pool { watch, all, json } => pool_cmd(&cfg, watch, all, json).await?,
         Cmd::Learn { retrain } => learn_cmd(&cfg, retrain).await?,
         Cmd::Stocks { action } => stocks_cmd(cfg, &source, action.unwrap_or(StocksCmd::List))?,
+        Cmd::Flow { symbol, interday, minutes, json } => {
+            let sc = Scanner::new()?;
+            let mode = if interday { tvscan::orderflow::Mode::Interday } else { tvscan::orderflow::Mode::Intraday };
+            let r = tvscan::orderflow::fetch(sc.http(), &symbol, mode, minutes).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&r)?);
+            } else {
+                print!("{}", tvscan::orderflow::summary(&r));
+                println!("Research only, not financial advice.");
+            }
+        }
         Cmd::Plan { symbols, json } => plan_cmd(&cfg, symbols, json).await?,
         Cmd::Quant { symbols, json, memory, market } => quant_cmd(&cfg, symbols, json, memory, market).await?,
         Cmd::Idea { symbol } => idea_cmd(&cfg, &symbol).await?,

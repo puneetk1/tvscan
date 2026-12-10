@@ -14,6 +14,7 @@ pub mod feeds;
 pub mod ibkr;
 pub mod indicators;
 pub mod license;
+pub mod orderflow;
 pub mod market;
 pub mod ml;
 pub mod moomoo;

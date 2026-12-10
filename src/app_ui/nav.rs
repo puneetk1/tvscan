@@ -54,6 +54,7 @@ pub(crate) const NAV: &[(&str, &[NavItem])] = &[
         &[
             NavItem { tab: Tab::Targets, icon: "🎯", name: "Today", hint: "Stocks in play today and the same-day BUY / SHORT setups" },
             NavItem { tab: Tab::Quant, icon: "⚡", name: "Quant Lab", hint: "Tested intraday strategies and today's plan for each of your stocks" },
+            NavItem { tab: Tab::Flow, icon: "👣", name: "Order flow", hint: "Footprint candles, volume profile and where big traders sit, with entry and exit prices" },
         ],
     ),
     (
@@ -112,6 +113,11 @@ pub(crate) fn page_info(t: Tab) -> (&'static str, &'static str, Horizon) {
             "Today: movers & mood",
             "Stocks likely to move today and why: the catalyst, the pre-market move, volume, and the mood of the news and analysts. Background for the day, not trade signals.",
             Horizon::None,
+        ),
+        Tab::Flow => (
+            "Order flow",
+            "Footprint candles, volume profile and VWAP show where big traders are buying and selling. Fixed order-flow rules turn that into an entry, a stop and two targets, intraday or interday.",
+            Horizon::Intraday,
         ),
         Tab::Quant => (
             "Quant Lab",

@@ -101,7 +101,7 @@ impl App {
         });
     }
 
-    fn card(ui: &mut egui::Ui, accent: Color32, add: impl FnOnce(&mut egui::Ui)) {
+    pub(crate) fn card(ui: &mut egui::Ui, accent: Color32, add: impl FnOnce(&mut egui::Ui)) {
         let fill = if ui.visuals().dark_mode { Color32::from_rgb(20, 29, 56) } else { Color32::WHITE };
         egui::Frame::new().fill(fill).stroke(egui::Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.bg_stroke.color)).corner_radius(10).inner_margin(16).show(ui, |ui| {
             ui.set_width(ui.available_width());
