@@ -824,7 +824,22 @@ tvscan watch -p movers --export movers-log.json      # JSON Lines, one refresh p
 
 ### Ask AI on every tab
 
-Press **Ask AI** at the top right to open a chat panel beside any tab. Each question carries a snapshot of the tab you are on (the scan, Quant Lab plans, positions and orders, alerts, the auto-trader's state and backtests, and so on) and a summary of your setup: My stocks, broker and mode, algo-trading settings, alerts, Quant Lab and AI settings. Ask things like "why hasn't the algo traded today?" or "which of these plans is strongest?". Follow-ups remember the last few answers. API keys, account numbers and TipRanks data are never sent. If no Claude key is saved, the panel says so and links to Settings.
+Press **Ask AI** at the top right to open a chat panel beside any tab. Each question carries what is on the tab you are on (the scan, Quant Lab plans, the Order flow chart with its candles, delta, VWAP, value area, big-trader zones, current plan and every long / short signal, positions and orders, alerts, the auto-trader's state and backtests, and so on), a summary of your setup (My stocks, broker and mode, algo-trading settings, alerts, Quant Lab and AI settings) and the trading playbook the app runs on: the order-flow rules, the algo strategies, the risk rules and the glossary.
+
+The AI answers as a trading coach. It quotes the numbers on your screen and never makes prices up, works through trend, VWAP, who is in control and which rule applies, and says when the honest answer is to wait. For a trade it gives LONG, SHORT or WAIT, the entry trigger, stop-loss, both targets, reward / risk, a position-size example, how to manage the trade and what would cancel it. It explains every piece of jargon in plain words, so someone who has never traded can follow. Follow-ups remember the last six answers. API keys, account numbers and TipRanks data are never sent. If no Claude key is saved, the panel says so and links to Settings.
+
+### Order flow: when to go long or short
+
+The **Order flow** page reads estimated footprint candles, the volume profile, VWAP and big-trader zones, and turns fixed order-flow rules into a trade plan, intraday (1–30 minute candles) or interday (daily candles).
+
+- **The plan box** at the top says LONG, SHORT or WAIT, with the entry, stop-loss, target 1, target 2 and reward / risk. Hover any box for what it means.
+- **How to take this trade, step by step**: type how many dollars you are willing to lose and it lists every step: wait for the trigger, the order to place and how many shares, where the stop-loss goes, selling half at target 1 and moving the stop to break-even, selling the rest at target 2, and when to get out early.
+- **On the chart**: a ▲ LONG or ▼ SHORT marker under or over each candle where a set-up appeared, outlined green if it reached a target, red if it was stopped out and grey if it never triggered, with dashed entry, stop and target lines for as long as the trade lasted. To the right of the last candle, the current plan is drawn as a box: green is the profit zone (entry to target 2), red is the loss zone (entry to the stop), with an arrow toward the target. Hover a marker for the set-up, its levels and what happened.
+- **Long and short signals on this chart**: a table of every set-up the rules gave on these candles and how it played out. Each one only used what was known at that candle.
+- **New to trading?** A glossary explains every term on the page: long, short, entry, stop-loss, targets, reward / risk, position size, delta, imbalances, POC, value area, VWAP, absorption, liquidity and more.
+- **✨ Explain with AI** opens Ask AI and has it walk through the chart and the plan in plain words.
+
+From the terminal: `tvscan flow NVDA` (add `--interday` for daily candles, `--json` for everything, signals included).
 
 ## Troubleshooting
 

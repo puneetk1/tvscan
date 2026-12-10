@@ -3,7 +3,23 @@
 
 use super::*;
 use license_ui::{BRAND_BLUE, BRAND_SKY};
-use tvscan::orderflow::{self, Mode, Read, Stance, ZoneKind};
+use tvscan::orderflow::{self, Mode, Outcome, Read, Signal, Stance, ZoneKind};
+
+/// Short meaning of a term, from the glossary (for hover tips).
+fn meaning(term: &str) -> &'static str {
+    orderflow::GLOSSARY.iter().find(|(k, _)| k.starts_with(term)).map(|(_, v)| *v).unwrap_or("")
+}
+
+fn outcome_color(o: Outcome) -> Color32 {
+    match o.won() {
+        Some(true) => GREEN,
+        Some(false) => RED,
+        None => match o {
+            Outcome::Open | Outcome::Waiting => AMBER,
+            _ => NEUTRAL,
+        },
+    }
+}
 
 type Slot = Arc<Mutex<Option<Result<Read, String>>>>;
 
@@ -20,6 +36,10 @@ pub(crate) struct FlowUi {
     show: usize,
     pos_long: bool,
     pos_entry: String,
+    /// A refresh asked for while one was loading (e.g. switching Intraday / Interday).
+    pending: bool,
+    /// Dollars the user is willing to lose on one trade (for the share count in the steps).
+    risk_usd: String,
 }
 
 impl Default for FlowUi {
@@ -33,9 +53,11 @@ impl Default for FlowUi {
             out: Default::default(),
             last_fetch: None,
             fetched_for: String::new(),
-            show: 10,
+            show: 16,
             pos_long: true,
             pos_entry: String::new(),
+            risk_usd: "100".into(),
+            pending: false,
         }
     }
 }
@@ -146,7 +168,14 @@ impl App {
         let key = format!("{}|{:?}|{}", self.flow.sym.trim().to_uppercase(), self.flow.mode, self.flow.minutes);
         let every = if self.flow.mode == Mode::Intraday { 30 } else { 600 };
         let stale = self.flow.last_fetch.map(|t| t.elapsed().as_secs() >= every).unwrap_or(true);
-        if !busy && (go || self.flow.last_fetch.is_none() || (self.flow.auto && stale && self.flow.fetched_for == key)) {
+        if go && busy {
+            self.flow.pending = true;
+        }
+        if busy && self.flow.pending {
+            ctx.request_repaint_after(Duration::from_millis(300));
+        }
+        if !busy && (go || self.flow.pending || self.flow.last_fetch.is_none() || (self.flow.auto && stale && self.flow.fetched_for == key)) {
+            self.flow.pending = false;
             self.flow_fetch(ctx);
         }
         if self.flow.auto {
@@ -178,14 +207,28 @@ impl App {
         };
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             self.flow_advice(ui, &r);
+            ui.add_space(6.0);
+            self.flow_steps(ui, &r);
             ui.add_space(8.0);
             self.flow_chart(ui, &r);
+            Self::flow_legend(ui);
+            ui.add_space(8.0);
+            Self::flow_signals(ui, &r);
             ui.add_space(8.0);
             ui.columns(2, |cols| {
                 Self::flow_zones(&mut cols[0], &r);
                 self.flow_manage(&mut cols[1], &r);
             });
             ui.add_space(6.0);
+            egui::CollapsingHeader::new(RichText::new("New to trading? What every word on this page means").strong()).id_salt("flow_glossary").show(ui, |ui| {
+                egui::Grid::new("flow_gloss").striped(true).num_columns(2).spacing([12.0, 5.0]).show(ui, |ui| {
+                    for (k, v) in orderflow::GLOSSARY {
+                        ui.label(RichText::new(*k).strong());
+                        ui.add(egui::Label::new(*v).wrap());
+                        ui.end_row();
+                    }
+                });
+            });
             egui::CollapsingHeader::new(RichText::new("The order-flow rules used").strong()).id_salt("flow_rules").show(ui, |ui| {
                 for (name, text) in orderflow::RULES {
                     ui.label(RichText::new(*name).strong());
@@ -220,14 +263,17 @@ impl App {
             if a.stance != Stance::Wait {
                 ui.horizontal_wrapped(|ui| {
                     for (k, v, c) in [("Entry", a.entry, BRAND_BLUE), ("Stop", a.stop, RED), ("Target 1", a.t1, GREEN), ("Target 2", a.t2, GREEN)] {
+                        let tip = meaning(if k == "Stop" { "Stop-loss" } else if k == "Entry" { "Entry" } else { "Target" });
                         egui::Frame::new().stroke(egui::Stroke::new(1.0_f32, c)).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 5)).show(ui, |ui| {
                             ui.vertical(|ui| {
                                 ui.label(RichText::new(k).small().weak());
                                 ui.label(RichText::new(px(v)).strong().size(16.0).color(c));
                             });
-                        });
+                        })
+                        .response
+                        .on_hover_text(tip);
                     }
-                    ui.label(RichText::new(format!("reward / risk {:.1}", a.rr)).strong());
+                    ui.label(RichText::new(format!("reward / risk {:.1}", a.rr)).strong()).on_hover_text(meaning("Reward"));
                 });
                 ui.label(RichText::new(&a.entry_how).strong());
                 for w in &a.why {
@@ -282,8 +328,16 @@ impl App {
                 (m.into_values().rev().collect(), snapk(b.poc))
             })
             .collect();
-        let hi = bars.iter().map(|b| b.h).fold(f64::MIN, f64::max);
-        let lo = bars.iter().map(|b| b.l).fold(f64::MAX, f64::min);
+        let a = &r.advice;
+        let plan = a.stance != Stance::Wait;
+        let mut hi = bars.iter().map(|b| b.h).fold(f64::MIN, f64::max);
+        let mut lo = bars.iter().map(|b| b.l).fold(f64::MAX, f64::min);
+        if plan {
+            for l in [a.entry, a.stop, a.t1, a.t2] {
+                hi = hi.max(l);
+                lo = lo.min(l);
+            }
+        }
         let (top, bot) = ((hi / row).floor() * row + row, (lo / row).floor() * row);
         let rows = (((top - bot) / row).round() as usize).max(1);
         let h = 560.0f32;
@@ -308,8 +362,9 @@ impl App {
             let zr = egui::Rect::from_min_max(egui::pos2(plot.left(), y1), egui::pos2(rect.max.x - axis_w - 4.0, y2));
             p.rect_filled(zr, 0.0, c.gamma_multiply(if z.kind.bias().is_some() { 0.10 } else { 0.06 }));
         }
-        // Candles.
-        let col_w = plot.width() / n as f32;
+        // Candles (one extra column on the right holds the trade plan).
+        let plan_w = if plan { (plot.width() * 0.18).clamp(170.0, 260.0) } else { 0.0 };
+        let col_w = (plot.width() - plan_w) / n as f32;
         let max_cell = grouped.iter().flat_map(|g| g.0.iter().map(|c| c.buy + c.sell)).fold(1.0, f64::max);
         let show_text = row_h >= 10.0 && col_w >= 70.0;
         for (i, b) in bars.iter().enumerate() {
@@ -364,6 +419,69 @@ impl App {
         if pts.len() >= 2 {
             p.add(egui::Shape::dashed_line(&pts, egui::Stroke::new(1.6_f32, BRAND_SKY), 6.0, 4.0));
         }
+        // Past signals: ▲ under the candle for a long, ▼ over it for a short, coloured by outcome,
+        // with thin entry / stop / target lines over the candles the trade lasted.
+        let first = r.bars.len() - n;
+        let mut marks: Vec<(egui::Rect, &Signal)> = vec![];
+        for sg in r.signals.iter().filter(|s| s.idx >= first) {
+            let i = sg.idx - first;
+            let b = &bars[i];
+            let cx = plot.left() + i as f32 * col_w + 5.0;
+            let oc = outcome_color(sg.outcome);
+            let side = if sg.long { GREEN } else { RED };
+            let (tip_y, dir) = if sg.long { (y_of(b.l) + 4.0, 1.0f32) } else { (y_of(b.h) - 4.0, -1.0f32) };
+            let tri = vec![egui::pos2(cx, tip_y), egui::pos2(cx - 9.0, tip_y + 14.0 * dir), egui::pos2(cx + 9.0, tip_y + 14.0 * dir)];
+            p.add(egui::Shape::convex_polygon(tri, side, egui::Stroke::new(2.0_f32, Color32::WHITE)));
+            let lbl = egui::Rect::from_center_size(egui::pos2(cx, tip_y + 25.0 * dir), egui::vec2(44.0, 15.0));
+            p.rect_filled(lbl, 4.0, side);
+            p.rect_stroke(lbl, 4.0, egui::Stroke::new(2.0_f32, oc), egui::StrokeKind::Outside);
+            p.text(lbl.center(), egui::Align2::CENTER_CENTER, if sg.long { "LONG" } else { "SHORT" }, egui::FontId::proportional(10.0), Color32::WHITE);
+            let end = sg.exit.or(if matches!(sg.outcome, Outcome::Open) { Some(r.bars.len() - 1) } else { None }).unwrap_or(sg.idx + 3).min(r.bars.len() - 1);
+            let x1 = plot.left() + (end.saturating_sub(first) as f32 + 1.0) * col_w;
+            let x0 = plot.left() + i as f32 * col_w;
+            for (lvl, c) in [(sg.entry, BRAND_BLUE), (sg.stop, RED), (sg.t1, GREEN), (sg.t2, GREEN)] {
+                if lvl <= top && lvl >= bot {
+                    p.add(egui::Shape::dashed_line(&[egui::pos2(x0, y_of(lvl)), egui::pos2(x1, y_of(lvl))], egui::Stroke::new(1.4_f32, c.gamma_multiply(0.8)), 5.0, 3.0));
+                }
+            }
+            marks.push((egui::Rect::from_center_size(egui::pos2(cx, tip_y + 16.0 * dir), egui::vec2(46.0, 36.0)), sg));
+        }
+        // The current trade plan, in the column right of the last candle: green box = profit zone
+        // (entry to target 2), red box = loss zone (entry to stop).
+        if plan {
+            let long = a.stance == Stance::Long;
+            let x0 = plot.left() + n as f32 * col_w + 4.0;
+            let x1 = plot.right();
+            let ye = y_of(a.entry);
+            let reward = egui::Rect::from_two_pos(egui::pos2(x0, ye), egui::pos2(x1, y_of(a.t2)));
+            let risk = egui::Rect::from_two_pos(egui::pos2(x0, ye), egui::pos2(x1, y_of(a.stop)));
+            p.rect_filled(reward, 2.0, GREEN.gamma_multiply(0.18));
+            p.rect_filled(risk, 2.0, RED.gamma_multiply(0.18));
+            let big = egui::FontId::proportional(11.0);
+            for (lvl, label, c) in [
+                (a.entry, if long { "BUY above" } else { "SELL below" }, BRAND_BLUE),
+                (a.stop, "STOP-LOSS", RED),
+                (a.t1, "TARGET 1 (sell half)", GREEN),
+                (a.t2, "TARGET 2 (sell rest)", GREEN),
+            ] {
+                let y = y_of(lvl);
+                p.line_segment([egui::pos2(x0, y), egui::pos2(x1, y)], egui::Stroke::new(2.0_f32, c));
+                let galley = p.layout_no_wrap(format!("{label} {}", px(lvl)), big.clone(), Color32::WHITE);
+                let r0 = egui::Rect::from_min_size(egui::pos2(x0 + 4.0, y - galley.size().y - 3.0), galley.size() + egui::vec2(8.0, 2.0));
+                p.rect_filled(r0, 3.0, c);
+                p.galley(r0.min + egui::vec2(4.0, 1.0), galley, Color32::WHITE);
+            }
+            // Arrow from the last close toward the target.
+            let xc = plot.left() + (n as f32 - 0.5) * col_w;
+            let from = egui::pos2(xc, y_of(r.last));
+            let to = egui::pos2(x0 + (x1 - x0) * 0.5, y_of(a.t1));
+            p.arrow(from, to - from, egui::Stroke::new(2.0_f32, if long { GREEN } else { RED }));
+            let head = if long { "▲ LONG PLAN" } else { "▼ SHORT PLAN" };
+            let box_top = y_of(a.stop.max(a.t2)) - 40.0;
+            let hy = box_top.max(plot.top() + 2.0);
+            p.text(egui::pos2((x0 + x1) / 2.0, hy), egui::Align2::CENTER_TOP, head, egui::FontId::proportional(13.0), if long { GREEN } else { RED });
+            p.text(egui::pos2((x0 + x1) / 2.0, hy + 16.0), egui::Align2::CENTER_TOP, format!("reward / risk {:.1}", a.rr), egui::FontId::proportional(11.0), text_col);
+        }
         // Volume profile.
         let px0 = plot.right() + 6.0;
         let mut lv: std::collections::BTreeMap<i64, f64> = Default::default();
@@ -400,8 +518,7 @@ impl App {
         tag(r.profile.val, "VAL", BRAND_BLUE);
         tag(r.vwap, "VWAP", Color32::from_rgb(2, 132, 199));
         tag(r.last, "", Color32::from_rgb(27, 42, 94));
-        let a = &r.advice;
-        if a.stance != Stance::Wait {
+        if plan {
             tag(a.entry, "IN", BRAND_BLUE);
             tag(a.stop, "SL", RED);
             tag(a.t1, "T1", GREEN);
@@ -409,11 +526,139 @@ impl App {
         }
         // Hover: zone under the mouse.
         if let Some(pos) = resp.hover_pos() {
+            if let Some((_, sg)) = marks.iter().find(|(m, _)| m.contains(pos)) {
+                let mk = tvscan::market::Market::of(&r.symbol);
+                resp.on_hover_text_at_pointer(format!(
+                    "{} set-up at {} · {}\n{}\nEntry {} · Stop {} · T1 {} · T2 {} · R:R {:.1}\nWhat happened: {}",
+                    if sg.long { "LONG" } else { "SHORT" },
+                    mk.at(sg.t).format(if r.mode == Mode::Intraday { "%H:%M" } else { "%d %b" }),
+                    sg.setup,
+                    sg.why,
+                    px(sg.entry),
+                    px(sg.stop),
+                    px(sg.t1),
+                    px(sg.t2),
+                    sg.rr,
+                    sg.outcome.label()
+                ));
+                return;
+            }
             let price = top - ((pos.y - plot.top()) / row_h) as f64 * row;
             let hits: Vec<String> = r.zones.iter().filter(|z| price >= z.lo - row && price <= z.hi + row).map(|z| format!("{}: {}", z.kind.label(), z.note)).collect();
             let txt = if hits.is_empty() { format!("{}", px(price)) } else { format!("{}\n{}", px(price), hits.join("\n")) };
             resp.on_hover_text_at_pointer(txt);
         }
+    }
+
+    /// Plain step-by-step instructions for the current advice, with a share count from the
+    /// dollars the user is willing to risk, and a button to have the AI explain it.
+    fn flow_steps(&mut self, ui: &mut egui::Ui, r: &Read) {
+        let a = &r.advice;
+        let col = match a.stance {
+            Stance::Long => GREEN,
+            Stance::Short => RED,
+            Stance::Wait => NEUTRAL,
+        };
+        Self::card(ui, col, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(if a.stance == Stance::Wait { "What to do now" } else { "How to take this trade, step by step" }).strong().size(15.0));
+                if a.stance != Stance::Wait {
+                    ui.separator();
+                    ui.label("I'm willing to lose $");
+                    ui.add(egui::TextEdit::singleline(&mut self.flow.risk_usd).desired_width(60.0)).on_hover_text(meaning("Position size"));
+                    ui.label(RichText::new("on this trade").weak());
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("✨ Explain with AI").on_hover_text("Opens Ask AI and has it walk through this chart and plan in plain words").clicked() {
+                        self.assist.open = true;
+                        self.assist.queued = Some(match a.stance {
+                            Stance::Wait => format!(
+                                "Explain the order flow for {} in plain words for a beginner: what the chart, delta, VWAP, value area and big-trader zones show right now, why there is no trade, and exactly which price action would make it a long or a short (with entry, stop and targets).",
+                                r.symbol
+                            ),
+                            _ => format!(
+                                "Explain this {} {} set-up on {} step by step for a beginner: why the order flow says {}, what each level (entry {}, stop {}, target 1 {}, target 2 {}) means and why it is there, how big a position to take if I risk ${}, what would cancel the trade, and how today's earlier signals on this chart played out.",
+                                if a.stance == Stance::Long { "LONG" } else { "SHORT" },
+                                a.setup,
+                                r.symbol,
+                                if a.stance == Stance::Long { "long" } else { "short" },
+                                px(a.entry),
+                                px(a.stop),
+                                px(a.t1),
+                                px(a.t2),
+                                self.flow.risk_usd.trim()
+                            ),
+                        });
+                    }
+                });
+            });
+            ui.add_space(3.0);
+            let risk = self.flow.risk_usd.trim().trim_start_matches('$').parse::<f64>().unwrap_or(100.0).max(0.0);
+            for (i, st) in orderflow::steps(r, risk).iter().enumerate() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("{}.", i + 1)).strong().color(col));
+                    ui.add(egui::Label::new(st).wrap());
+                });
+            }
+        });
+    }
+
+    fn flow_legend(ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            let item = |ui: &mut egui::Ui, sym: &str, c: Color32, text: &str| {
+                ui.label(RichText::new(sym).color(c).strong());
+                ui.label(RichText::new(text).small().weak());
+                ui.add_space(8.0);
+            };
+            item(ui, "▲", GREEN, "long set-up (buy)");
+            item(ui, "▼", RED, "short set-up (sell)");
+            item(ui, "●", GREEN, "reached a target");
+            item(ui, "●", RED, "stopped out");
+            item(ui, "●", NEUTRAL, "never triggered");
+            item(ui, "▭", GREEN, "trade plan: green = profit zone");
+            item(ui, "▭", RED, "red = loss zone (to the stop)");
+            item(ui, "┄", BRAND_SKY, "VWAP");
+        });
+        ui.label(RichText::new("Hover any marker or band on the chart for an explanation.").small().weak());
+    }
+
+    /// Every set-up the rules gave on these candles and how it played out.
+    fn flow_signals(ui: &mut egui::Ui, r: &Read) {
+        ui.label(RichText::new("Long and short signals on this chart").strong().size(15.0));
+        if r.signals.is_empty() {
+            ui.label(RichText::new("No set-up met the rules on these candles (reward / risk of 1.5 or better). Standing aside was the right call.").weak());
+            return;
+        }
+        let won = r.signals.iter().filter(|x| x.outcome.won() == Some(true)).count();
+        let lost = r.signals.iter().filter(|x| x.outcome.won() == Some(false)).count();
+        ui.label(
+            RichText::new(format!(
+                "{} set-ups: {won} reached a target, {lost} hit the stop, {} never triggered or are still running. Each one only used what was known at that candle, so this is how following the rules would have gone.",
+                r.signals.len(),
+                r.signals.len() - won - lost
+            ))
+            .weak()
+            .small(),
+        );
+        let mk = tvscan::market::Market::of(&r.symbol);
+        egui::Grid::new("flow_sigs").striped(true).num_columns(8).spacing([10.0, 4.0]).show(ui, |ui| {
+            for h in ["When", "Side", "Set-up", "Entry", "Stop", "Target 1", "Target 2", "What happened"] {
+                ui.label(RichText::new(h).small().weak());
+            }
+            ui.end_row();
+            for x in r.signals.iter().rev() {
+                let t = mk.at(x.t);
+                ui.label(if r.mode == Mode::Intraday { t.format("%H:%M").to_string() } else { t.format("%d %b").to_string() });
+                ui.label(RichText::new(if x.long { "▲ LONG" } else { "▼ SHORT" }).strong().color(if x.long { GREEN } else { RED }));
+                ui.label(&x.setup).on_hover_text(&x.why);
+                ui.label(RichText::new(px(x.entry)).monospace());
+                ui.label(RichText::new(px(x.stop)).monospace().color(RED));
+                ui.label(RichText::new(px(x.t1)).monospace().color(GREEN));
+                ui.label(RichText::new(px(x.t2)).monospace().color(GREEN));
+                ui.label(RichText::new(x.outcome.label()).color(outcome_color(x.outcome)));
+                ui.end_row();
+            }
+        });
     }
 
     fn flow_zones(ui: &mut egui::Ui, r: &Read) {

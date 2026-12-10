@@ -167,8 +167,159 @@ pub struct Read {
     pub last: f64,
     pub zones: Vec<Zone>,
     pub advice: Advice,
+    /// Every long / short set-up the rules gave on the candles shown, and how each one played out.
+    pub signals: Vec<Signal>,
     pub notes: Vec<String>,
     pub fetched: i64,
+}
+
+/// How a past signal played out on the candles after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum Outcome {
+    /// Still inside its 3-candle trigger window.
+    Waiting,
+    /// Price never traded through the entry within 3 candles, or hit the stop first: no trade.
+    NotTriggered,
+    /// Entered and still running at the last candle.
+    Open,
+    /// Entered and hit the stop-loss before target 1.
+    Stopped,
+    /// Hit target 1 (half off), then the rest left at break-even.
+    Target1,
+    /// Hit target 2: the full plan worked.
+    Target2,
+}
+
+impl Outcome {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Outcome::Waiting => "waiting for entry",
+            Outcome::NotTriggered => "never triggered",
+            Outcome::Open => "in the trade",
+            Outcome::Stopped => "stopped out",
+            Outcome::Target1 => "hit target 1",
+            Outcome::Target2 => "hit target 2",
+        }
+    }
+    /// Some(true) = made money, Some(false) = lost, None = no result yet / no trade.
+    pub fn won(&self) -> Option<bool> {
+        match self {
+            Outcome::Target1 | Outcome::Target2 => Some(true),
+            Outcome::Stopped => Some(false),
+            _ => None,
+        }
+    }
+}
+
+/// A long or short set-up on one footprint candle (index into `Read::bars`).
+#[derive(Debug, Clone, Serialize)]
+pub struct Signal {
+    pub idx: usize,
+    pub t: i64,
+    pub long: bool,
+    pub setup: String,
+    pub entry: f64,
+    pub stop: f64,
+    pub t1: f64,
+    pub t2: f64,
+    pub rr: f64,
+    pub score: f64,
+    pub why: String,
+    pub outcome: Outcome,
+    /// Candle where the entry filled, and where the trade ended.
+    pub filled: Option<usize>,
+    pub exit: Option<usize>,
+}
+
+/// Plain-English meanings of every term on the Order flow page, for someone new to trading.
+pub const GLOSSARY: &[(&str, &str)] = &[
+    ("Long", "Buying a stock because you expect the price to go UP. You make money if it rises above your entry price."),
+    ("Short", "Selling a stock you have borrowed because you expect the price to go DOWN; you buy it back later, cheaper. You make money if it falls below your entry. Your broker must allow short selling."),
+    ("Entry (buy stop / sell stop)", "The price at which you get into the trade. A buy stop only fills if the price rises up to it, and a sell stop only if it falls to it, so you only enter once the market confirms the idea."),
+    ("Stop-loss (SL)", "The price where you admit the idea is wrong and get out, to keep the loss small. Place it with your entry and never move it further away."),
+    ("Target 1 / Target 2 (T1, T2)", "Prices where you take profit. The usual plan: sell half at T1 and move the stop to your entry (break-even), then sell the rest at T2."),
+    ("Risk per share", "The distance from entry to stop-loss: what you lose on each share if the stop is hit."),
+    ("Reward / risk (R:R)", "How far the target is compared with the stop. 2.0 means you aim to make $2 for every $1 you risk. tvscan only suggests trades of 1.5 or better."),
+    ("Position size", "How many shares to buy: the dollars you are willing to lose on this trade divided by the risk per share. This keeps every loss the same size."),
+    ("Break-even", "Moving your stop to your entry price, so the rest of the trade can no longer lose money."),
+    ("Trailing stop", "Moving the stop up behind the price as it rises (down, for a short), to lock in profit."),
+    ("Candle", "One bar of the chart for a time period (e.g. 5 minutes): where price opened, the highest and lowest it went, and where it closed. Green = closed up, red = closed down."),
+    ("Footprint candle", "A candle split into prices, showing how many shares were sold (left number) and bought (right number) at each price inside it."),
+    ("Delta (Δ)", "Shares bought minus shares sold in a candle. Positive = buyers were more aggressive, negative = sellers were."),
+    ("Cumulative delta (cum)", "Delta added up since the session started. Rising = buyers in control over the day, falling = sellers."),
+    ("Imbalance", "A price where one side traded at least 3 times more than the other. Green = buyers overwhelmed sellers, red = the opposite."),
+    ("Stacked imbalances", "Three or more imbalances in a row: a large trader pushing hard in one direction."),
+    ("Volume profile", "The bars on the right of the chart: how many shares traded at each price. Long bars are prices the market agreed on."),
+    ("Point of control (POC)", "The single price with the most volume. Price is often pulled back to it, and it acts as support or resistance."),
+    ("Value area (VAH / VAL)", "The price range where 70% of the volume traded. VAH is its top, VAL its bottom. Outside it, price is either breaking out or about to snap back in."),
+    ("VWAP", "Volume-weighted average price: the average price everyone paid today. Big funds measure themselves against it, so above VWAP buyers are winning, below it sellers are."),
+    ("Absorption", "Heavy selling (or buying) hits a price but the price does not move: a big player is quietly taking the other side. Price often reverses from there."),
+    ("Liquidity / stops", "Prices just above recent highs or below recent lows where many traders park their stop-losses. Big traders often push price there to fill their orders, then reverse it (a 'sweep')."),
+    ("Demand / supply block", "The last candle before a strong move up (demand) or down (supply). Big traders often defend that price when it comes back."),
+    ("Score", "0–100: how many order-flow rules and conditions line up behind the set-up. Higher is stronger, but nothing is certain."),
+    ("Signal marker ▲ / ▼", "On the chart: ▲ under a candle = a LONG set-up appeared there, ▼ above a candle = a SHORT set-up. Its colour shows what happened next: green = reached a target, red = stopped out, grey = never triggered or still open."),
+];
+
+/// Step-by-step instructions for the current advice, for someone placing their first trade.
+/// `risk_usd`: the most the user wants to lose on this trade.
+pub fn steps(r: &Read, risk_usd: f64) -> Vec<String> {
+    let a = &r.advice;
+    if a.stance == Stance::Wait {
+        return vec![
+            "No trade right now. Do nothing: waiting is a position too.".into(),
+            "Keep this page open (Auto-refresh on). When the box above turns LONG or SHORT, the steps to take it appear here.".into(),
+        ];
+    }
+    let long = a.stance == Stance::Long;
+    let risk = (a.entry - a.stop).abs();
+    let shares = if risk > 0.0 { (risk_usd / risk).floor() } else { 0.0 };
+    let (buy, sell) = if long { ("BUY", "SELL") } else { ("SELL SHORT", "BUY TO COVER") };
+    let mut v = vec![
+        format!("Direction: {}. {}", if long { "LONG" } else { "SHORT" }, if long { "You expect the price to rise." } else { "You expect the price to fall (needs a broker that allows short selling)." }),
+        format!(
+            "Wait for the trigger: only enter if the price {} {}. Right now it is {}. If it has not happened within 3 candles, cancel: the set-up has expired.",
+            if long { "rises to" } else { "falls to" },
+            fmt(a.entry),
+            fmt(r.last)
+        ),
+        format!(
+            "Order: {buy} {} shares with a {} order at {} (risk {} per share × {} shares ≈ ${:.0}, the amount you chose to risk).",
+            shares,
+            if long { "buy-stop" } else { "sell-stop" },
+            fmt(a.entry),
+            fmt(risk),
+            shares,
+            shares * risk
+        ),
+        format!("At the same time, place the stop-loss: {sell} all {} shares if price {} {}. This caps the loss at about ${:.0}.", shares, if long { "falls to" } else { "rises to" }, fmt(a.stop), shares * risk),
+        format!(
+            "Take profit: {sell} half ({} shares) at Target 1 {} (≈ +${:.0}), then move the stop to your entry {} so the rest cannot lose.",
+            (shares / 2.0).floor(),
+            fmt(a.t1),
+            (shares / 2.0).floor() * (a.t1 - a.entry).abs(),
+            fmt(a.entry)
+        ),
+        format!(
+            "{sell} the rest at Target 2 {} (≈ +${:.0} on those shares). Reward / risk {:.1}: you aim to make {:.1}× what you risk.",
+            fmt(a.t2),
+            (shares - (shares / 2.0).floor()) * (a.t2 - a.entry).abs(),
+            a.rr,
+            a.rr
+        ),
+    ];
+    if r.mode == Mode::Intraday {
+        v.push("Close everything 10 minutes before the market closes, whatever happens: this is a day trade.".into());
+    }
+    v.push(format!(
+        "Get out early if two candles in a row show strong {} delta, or price closes back {} VWAP {}.",
+        if long { "negative (selling)" } else { "positive (buying)" },
+        if long { "below" } else { "above" },
+        fmt(r.vwap)
+    ));
+    if shares < 1.0 {
+        v.insert(0, format!("Your risk amount (${risk_usd:.0}) is smaller than the risk on one share ({}): raise it or skip this trade.", fmt(risk)));
+    }
+    v
 }
 
 /// The rules the advice follows, in plain words (shown in the app).
@@ -394,6 +545,7 @@ pub fn analyse(symbol: &str, src: &[Bar], mode: Mode, group_min: i64, now: i64) 
     let (mut pv, mut vv, mut pv2) = (0.0, 0.0, 0.0);
     let mut cum = 0.0;
     let mut bi = 0usize;
+    let mut sds: Vec<f64> = vec![];
     for (gi, g) in groups.iter().enumerate() {
         for b in g {
             let tp = (b.h + b.l + b.c) / 3.0;
@@ -404,6 +556,8 @@ pub fn analyse(symbol: &str, src: &[Bar], mode: Mode, group_min: i64, now: i64) 
         cum += bars[gi].delta;
         bars[gi].cum_delta = cum;
         bars[gi].vwap = if vv > 0.0 { pv / vv } else { bars[gi].c };
+        let w = bars[gi].vwap;
+        sds.push(if vv > 0.0 { (pv2 / vv - w * w).max(0.0).sqrt() } else { 0.0 });
         bi = gi;
     }
     let vwap = bars[bi].vwap;
@@ -506,7 +660,8 @@ pub fn analyse(symbol: &str, src: &[Bar], mode: Mode, group_min: i64, now: i64) 
         notes.push("ASX data from Yahoo is delayed about 20 minutes.".into());
     }
     let advice = advise(mode, mk, &bars, &profile, prior.as_ref(), vwap, vwap_sd, &zones, &prev, now, row);
-    Some(Read { symbol: symbol.to_string(), mode, bars, profile, prior, vwap, vwap_sd, last, zones, advice, notes, fetched: now })
+    let signals = history(mode, mk, &groups, &bars, &sds, prior.as_ref(), &zones, &prev, row, now);
+    Some(Read { symbol: symbol.to_string(), mode, bars, profile, prior, vwap, vwap_sd, last, zones, advice, signals, notes, fetched: now })
 }
 
 /// Fetch bars and read the order flow. Intraday: 1-minute bars (last 5 sessions, so the prior
@@ -566,6 +721,24 @@ pub fn summary(r: &Read) -> String {
             for e in &a.exit {
                 s += &format!("  exit: {e}\n");
             }
+        }
+    }
+    if !r.signals.is_empty() {
+        let won = r.signals.iter().filter(|x| x.outcome.won() == Some(true)).count();
+        let lost = r.signals.iter().filter(|x| x.outcome.won() == Some(false)).count();
+        s += &format!("Signals on these candles: {} ({won} reached a target, {lost} stopped out):\n", r.signals.len());
+        for x in &r.signals {
+            s += &format!(
+                "  {} {} ({}) entry {} stop {} T1 {} T2 {} -> {}\n",
+                Market::of(&r.symbol).at(x.t).format(if r.mode == Mode::Intraday { "%H:%M" } else { "%d %b" }),
+                if x.long { "LONG" } else { "SHORT" },
+                x.setup,
+                fmt(x.entry),
+                fmt(x.stop),
+                fmt(x.t1),
+                fmt(x.t2),
+                x.outcome.label()
+            );
         }
     }
     s += "Big-trader zones (nearest first):\n";
@@ -788,6 +961,103 @@ fn advise(mode: Mode, mk: Market, bars: &[FootBar], p: &Profile, prior: Option<&
     }
 }
 
+/// Replays the rules candle by candle (each one only sees what was known at that time) and
+/// records every long / short set-up and how it played out. One trade at a time.
+#[allow(clippy::too_many_arguments)]
+fn history(mode: Mode, mk: Market, groups: &[Vec<Bar>], bars: &[FootBar], sds: &[f64], prior: Option<&Profile>, zones: &[Zone], prev: &[Bar], row: f64, now: i64) -> Vec<Signal> {
+    let step = if mode == Mode::Intraday { 60 } else { 3600 };
+    let mut out: Vec<Signal> = vec![];
+    let mut src: Vec<Bar> = vec![];
+    for k in 0..bars.len().min(groups.len()) {
+        src.extend_from_slice(&groups[k]);
+        if k < 3 {
+            continue;
+        }
+        if let Some(s) = out.last() {
+            let busy_until = match s.outcome {
+                Outcome::Open | Outcome::Waiting => usize::MAX,
+                Outcome::NotTriggered => s.idx + 3,
+                _ => s.exit.unwrap_or(s.idx),
+            };
+            if k <= busy_until {
+                continue;
+            }
+        }
+        let tk = groups[k].last().map(|b| b.t + step).unwrap_or(now);
+        let p = profile_of(&src, row);
+        let zk: Vec<Zone> = zones
+            .iter()
+            .filter(|z| {
+                let session = matches!(z.kind, ZoneKind::Poc | ZoneKind::ValueHigh | ZoneKind::ValueLow | ZoneKind::Vwap);
+                let from_before = z.t == now && matches!(z.kind, ZoneKind::PriorPoc | ZoneKind::PriorValueHigh | ZoneKind::PriorValueLow | ZoneKind::StopsAbove | ZoneKind::StopsBelow);
+                from_before || (!session && z.t < tk && z.t != now)
+            })
+            .cloned()
+            .collect();
+        let a = advise(mode, mk, &bars[..=k], &p, prior, bars[k].vwap, sds.get(k).copied().unwrap_or(0.0), &zk, prev, tk, row);
+        if a.stance == Stance::Wait {
+            continue;
+        }
+        let long = a.stance == Stance::Long;
+        let (outcome, filled, exit) = play_out(bars, k, long, a.entry, a.stop, a.t1, a.t2);
+        out.push(Signal {
+            idx: k,
+            t: bars[k].t,
+            long,
+            setup: a.setup.clone(),
+            entry: a.entry,
+            stop: a.stop,
+            t1: a.t1,
+            t2: a.t2,
+            rr: a.rr,
+            score: a.score,
+            why: a.why.first().cloned().unwrap_or_default(),
+            outcome,
+            filled,
+            exit,
+        });
+    }
+    out
+}
+
+/// What happened after a set-up on candle `k`: entry must trade within 3 candles; after target 1
+/// the stop moves to break-even. A candle that touches both the stop and a target counts as a stop.
+fn play_out(bars: &[FootBar], k: usize, long: bool, entry: f64, stop: f64, t1: f64, t2: f64) -> (Outcome, Option<usize>, Option<usize>) {
+    let mut filled: Option<usize> = None;
+    let mut got_t1 = false;
+    for (j, b) in bars.iter().enumerate().skip(k + 1) {
+        if filled.is_none() {
+            if j > k + 3 {
+                return (Outcome::NotTriggered, None, None);
+            }
+            // Price ran through the stop before the entry ever filled: the set-up is cancelled.
+            if (long && b.l <= stop) || (!long && b.h >= stop) {
+                return (Outcome::NotTriggered, None, None);
+            }
+            if (long && b.h >= entry) || (!long && b.l <= entry) {
+                filled = Some(j);
+            } else {
+                continue;
+            }
+        }
+        let sl = if got_t1 { entry } else { stop };
+        if (long && b.l <= sl) || (!long && b.h >= sl) {
+            return (if got_t1 { Outcome::Target1 } else { Outcome::Stopped }, filled, Some(j));
+        }
+        if (long && b.h >= t2) || (!long && b.l <= t2) {
+            return (Outcome::Target2, filled, Some(j));
+        }
+        if (long && b.h >= t1) || (!long && b.l <= t1) {
+            got_t1 = true;
+        }
+    }
+    match filled {
+        None if bars.len() - 1 > k + 3 => (Outcome::NotTriggered, None, None),
+        None => (Outcome::Waiting, None, None),
+        Some(f) => (Outcome::Open, Some(f), None),
+    }
+}
+
 fn exit_rules(mode: Mode, long: bool, entry: f64, stop: f64, t1: f64, t2: f64, vwap: f64) -> Vec<String> {
     let side = if long { "below" } else { "above" };
     let mut v = vec![
@@ -872,6 +1142,30 @@ mod tests {
             Stance::Wait => assert!(!r.advice.watch.is_empty()),
             _ => assert!(r.advice.rr >= 1.5),
         }
+        for x in &r.signals {
+            assert!(x.idx < r.bars.len() && x.rr >= 1.5);
+            assert!(if x.long { x.stop < x.entry && x.t1 > x.entry } else { x.stop > x.entry && x.t1 < x.entry });
+        }
+        assert!(!steps(&r, 100.0).is_empty());
+    }
+
+    #[test]
+    fn play_out_rules() {
+        let fb = |h: f64, l: f64| FootBar { t: 0, o: l, h, l, c: h, v: 1.0, buy: 0.0, sell: 0.0, delta: 0.0, cum_delta: 0.0, poc: l, cells: vec![], vwap: l };
+        // Long: entry 101, stop 99, T1 103, T2 105.
+        let bars = vec![fb(100.5, 100.0), fb(101.5, 100.5), fb(103.5, 101.0), fb(105.5, 103.0)];
+        assert_eq!(play_out(&bars, 0, true, 101.0, 99.0, 103.0, 105.0), (Outcome::Target2, Some(1), Some(3)));
+        let bars = vec![fb(100.5, 100.0), fb(101.5, 100.5), fb(100.0, 98.5)];
+        assert_eq!(play_out(&bars, 0, true, 101.0, 99.0, 103.0, 105.0).0, Outcome::Stopped);
+        // T1 then back to entry: break-even exit counts as target 1.
+        let bars = vec![fb(100.5, 100.0), fb(103.5, 100.5), fb(102.0, 100.5)];
+        assert_eq!(play_out(&bars, 0, true, 101.0, 99.0, 103.0, 105.0).0, Outcome::Target1);
+        // Short that never trades through the entry.
+        let bars = vec![fb(100.5, 100.0), fb(101.0, 100.2), fb(101.0, 100.2), fb(101.0, 100.2), fb(101.0, 100.2)];
+        assert_eq!(play_out(&bars, 0, false, 99.5, 101.5, 98.0, 97.0).0, Outcome::NotTriggered);
+        // Short whose stop is run before the entry fills: cancelled, not a loss.
+        let bars = vec![fb(100.5, 100.0), fb(102.0, 100.2), fb(100.0, 99.0)];
+        assert_eq!(play_out(&bars, 0, false, 99.5, 101.5, 98.0, 97.0).0, Outcome::NotTriggered);
     }
 
     #[test]

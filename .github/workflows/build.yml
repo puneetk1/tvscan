@@ -12,6 +12,11 @@ on:
 permissions:
   contents: read
 
+# Where the app's "Email request to Rekognition" button sends licence requests. Set it under
+# the repository's Settings > Secrets and variables > Actions > Variables. Empty = no button.
+env:
+  REKOGNITION_LICENSE_EMAIL: ${{ vars.REKOGNITION_LICENSE_EMAIL }}
+
 jobs:
   windows:
     runs-on: windows-latest

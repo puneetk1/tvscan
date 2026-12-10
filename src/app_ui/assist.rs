@@ -112,8 +112,13 @@ impl App {
             }),
             Tab::Targets => json!({ "targets": val(&g.targets, 40) }),
             Tab::Flow => {
+                drop(g);
                 let r = self.flow_read();
-                json!({ "order_flow": r.as_ref().map(tvscan::orderflow::summary), "note": "Footprint is estimated from 1-minute / 1-hour bars (no bid/ask tape)." })
+                json!({
+                    "order_flow_summary": r.as_ref().map(tvscan::orderflow::summary),
+                    "order_flow": r.as_ref().map(flow_json),
+                    "note": "Footprint is estimated from 1-minute / 1-hour bars (no bid/ask tape). On the chart: ▲ = long set-up, ▼ = short set-up, green/red box right of the last candle = current plan's profit/loss zone.",
+                })
             }
             Tab::Quant => json!({ "quant_report": val(&g.quant, 30), "open_stock": self.quant_open }),
             Tab::Movers => json!({ "movers": val(&g.movers, 30) }),
@@ -283,7 +288,7 @@ impl App {
                 return;
             }
             self.assist.input.clear();
-            let context = json!({ "tab": tab_name(tab), "on_screen": self.tab_context(tab), "setup": self.setup_context() });
+            let context = json!({ "tab": tab_name(tab), "on_screen": self.tab_context(tab), "setup": self.setup_context(), "playbook": playbook() });
             let turns = self.assist.turns.clone();
             let history: Vec<(String, String)> = turns
                 .lock()
@@ -306,6 +311,59 @@ impl App {
             });
         }
     }
+}
+
+/// The Order flow page as the AI needs it: the plan, the step-by-step instructions, the last
+/// candles with their delta, the volume profile, zones and every signal with its outcome.
+fn flow_json(r: &tvscan::orderflow::Read) -> Value {
+    use tvscan::orderflow::{self, Mode};
+    let mk = tvscan::market::Market::of(&r.symbol);
+    let when = |t: i64| mk.at(t).format(if r.mode == Mode::Intraday { "%H:%M" } else { "%Y-%m-%d" }).to_string();
+    let a = &r.advice;
+    json!({
+        "symbol": r.symbol,
+        "mode": format!("{:?}", r.mode),
+        "last_price": r.last,
+        "vwap": r.vwap, "vwap_1sd": r.vwap_sd,
+        "value_area": { "poc": r.profile.poc, "vah": r.profile.vah, "val": r.profile.val },
+        "prior_value_area": r.prior.as_ref().map(|p| json!({ "poc": p.poc, "vah": p.vah, "val": p.val })),
+        "current_plan": {
+            "stance": format!("{:?}", a.stance), "setup": a.setup, "entry_how": a.entry_how,
+            "entry": a.entry, "stop": a.stop, "target1": a.t1, "target2": a.t2, "reward_risk": a.rr, "score": a.score,
+            "why": a.why, "exit_rules": a.exit, "what_would_make_it_a_trade": a.watch,
+            "beginner_steps_for_100_usd_risk": orderflow::steps(r, 100.0),
+        },
+        "candles_oldest_first": r.bars.iter().rev().take(24).rev().map(|b| {
+            let (sb, ss, _, _) = orderflow::stacked(b);
+            json!({ "time": when(b.t), "o": b.o, "h": b.h, "l": b.l, "c": b.c, "volume": b.v, "delta": b.delta.round(),
+                    "cum_delta": b.cum_delta.round(), "vwap": b.vwap, "poc": b.poc, "stacked_buy_imbalances": sb, "stacked_sell_imbalances": ss })
+        }).collect::<Vec<_>>(),
+        "big_trader_zones": r.zones.iter().take(12).map(|z| json!({ "kind": z.kind.label(), "low": z.lo, "high": z.hi, "strength": z.strength.round(), "note": z.note })).collect::<Vec<_>>(),
+        "signals_on_chart": r.signals.iter().map(|x| json!({
+            "time": when(x.t), "side": if x.long { "LONG" } else { "SHORT" }, "setup": x.setup, "entry": x.entry, "stop": x.stop,
+            "target1": x.t1, "target2": x.t2, "reward_risk": x.rr, "score": x.score, "why": x.why, "outcome": x.outcome.label(),
+        })).collect::<Vec<_>>(),
+        "notes": r.notes,
+    })
+}
+
+/// Trading rules and strategies the app uses, sent with every question so the AI reasons with
+/// the same playbook the screens are built on.
+fn playbook() -> Value {
+    json!({
+        "order_flow_rules": tvscan::orderflow::RULES.iter().map(|(k, v)| json!({"rule": k, "how": v})).collect::<Vec<_>>(),
+        "algo_strategies": tvscan::algo::STRATEGIES.iter().map(|s| json!({"name": s.name, "what": s.what, "rules": s.rules, "best_in": s.best_in})).collect::<Vec<_>>(),
+        "risk_rules": [
+            "Decide the stop-loss before entering; never move it further away.",
+            "Risk a fixed small amount per trade (commonly 0.5–1% of the account); shares = dollars at risk / (entry − stop).",
+            "Only take trades with reward / risk of 1.5 or better.",
+            "Take half off at target 1 and move the stop to break-even; close the rest at target 2 or trail it.",
+            "Day trades: no new entries in the first 5 or last 15 minutes; be flat 10 minutes before the close.",
+            "Longs are stronger above VWAP and with positive delta; shorts below VWAP with negative delta.",
+            "No trade is a valid decision when the rules do not line up.",
+        ],
+        "glossary_terms": tvscan::orderflow::GLOSSARY.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+    })
 }
 
 fn tvscan_agent_market(app: &App) -> &'static str {
