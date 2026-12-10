@@ -192,6 +192,9 @@ pub struct BoardRow {
     /// How it gets out.
     #[serde(default)]
     pub exit: String,
+    /// Set when your capital, most positions or risk limit can't buy one share of this trade.
+    #[serde(default)]
+    pub too_small: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -265,6 +268,41 @@ pub enum Event {
 
 pub fn today() -> String {
     Market::Us.now().format("%Y-%m-%d").to_string()
+}
+
+/// How many shares the algo buys for a trade at `price` with a stop at `stop`: the smaller of an
+/// equal slice of capital (capital ÷ most positions) and the share count that loses at most
+/// risk_pct of capital at the stop. When that is under one share, the second value says why in
+/// plain words and how much capital these settings would need.
+pub fn size(cfg: &AlgoCfg, price: f64, stop: f64) -> (f64, Option<String>) {
+    let fp = crate::quant::fmt_px;
+    let n = cfg.max_positions.max(1) as f64;
+    let slice = cfg.capital / n;
+    let risk_cap = cfg.capital * cfg.risk_pct / 100.0;
+    let per_share = (price - stop).abs();
+    if price <= 0.0 || per_share <= 0.0 {
+        return (0.0, None);
+    }
+    let qty = (slice / price).floor().min((risk_cap / per_share).floor());
+    if qty >= 1.0 {
+        return (qty, None);
+    }
+    let mut why = vec![];
+    if price > slice {
+        why.push(format!("1 share costs {} but each position gets {} ({} ÷ {} positions)", fp(price), fp(slice), fp(cfg.capital), cfg.max_positions.max(1)));
+    }
+    if per_share > risk_cap {
+        why.push(format!(
+            "the stop is {} away per share but a trade may lose at most {} ({}% of {})",
+            fp(per_share),
+            fp(risk_cap),
+            cfg.risk_pct,
+            fp(cfg.capital)
+        ));
+    }
+    let need = (price * n).max(if cfg.risk_pct > 0.0 { per_share * 100.0 / cfg.risk_pct } else { f64::INFINITY });
+    let msg = format!("Too small to trade: {}. Needs about {} of capital at these settings.", why.join("; and "), fp(need.ceil()));
+    (0.0, Some(msg))
 }
 
 fn minute_of(mk: Market, t: i64) -> u32 {
@@ -630,6 +668,14 @@ impl Engine {
                         };
                     }
                 }
+                if row.entry > 0.0 && row.stop > 0.0 {
+                    if let (_, Some(msg)) = size(cfg, row.entry, row.stop) {
+                        if row.state.ends_with("SIGNAL") {
+                            row.next = format!("Not traded: {}", msg.trim_start_matches("Too small to trade: "));
+                        }
+                        row.too_small = msg;
+                    }
+                }
                 rows.push(row);
             }
         }
@@ -960,12 +1006,9 @@ impl Engine {
                     }
                 }
                 // Size: an equal slice of capital, cut so the loss at the stop fits risk_pct.
-                let slice = cfg.capital / cfg.max_positions.max(1) as f64;
-                let risk_cap = cfg.capital * cfg.risk_pct / 100.0;
-                let per_share = (price - stop).abs();
-                let qty = (slice / price).floor().min((risk_cap / per_share).floor());
+                let (qty, too_small) = size(cfg, price, stop);
                 if qty < 1.0 {
-                    st.note(format!("{sym}: {} signal skipped: one share is more than the slice or the risk limit allows.", info.name));
+                    st.note(format!("{sym}: {} signal skipped. {}", info.name, too_small.unwrap_or_else(|| "No valid size.".into())));
                     continue;
                 }
                 let stop = round_tick(mk, stop, !long);
@@ -1114,6 +1157,25 @@ mod tests {
         assert_eq!(round_tick(Market::Us, 101.234, false), 101.23);
         assert_eq!(code("BHP.AX"), "BHP");
         assert_eq!(code("NYSE:BRK-B"), "BRK.B");
+    }
+
+    #[test]
+    fn sizing_explains_too_small() {
+        let cfg = AlgoCfg { capital: 900.0, max_positions: 4, risk_pct: 1.0, ..Default::default() };
+        // CASY-like: $735 share, stop $87 away.
+        let (q, why) = size(&cfg, 735.0, 822.0);
+        assert_eq!(q, 0.0);
+        let why = why.unwrap();
+        assert!(why.contains("1 share costs") && why.contains("stop is") && why.contains("Needs about"), "{why}");
+        // Cheap stock, tight stop: fits.
+        let (q, why) = size(&cfg, 20.0, 19.5);
+        assert_eq!(q, 11.0);
+        assert!(why.is_none());
+        // Only the risk limit blocks it.
+        let (q, why) = size(&cfg, 100.0, 120.0);
+        assert_eq!(q, 0.0);
+        let why = why.unwrap();
+        assert!(!why.contains("1 share costs") && why.contains("stop is"), "{why}");
     }
 
     #[test]

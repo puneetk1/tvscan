@@ -575,6 +575,21 @@ impl App {
             let n_sig = st.board.iter().filter(|r| r.state.ends_with("SIGNAL")).count();
             let n_in = st.board.iter().filter(|r| r.state.starts_with("IN ")).count();
             ui.label(RichText::new(format!("{} stock/strategy pairs · {n_sig} with a signal · {n_in} open position(s)", st.board.len())).weak());
+            let n_small = st.board.iter().filter(|r| !r.too_small.is_empty()).count();
+            if n_small > 0 {
+                let sig_small = st.board.iter().filter(|r| !r.too_small.is_empty() && r.state.ends_with("SIGNAL")).count();
+                ui.label(
+                    RichText::new(format!(
+                        "⚠ {n_small} of {} pairs can't trade with your settings ({} capital, {} positions at most, {}% risk per trade){}: one share costs more than a position's slice, or the stop is further away than the risk limit allows. Raise the capital, lower the most positions, or pick cheaper stocks or tighter-stop strategies. Hover the ⚠ on a row for its numbers.",
+                        st.board.len(),
+                        tvscan::quant::fmt_px(a.capital),
+                        a.max_positions.max(1),
+                        a.risk_pct,
+                        if sig_small > 0 { format!(", including {sig_small} with a signal now") } else { String::new() }
+                    ))
+                    .color(AMBER),
+                );
+            }
             egui::ScrollArea::both().id_salt("algo_board").max_height(360.0).show(ui, |ui| {
                 egui::Grid::new("algo_board_grid").striped(true).num_columns(10).spacing([12.0, 4.0]).show(ui, |ui| {
                     for (h, tip) in [
@@ -602,7 +617,12 @@ impl App {
                         _ => NEUTRAL,
                     };
                     for r in &st.board {
-                        ui.label(RichText::new(&r.symbol).strong());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&r.symbol).strong());
+                            if !r.too_small.is_empty() {
+                                ui.label(RichText::new("⚠").color(AMBER)).on_hover_text(&r.too_small);
+                            }
+                        });
                         ui.label(RichText::new(&r.strategy).small());
                         ui.label(fp(r.price)).on_hover_text(&r.phase);
                         let col = tone_col(r.tone);
@@ -653,6 +673,9 @@ impl App {
                             ui.label(RichText::new(&r.detail).small());
                             if !r.next.is_empty() {
                                 ui.label(RichText::new(&r.next).small().color(if r.tone != 0 { col } else { BLUE }));
+                            }
+                            if !r.too_small.is_empty() && !r.state.ends_with("SIGNAL") {
+                                ui.label(RichText::new(format!("⚠ {}", r.too_small)).small().color(AMBER));
                             }
                         });
                         ui.end_row();
