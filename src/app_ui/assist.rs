@@ -90,7 +90,7 @@ impl App {
                 "ib_gateway_port": c.ibkr.tws_port,
             },
             "algo_trading": {
-                "running": a.armed, "mode": a.mode, "allow_live": a.allow_live, "capital": a.capital,
+                "running": a.armed, "mode": a.mode, "allow_live": a.allow_live, "capital_usd_for_us_stocks": a.capital, "capital_aud_for_asx_stocks": a.capital_for(tvscan::market::Market::Asx),
                 "strategies": a.strategies, "stocks": a.symbols, "max_positions": a.max_positions,
                 "risk_pct_per_trade": a.risk_pct, "daily_loss_limit_pct": a.daily_loss_pct, "backtest_years": a.years,
             },

@@ -253,6 +253,16 @@ impl AlgoState {
     pub fn unrealised(&self) -> f64 {
         self.positions.iter().map(|p| p.pnl()).sum()
     }
+    /// Today's profit or loss (closed + open) of one market's trades, in that market's currency.
+    pub fn today_in(&self, day: &str, mk: Market) -> f64 {
+        let closed: f64 = self
+            .trades
+            .iter()
+            .filter(|t| Market::of(&t.symbol) == mk && Market::Us.at(t.closed).format("%Y-%m-%d").to_string() == day)
+            .map(|t| t.pnl)
+            .sum();
+        closed + self.positions.iter().filter(|p| Market::of(&p.symbol) == mk).map(|p| p.pnl()).sum::<f64>()
+    }
     pub fn total_realised(&self) -> f64 {
         self.trades.iter().map(|t| t.pnl).sum()
     }
@@ -274,11 +284,13 @@ pub fn today() -> String {
 /// equal slice of capital (capital ÷ most positions) and the share count that loses at most
 /// risk_pct of capital at the stop. When that is under one share, the second value says why in
 /// plain words and how much capital these settings would need.
-pub fn size(cfg: &AlgoCfg, price: f64, stop: f64) -> (f64, Option<String>) {
-    let fp = crate::quant::fmt_px;
+pub fn size(cfg: &AlgoCfg, mk: Market, price: f64, stop: f64) -> (f64, Option<String>) {
+    let cur = mk.currency();
+    let fp = |v: f64| format!("{cur}{}", crate::quant::fmt_px(v));
+    let capital = cfg.capital_for(mk);
     let n = cfg.max_positions.max(1) as f64;
-    let slice = cfg.capital / n;
-    let risk_cap = cfg.capital * cfg.risk_pct / 100.0;
+    let slice = capital / n;
+    let risk_cap = capital * cfg.risk_pct / 100.0;
     let per_share = (price - stop).abs();
     if price <= 0.0 || per_share <= 0.0 {
         return (0.0, None);
@@ -289,7 +301,7 @@ pub fn size(cfg: &AlgoCfg, price: f64, stop: f64) -> (f64, Option<String>) {
     }
     let mut why = vec![];
     if price > slice {
-        why.push(format!("1 share costs {} but each position gets {} ({} ÷ {} positions)", fp(price), fp(slice), fp(cfg.capital), cfg.max_positions.max(1)));
+        why.push(format!("1 share costs {} but each position gets {} ({} ÷ {} positions)", fp(price), fp(slice), fp(capital), cfg.max_positions.max(1)));
     }
     if per_share > risk_cap {
         why.push(format!(
@@ -297,11 +309,12 @@ pub fn size(cfg: &AlgoCfg, price: f64, stop: f64) -> (f64, Option<String>) {
             fp(per_share),
             fp(risk_cap),
             cfg.risk_pct,
-            fp(cfg.capital)
+            fp(capital)
         ));
     }
     let need = (price * n).max(if cfg.risk_pct > 0.0 { per_share * 100.0 / cfg.risk_pct } else { f64::INFINITY });
-    let msg = format!("Too small to trade: {}. Needs about {} of capital at these settings.", why.join("; and "), fp(need.ceil()));
+    let which = if mk == Market::Asx { "ASX capital (AUD)" } else { "US capital (USD)" };
+    let msg = format!("Too small to trade: {}. Needs about {} of {which} at these settings.", why.join("; and "), fp(need.ceil()));
     (0.0, Some(msg))
 }
 
@@ -689,7 +702,7 @@ impl Engine {
                     }
                 }
                 if row.entry > 0.0 && row.stop > 0.0 {
-                    if let (_, Some(msg)) = size(cfg, row.entry, row.stop) {
+                    if let (_, Some(msg)) = size(cfg, mk, row.entry, row.stop) {
                         if row.state.ends_with("SIGNAL") {
                             row.next = format!("Not traded: {}", msg.trim_start_matches("Too small to trade: "));
                         }
@@ -868,12 +881,21 @@ impl Engine {
                 k += 1;
             }
         }
-        // Daily loss limit.
-        let pnl_today = st.realised_on(&day) + st.unrealised();
-        let limit = cfg.capital * cfg.daily_loss_pct / 100.0;
-        if st.halted_day != day && pnl_today < -limit {
+        // Daily loss limit, per currency: US trades against the USD capital, ASX against the AUD.
+        let breach = [Market::Us, Market::Asx].into_iter().find_map(|mk| {
+            let pnl = st.today_in(&day, mk);
+            let limit = cfg.capital_for(mk) * cfg.daily_loss_pct / 100.0;
+            (pnl < -limit).then_some((mk, pnl, limit))
+        });
+        if let (true, Some((mk, pnl_today, limit))) = (st.halted_day != day, breach) {
             st.halted_day = day.clone();
-            let msg = format!("Daily loss limit hit ({:.2} lost, limit {:.2}): closing everything and stopping for today.", -pnl_today, limit);
+            let c = mk.currency();
+            let msg = format!(
+                "Daily loss limit hit on {} trades ({c}{:.2} lost, limit {c}{:.2}): closing everything and stopping for today.",
+                if mk == Market::Asx { "ASX" } else { "US" },
+                -pnl_today,
+                limit
+            );
             st.note(msg.clone());
             ev.push(Event::Halt { msg });
             ev.extend(self.flatten(venue, st, "daily loss limit").await);
@@ -1026,7 +1048,7 @@ impl Engine {
                     }
                 }
                 // Size: an equal slice of capital, cut so the loss at the stop fits risk_pct.
-                let (qty, too_small) = size(cfg, price, stop);
+                let (qty, too_small) = size(cfg, mk, price, stop);
                 if qty < 1.0 {
                     st.note(format!("{sym}: {} signal skipped. {}", info.name, too_small.unwrap_or_else(|| "No valid size.".into())));
                     continue;
@@ -1183,19 +1205,36 @@ mod tests {
     fn sizing_explains_too_small() {
         let cfg = AlgoCfg { capital: 900.0, max_positions: 4, risk_pct: 1.0, ..Default::default() };
         // CASY-like: $735 share, stop $87 away.
-        let (q, why) = size(&cfg, 735.0, 822.0);
+        let (q, why) = size(&cfg, Market::Us, 735.0, 822.0);
         assert_eq!(q, 0.0);
         let why = why.unwrap();
         assert!(why.contains("1 share costs") && why.contains("stop is") && why.contains("Needs about"), "{why}");
         // Cheap stock, tight stop: fits.
-        let (q, why) = size(&cfg, 20.0, 19.5);
+        let (q, why) = size(&cfg, Market::Us, 20.0, 19.5);
         assert_eq!(q, 11.0);
         assert!(why.is_none());
         // Only the risk limit blocks it.
-        let (q, why) = size(&cfg, 100.0, 120.0);
+        let (q, why) = size(&cfg, Market::Us, 100.0, 120.0);
         assert_eq!(q, 0.0);
         let why = why.unwrap();
         assert!(!why.contains("1 share costs") && why.contains("stop is"), "{why}");
+    }
+
+    #[test]
+    fn capital_per_currency() {
+        // Old settings: one number for both markets.
+        let old = AlgoCfg { capital: 900.0, capital_aud: 0.0, max_positions: 4, risk_pct: 1.0, ..Default::default() };
+        assert_eq!(old.capital_for(Market::Asx), 900.0);
+        // Split: A$2,000 for ASX, US$600 for US.
+        let cfg = AlgoCfg { capital: 600.0, capital_aud: 2000.0, max_positions: 4, risk_pct: 1.0, ..Default::default() };
+        assert_eq!(cfg.capital_for(Market::Us), 600.0);
+        assert_eq!(cfg.capital_for(Market::Asx), 2000.0);
+        // A$40 share, A$2 stop: slice A$500 → 12, risk A$20 → 10 shares.
+        assert_eq!(size(&cfg, Market::Asx, 40.0, 38.0).0, 10.0);
+        // Same numbers on a US stock: slice US$150 → 3, risk US$6 → 3 shares.
+        assert_eq!(size(&cfg, Market::Us, 40.0, 38.0).0, 3.0);
+        let why = size(&cfg, Market::Asx, 600.0, 500.0).1.unwrap();
+        assert!(why.contains("A$") && why.contains("ASX capital (AUD)"), "{why}");
     }
 
     #[test]

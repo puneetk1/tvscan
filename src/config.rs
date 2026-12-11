@@ -204,8 +204,11 @@ impl Default for AlertsCfg {
 pub struct AlgoCfg {
     /// Running: the algo trades on its own while this is on.
     pub armed: bool,
-    /// Money the algo may use, in the account's currency.
+    /// Money the algo may use for US stocks, in USD.
     pub capital: f64,
+    /// Money the algo may use for ASX stocks, in AUD. 0 = the same number as `capital`
+    /// (settings from before the two were split).
+    pub capital_aud: f64,
     /// "sim" (simulated fills at live prices, no broker), "paper" (the broker's paper account)
     /// or "live" (real money: needs allow_live).
     pub mode: String,
@@ -242,11 +245,23 @@ impl AlgoCfg {
     }
 }
 
+impl AlgoCfg {
+    /// Capital for a market, in that market's currency: USD for US stocks, AUD for ASX stocks.
+    pub fn capital_for(&self, mk: crate::market::Market) -> f64 {
+        match mk {
+            crate::market::Market::Us => self.capital,
+            crate::market::Market::Asx if self.capital_aud > 0.0 => self.capital_aud,
+            crate::market::Market::Asx => self.capital,
+        }
+    }
+}
+
 impl Default for AlgoCfg {
     fn default() -> Self {
         Self {
             armed: false,
             capital: 10_000.0,
+            capital_aud: 0.0,
             mode: "sim".into(),
             allow_live: false,
             strategies: vec![],

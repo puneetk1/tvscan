@@ -82,14 +82,22 @@ impl App {
                 ui,
                 if a.capital >= 100.0 { Tick::Done } else { Tick::Blocked },
                 "Money and limits",
-                &format!(
-                    "${:.0} to use, up to {} positions of ${:.0}; at most ${:.0} lost per trade, stops for the day after -${:.0}.",
-                    a.capital,
-                    a.max_positions,
-                    a.capital / a.max_positions.max(1) as f64,
-                    a.capital * a.risk_pct / 100.0,
-                    a.capital * a.daily_loss_pct / 100.0
-                ),
+                &[tvscan::market::Market::Us, tvscan::market::Market::Asx]
+                    .iter()
+                    .map(|mk| {
+                        let (cap, c) = (a.capital_for(*mk), mk.currency());
+                        format!(
+                            "{}: {c}{:.0}, up to {} positions of {c}{:.0}, at most {c}{:.0} lost per trade, stops for the day after -{c}{:.0}.",
+                            if *mk == tvscan::market::Market::Asx { "ASX" } else { "US" },
+                            cap,
+                            a.max_positions,
+                            cap / a.max_positions.max(1) as f64,
+                            cap * a.risk_pct / 100.0,
+                            cap * a.daily_loss_pct / 100.0
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" "),
             );
             // 2. Mode and broker
             let venue = algo_venue(c, &self.s, self.sc.http());

@@ -111,8 +111,14 @@ impl App {
                 section(ui, "1 · Money and limits", "How much the algo may use, the account it trades in, and how much it may lose.");
                 let mut b = a.clone();
                 egui::Grid::new("algo_setup").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
-                    ui.label("Amount the algo may use");
-                    ui.add_enabled(!a.armed, egui::DragValue::new(&mut b.capital).range(100.0..=10_000_000.0).speed(100.0).prefix("$ "));
+                    ui.label("Amount for US stocks").on_hover_text("In US dollars. IBKR buys US stocks in USD: hold USD cash in the account (convert AUD → USD in IBKR yourself), or IBKR lends it on margin and charges interest.");
+                    ui.add_enabled(!a.armed, egui::DragValue::new(&mut b.capital).range(100.0..=10_000_000.0).speed(100.0).prefix("US$ "));
+                    ui.end_row();
+                    ui.label("Amount for ASX stocks").on_hover_text("In Australian dollars. ASX stocks trade in AUD.");
+                    if b.capital_aud <= 0.0 {
+                        b.capital_aud = b.capital;
+                    }
+                    ui.add_enabled(!a.armed, egui::DragValue::new(&mut b.capital_aud).range(100.0..=10_000_000.0).speed(100.0).prefix("A$ "));
                     ui.end_row();
                     ui.label("Mode");
                     ui.horizontal(|ui| {
@@ -150,18 +156,19 @@ impl App {
                     );
                     ui.end_row();
                 });
-                ui.label(
-                    RichText::new(format!(
-                        "Each position up to {}{:.0}; a stop-out loses at most {}{:.0}; trading stops for the day after a {}{:.0} loss.",
-                        "$",
-                        b.capital / b.max_positions.max(1) as f64,
-                        "$",
-                        b.capital * b.risk_pct / 100.0,
-                        "$",
-                        b.capital * b.daily_loss_pct / 100.0
-                    ))
-                    .weak(),
-                );
+                for (mk, name) in [(Market::Us, "US stocks"), (Market::Asx, "ASX stocks")] {
+                    let (cap, c) = (b.capital_for(mk), mk.currency());
+                    ui.label(
+                        RichText::new(format!(
+                            "{name}: each position up to {c}{:.0}; a stop-out loses at most {c}{:.0}; trading stops for the day after a {c}{:.0} loss.",
+                            cap / b.max_positions.max(1) as f64,
+                            cap * b.risk_pct / 100.0,
+                            cap * b.daily_loss_pct / 100.0
+                        ))
+                        .weak(),
+                    );
+                }
+                ui.label(RichText::new("Most positions at once counts US and ASX positions together.").weak().small());
                 if b.mode == "live" {
                     if a.allow_live {
                         ui.label(RichText::new("Live trading is switched on: orders use real money.").color(RED).strong());
@@ -183,6 +190,7 @@ impl App {
                     }
                 }
                 if b.capital != a.capital
+                    || b.capital_aud != a.capital_for(Market::Asx)
                     || b.mode != a.mode
                     || b.max_positions != a.max_positions
                     || b.risk_pct != a.risk_pct
@@ -192,6 +200,7 @@ impl App {
                 {
                     self.save_algo(|x| {
                         x.capital = b.capital;
+                        x.capital_aud = b.capital_aud;
                         x.mode = b.mode.clone();
                         x.max_positions = b.max_positions;
                         x.risk_pct = b.risk_pct;
@@ -453,12 +462,17 @@ impl App {
 
             // ── Positions and results ──
             card(ui, |ui| {
-                let today_pnl = st.realised_on(&day) + st.unrealised();
+                let (today_us, today_asx) = (st.today_in(&day, Market::Us), st.today_in(&day, Market::Asx));
                 let wins = st.trades.iter().filter(|t| t.pnl > 0.0).count();
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Positions and results").strong().size(16.5)).on_hover_text("Trades the algo has open and closed, and its profit or loss");
                     let pc = |v: f64| if v >= 0.0 { GREEN } else { RED };
-                    chip(ui, &format!("Today {:+.2}", today_pnl), pc(today_pnl));
+                    if today_us != 0.0 || today_asx == 0.0 {
+                        chip(ui, &format!("Today US {:+.2} USD", today_us), pc(today_us));
+                    }
+                    if today_asx != 0.0 {
+                        chip(ui, &format!("Today ASX {:+.2} AUD", today_asx), pc(today_asx));
+                    }
                     chip(ui, &format!("Open {:+.2}", st.unrealised()), pc(st.unrealised()));
                     chip(ui, &format!("All closed trades {:+.2}", st.total_realised()), pc(st.total_realised()));
                     if !st.trades.is_empty() {
@@ -580,9 +594,9 @@ impl App {
                 let sig_small = st.board.iter().filter(|r| !r.too_small.is_empty() && r.state.ends_with("SIGNAL")).count();
                 ui.label(
                     RichText::new(format!(
-                        "⚠ {n_small} of {} pairs can't trade with your settings ({} capital, {} positions at most, {}% risk per trade){}: one share costs more than a position's slice, or the stop is further away than the risk limit allows. Raise the capital, lower the most positions, or pick cheaper stocks or tighter-stop strategies. Hover the ⚠ on a row for its numbers.",
+                        "⚠ {n_small} of {} pairs can't trade with your settings ({}, {} positions at most, {}% risk per trade){}: one share costs more than a position's slice, or the stop is further away than the risk limit allows. Raise the capital, lower the most positions, or pick cheaper stocks or tighter-stop strategies. Hover the ⚠ on a row for its numbers.",
                         st.board.len(),
-                        tvscan::quant::fmt_px(a.capital),
+                        format!("US${} / A${} capital", tvscan::quant::fmt_px(a.capital), tvscan::quant::fmt_px(a.capital_for(Market::Asx))),
                         a.max_positions.max(1),
                         a.risk_pct,
                         if sig_small > 0 { format!(", including {sig_small} with a signal now") } else { String::new() }
