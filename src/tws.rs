@@ -213,10 +213,11 @@ impl Tws {
     /// Only called after the user reviewed and confirmed the ticket in the app.
     pub async fn place(&self, account: &str, t: &Ticket) -> Result<Outcome> {
         t.validate()?;
-        // ASX stocks trade on the ASX in AUD: never let IBKR route them to a US namesake (SMART/USD).
+        // ASX stocks: SMART routing (IB Gateway rejects direct-routed orders by default, error
+        // 10311), pinned to the ASX listing in AUD so IBKR never picks a US namesake.
         let sym = crate::scanner::bare(&t.symbol).trim_end_matches(".AX").to_string();
         let contract = match crate::market::Market::of(&t.symbol) {
-            crate::market::Market::Asx => Contract::stock(sym.as_str()).on_exchange("ASX").primary("ASX").in_currency("AUD").build(),
+            crate::market::Market::Asx => asx_contract(&sym),
             crate::market::Market::Us => Contract::stock(sym.as_str()).build(),
         };
         let (side, exit) = if t.side == Side::Buy { (Action::Buy, Action::Sell) } else { (Action::Sell, Action::Buy) };
@@ -282,5 +283,21 @@ impl Tws {
         let id: i32 = order_id.parse().context("bad order id")?;
         let _ = self.client.cancel_order(id).await?;
         Ok(())
+    }
+}
+
+/// An ASX stock for orders: SMART-routed, primary listing ASX, in AUD.
+fn asx_contract(sym: &str) -> Contract {
+    Contract::stock(sym).on_exchange("SMART").primary("ASX").in_currency("AUD").build()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn asx_orders_are_smart_routed_on_the_asx_in_aud() {
+        let c = format!("{:?}", super::asx_contract("NAB"));
+        assert!(c.contains("\"SMART\""), "{c}");
+        assert!(c.contains("\"ASX\"") && c.contains("\"AUD\""), "{c}");
+        assert!(c.contains("\"NAB\""), "{c}");
     }
 }
