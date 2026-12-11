@@ -1004,6 +1004,21 @@ impl App {
                 let mut last_preview: Option<Instant> = None;
                 loop {
                     let c = cfg.lock().unwrap().clone();
+                    if autotrade::web_engine_active() {
+                        // The always-on web service trades: show its state, never trade here.
+                        let mut st = AlgoState::load();
+                        st.status = format!("Trading runs in the tvscan web service (open it in your browser). {}", st.status);
+                        if lock(&s).algo_cmd.take().is_some() {
+                            st.note("Close requests go through the web app while the web service trades.");
+                        }
+                        lock(&s).algo = st;
+                        ctx.request_repaint();
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+                            _ = kick.notified() => {}
+                        }
+                        continue;
+                    }
                     let cmd = lock(&s).algo_cmd.take();
                     if c.algo.armed || cmd.is_some() {
                         let venue = algo_venue(&c, &s, sc.http());

@@ -10,6 +10,7 @@
 //! Writes are best-effort: a history failure never stops trading.
 
 use anyhow::{Context, Result};
+pub use rusqlite;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -68,6 +69,14 @@ CREATE TABLE IF NOT EXISTS ai_cache (
     report TEXT NOT NULL
 );
 ";
+
+/// Run `f` on the shared history connection, returning its error (unlike the best-effort
+/// writers above). For the user list, where a failure must be reported.
+pub fn with_conn<T>(f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    let m = conn().context("the history database is unavailable")?;
+    let g = m.lock().unwrap_or_else(|e| e.into_inner());
+    f(&g)
+}
 
 pub fn db_path() -> Option<PathBuf> {
     crate::config::Config::data_dir().map(|d| d.join(DB_FILE))

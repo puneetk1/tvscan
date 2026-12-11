@@ -278,6 +278,18 @@ pub enum Event {
     Halt { msg: String },
 }
 
+/// The always-on web service (`tvscan-web serve`) writes this heartbeat while its trading
+/// engine runs. While it is fresh, the desktop app does not trade itself: it shows the web
+/// engine's state, so two engines never place the same orders.
+pub const WEB_ENGINE_FILE: &str = "web_engine.json";
+
+/// Is the web service's engine running (heartbeat in the last 90 seconds)?
+pub fn web_engine_active() -> bool {
+    let Some(p) = crate::config::Config::data_dir().map(|d| d.join(WEB_ENGINE_FILE)) else { return false };
+    let Some(v) = std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) else { return false };
+    v["heartbeat"].as_i64().is_some_and(|t| chrono::Utc::now().timestamp() - t < 90)
+}
+
 pub fn today() -> String {
     Market::Us.now().format("%Y-%m-%d").to_string()
 }

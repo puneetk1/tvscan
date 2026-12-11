@@ -270,3 +270,4 @@ tws_host = "127.0.0.1"
 tws_port = 4002           # 4001 Gateway live, 4002 Gateway paper, 7496 TWS live, 7497 TWS paper (auto-detected)
 tws_client_id = 77        # must differ from other programs on the same gateway
 url = "https://localhost:5000/v1/api"   # Client Portal Gateway, for mode = "web"
+
