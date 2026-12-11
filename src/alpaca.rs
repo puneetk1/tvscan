@@ -41,7 +41,7 @@ pub fn save_keys(paper: bool, key_id: &str, secret: &str) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct Account {
     pub number: String,
     pub status: String,

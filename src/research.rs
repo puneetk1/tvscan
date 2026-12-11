@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
+#[derive(serde::Serialize)]
 pub struct Research {
     pub ticker: String,
     pub row: Option<Row>,

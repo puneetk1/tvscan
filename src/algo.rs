@@ -37,6 +37,7 @@ impl Tf {
 }
 
 /// A strategy in the library, with a plain description of what it does.
+#[derive(serde::Serialize)]
 pub struct StratInfo {
     pub key: &'static str,
     pub name: &'static str,
@@ -998,7 +999,7 @@ pub fn live(key: &str, s: &Series) -> Option<LiveSig> {
 /// Is `t` (unix) inside the regular session of `mk`, at least `after_open` minutes after the
 /// open and `before_close` minutes before the close, on a weekday?
 /// Where a market is in its trading day.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum Phase {
     Closed,
     /// US 4:00–9:30 ET.

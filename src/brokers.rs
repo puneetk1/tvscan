@@ -13,7 +13,7 @@
 //! broker's own app, and the auto-trader never touches positions it did not open.
 
 /// How tvscan talks to a broker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum Link {
     /// Orders go straight to the broker through its API.
     Api,
@@ -21,7 +21,7 @@ pub enum Link {
     Prepared,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct Broker {
     /// Config key ("ibkr", "moomoo", "other:CommSec" style for prepared ones).
     pub key: &'static str,

@@ -255,6 +255,7 @@ pub fn from_algo(p: &crate::autotrade::AlgoPos, why: &str) -> Option<Alert> {
 // ───────────────────────────── trade ideas ─────────────────────────────
 
 /// A full answer to "should I trade X, long or short?".
+#[derive(serde::Serialize)]
 pub struct Idea {
     pub symbol: String,
     pub company: String,

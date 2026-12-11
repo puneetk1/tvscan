@@ -201,7 +201,7 @@ fn first_str(v: &Value, keys: &[&str]) -> String {
     keys.iter().map(|k| st(v, k)).find(|s| !s.is_empty()).unwrap_or_default()
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct Usage {
     pub used: Option<u64>,
     pub limit: Option<u64>,
@@ -210,7 +210,7 @@ pub struct Usage {
     pub resets: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct Asset {
     pub ticker: String,
     pub company: String,
@@ -258,7 +258,7 @@ impl Asset {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct Quarter {
     pub period: String,
     pub report_date: String,
@@ -270,7 +270,7 @@ pub struct Quarter {
     pub revenue_surprise_pct: Option<f64>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct Earnings {
     /// Oldest first.
     pub quarters: Vec<Quarter>,
@@ -345,7 +345,7 @@ pub fn typical_move(report_dates: &[String], bars: &[crate::bars::Bar]) -> Optio
     (!moves.is_empty()).then(|| (moves.iter().sum::<f64>() / moves.len() as f64, moves.len()))
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct Idea {
     pub ticker: String,
     pub company: String,

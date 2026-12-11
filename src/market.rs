@@ -157,7 +157,7 @@ impl Market {
 }
 
 /// One part of a trading day, in local market minutes after midnight.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct Session {
     pub name: &'static str,
     /// What happens in it, in plain words.
@@ -167,7 +167,7 @@ pub struct Session {
 }
 
 /// Where a market is right now: today's sessions, which one is running, and what changes next.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct Status {
     pub market: Market,
     /// Today's sessions (empty on a weekend or holiday).
@@ -186,7 +186,7 @@ pub struct Status {
 }
 
 /// Today's session times for a market as the exchange feed reports them (unix seconds).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct LiveHours {
     pub pre: (i64, i64),
     pub regular: (i64, i64),

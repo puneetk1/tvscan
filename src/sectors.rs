@@ -1,7 +1,7 @@
 //! Friendly stock categories (Tech, Mining, Retail, Health, Energy …) built on TradingView's
 //! 20 sectors, so the scanner can be filtered and every row can show where a stock belongs.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum Category {
     All,
     Tech,

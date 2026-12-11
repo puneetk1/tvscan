@@ -94,6 +94,7 @@ pub struct Signal {
 }
 
 /// Series kept for charting.
+#[derive(serde::Serialize)]
 pub struct Series {
     pub ema20: Vec<f64>,
     pub ema50: Vec<f64>,

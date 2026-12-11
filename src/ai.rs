@@ -145,7 +145,7 @@ impl AiOptions {
 }
 
 /// How a provider is called.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum Api {
     /// Anthropic Messages API.
     Anthropic,
@@ -153,7 +153,7 @@ pub enum Api {
     OpenAi,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 pub struct Provider {
     pub id: &'static str,
     pub name: &'static str,

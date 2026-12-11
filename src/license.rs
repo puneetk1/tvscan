@@ -351,7 +351,7 @@ fn data_age() -> Option<i64> {
 }
 
 /// Where this installation stands.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum Status {
     Licensed { grant: Grant, days_left: Option<i64> },
     Trial { started: NaiveDate, ends: NaiveDate, days_left: i64 },

@@ -268,7 +268,7 @@ impl Journal {
 }
 
 /// One thing an agent did, for the live activity feed.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct Activity {
     pub ts: i64,
     pub role: Role,
@@ -278,7 +278,7 @@ pub struct Activity {
 }
 
 /// Running totals of the records the agents fetched since the app started.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct Fetched {
     pub scans: u64,
     pub scan_rows: u64,
@@ -288,7 +288,7 @@ pub struct Fetched {
     pub graded: u64,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct PoolState {
     pub agents: Vec<AgentState>,
     pub workers: usize,
