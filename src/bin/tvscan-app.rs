@@ -1028,6 +1028,14 @@ impl App {
                                 match &venue {
                                     Ok(v) => evs.extend(engine.tick(&sc, &c.algo, &syms, v, &mut st).await),
                                     Err(e) => {
+                                        // Connected to IB Gateway but the account list came back
+                                        // empty at startup: load it again instead of waiting for
+                                        // the Trade tab to be opened.
+                                        let tws = lock(&s).tws.clone().filter(|t| t.is_connected());
+                                        let no_accounts = lock(&s).ib_accounts.is_empty();
+                                        if let (Some(t), true) = (tws, no_accounts) {
+                                            tws_load(&s, &t, &sc, &c.ibkr.account).await;
+                                        }
                                         if st.status != *e {
                                             st.note(e.clone());
                                         }
@@ -1819,7 +1827,15 @@ async fn tws_connect(s: &S, c: &ibkr::IbkrCfg, sc: &Scanner, ctx: &egui::Context
 }
 
 async fn tws_load(s: &S, t: &Tws, sc: &Scanner, pref_account: &str) {
-    let accts = t.accounts().await.unwrap_or_default();
+    // Right after connecting, IB Gateway can answer the account list empty: ask a few times.
+    let mut accts = vec![];
+    for i in 0..4 {
+        accts = t.accounts().await.unwrap_or_default();
+        if !accts.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500 * (i + 1))).await;
+    }
     let acct = if !pref_account.is_empty() && accts.iter().any(|a| a == pref_account) { pref_account.to_string() } else { accts.first().cloned().unwrap_or_default() };
     let mut pos = t.positions(&acct).await.unwrap_or_default();
     let ords = t.orders().await.unwrap_or_default();
