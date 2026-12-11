@@ -424,7 +424,7 @@ Alerts come from:
 **Ask about a stock.** Type any ticker or company (`NVDA`, `Tesla`, `ASX:BHP`) and press **Get trade idea**. tvscan looks at the stock from every angle and makes one call: LONG, SHORT or NO TRADE. It weighs:
 
 - **Chart:** daily breakout or breakdown, trend, RSI, ADX and ATR.
-- **Strategy tests:** all eight algo strategies replayed on the stock's last two years, and what each one says now. Strategies that held up count more.
+- **Strategy tests:** every algo strategy replayed on the stock's last two years, and what each one says now. Strategies that held up count more.
 - **Intraday:** the Quant Lab's study of 60 days of 5-minute bars.
 - **News and investor mood:** headline tone and catalysts.
 - **Earnings:** a report within 3 days lowers the confidence.
@@ -465,6 +465,11 @@ The **Algo Trading** tab trades a set amount on its own.
 | Supertrend (ATR trailing stop) | Trend following | Daily |
 | Opening-hour breakout | Intraday breakout | Hourly, flat by the close |
 | Gap and go | Intraday momentum | Hourly, flat by the close |
+| IBS reversion (Internal Bar Strength) | Mean reversion, long only | Daily |
+| Double Seven (Connors) | Mean reversion, long only | Daily |
+| Turn of the month | Seasonal, long only | Daily |
+
+**The three newest strategies, tested (11 Dec 2026, after costs).** On 30 NASDAQ-100 stocks plus QQQ, Turn of the month was ★ recommended over both the last 1 and 2 years (profit factor 1.57 and 1.37), IBS was ★ recommended over 2 years and profitable over 1, and Double Seven was validated over 2 years and profitable over 1. On 20 large ASX stocks and ETFs none of them, and none of the older strategies, held up over 2 years; the hourly Opening-hour breakout and Gap and go lost money on the ASX in both periods. Four other candidates (NR7 breakout, Keltner breakout, volatility squeeze and an hourly VWAP trend) lost money on both markets and were left out. Past results do not guarantee future ones: backtest on your own stocks before trading.
 
 Daily strategies are tested on 3 years of daily bars, one of them for warm-up. Intraday strategies use Yahoo's 730 days of hourly bars.
 

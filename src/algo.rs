@@ -123,6 +123,33 @@ pub const STRATEGIES: &[StratInfo] = &[
         rules: "Gap up > 1% and the first hour closes above its open: long at the next bar, stop below the first-hour low, target 2R. Gap down mirror for shorts. Flat by the close.",
         best_in: "News and earnings gaps with heavy volume. Weak when gaps fill (first hour reverses).",
     },
+    StratInfo {
+        key: "ibs",
+        name: "IBS reversion (Internal Bar Strength)",
+        style: "Mean reversion",
+        tf: Tf::Daily,
+        what: "IBS is where the close sits in the day's range (0 = at the low, 1 = at the high). Index stocks and ETFs that close near the day's low in an uptrend tend to bounce the next day or two.",
+        rules: "Long when IBS < 0.2 and the close is above the 200-day average; exit when IBS > 0.7, on a close above the prior day's high, or after 5 days. Long only. Safety stop 3 ATR.",
+        best_in: "Large NASDAQ stocks and QQQ in bull markets (tvscan's test, Dec 2026: profitable on 30 NASDAQ-100 stocks over 1 and 2 years, recommended over 2; no edge on ASX stocks). Fails in crashes, so the 200-day filter and the stop matter.",
+    },
+    StratInfo {
+        key: "dbl7",
+        name: "Double Seven (Connors)",
+        style: "Mean reversion",
+        tf: Tf::Daily,
+        what: "From Connors & Alvarez's ETF research: buy when an uptrending stock closes at its lowest close of the last 7 days, sell when it closes at its highest of the last 7 days.",
+        rules: "Long when the close is above the 200-day average and is the lowest close of the last 7 days; exit when the close is the highest of the last 7 days or after 10 days. Long only. Safety stop 3 ATR.",
+        best_in: "Index ETFs and mega-cap stocks in long uptrends (tvscan's test, Dec 2026: profitable on 30 NASDAQ-100 stocks over 1 and 2 years; no edge on ASX stocks). Slow to get out when a pullback becomes a bear market.",
+    },
+    StratInfo {
+        key: "tom",
+        name: "Turn of the month",
+        style: "Seasonal",
+        tf: Tf::Daily,
+        what: "Stock indexes have earned much of their return in the few days around the turn of the month (pay-day and fund inflows; Lakonishok & Smidt, Ariel, McConnell & Xu). Holds only for those days.",
+        rules: "Buy at the open of the month's last trading day, sell at the close of the 3rd trading day of the next month (4 days in all). Long only, only when the close is above the 200-day average. Safety stop 3 ATR.",
+        best_in: "Index ETFs and large, liquid US stocks (tvscan's test, Dec 2026: recommended on 30 NASDAQ-100 stocks over both 1 and 2 years; flat on ASX stocks). One trade a month per stock, in the market only ~20% of the time.",
+    },
 ];
 
 pub fn info(key: &str) -> Option<&'static StratInfo> {
@@ -377,6 +404,31 @@ impl Series {
     }
 }
 
+/// Where the close sits in bar `i`'s range: 0 at the low, 1 at the high.
+fn ibs(s: &Series, i: usize) -> f64 {
+    let b = s.bars[i];
+    if b.h > b.l {
+        (b.c - b.l) / (b.h - b.l)
+    } else {
+        0.5
+    }
+}
+
+fn next_weekday(d: NaiveDate) -> NaiveDate {
+    let mut x = d.succ_opt().unwrap_or(d);
+    while matches!(x.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) {
+        x = x.succ_opt().unwrap_or(x);
+    }
+    x
+}
+
+/// Is `d` the second-last weekday of its month (so an order at its close fills on the last)?
+fn second_last_weekday(d: NaiveDate) -> bool {
+    let n1 = next_weekday(d);
+    let n2 = next_weekday(n1);
+    n1.month() == d.month() && n2.month() != n1.month()
+}
+
 /// Position context for [`decide`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PosCtx {
@@ -516,6 +568,43 @@ pub fn decide(key: &str, s: &Series, i: usize, p: PosCtx) -> Sig {
                 Sig::Short { stop: h, target: Some(c - 2.0 * (h - c)) }
             } else {
                 Sig::Hold
+            }
+        }
+        "ibs" => {
+            let s200 = s.sma200[i];
+            if !ok(&[s200]) {
+                return Sig::Hold;
+            }
+            let v = ibs(s, i);
+            match p.pos {
+                1 if v > 0.7 || c > s.bars[i - 1].h || p.bars_in >= 5 => Sig::Exit,
+                0 if v < 0.2 && c > s200 => long(3.0),
+                _ => Sig::Hold,
+            }
+        }
+        "dbl7" => {
+            let s200 = s.sma200[i];
+            if i < 7 || !ok(&[s200]) {
+                return Sig::Hold;
+            }
+            let w = &s.c[i - 6..=i];
+            let lo = w.iter().copied().fold(f64::MAX, f64::min);
+            let hi = w.iter().copied().fold(f64::MIN, f64::max);
+            match p.pos {
+                1 if c >= hi || p.bars_in >= 10 => Sig::Exit,
+                0 if c <= lo && c > s200 => long(3.0),
+                _ => Sig::Hold,
+            }
+        }
+        "tom" => {
+            let s200 = s.sma200[i];
+            if !ok(&[s200]) {
+                return Sig::Hold;
+            }
+            match p.pos {
+                1 if p.bars_in >= 4 => Sig::Exit,
+                0 if second_last_weekday(s.day[i]) && c > s200 => long(3.0),
+                _ => Sig::Hold,
             }
         }
         _ => Sig::Hold,
@@ -1032,6 +1121,39 @@ pub fn explain(key: &str, s: &Series, i: usize) -> String {
             }
             format!("today's gap {:+.1}% (needs more than ±1% and the first hour holding it).", pct(s.bars[i].o, pc))
         }
+        "ibs" => {
+            let m = s.sma200[i];
+            if !ok(&[m]) {
+                return "warming up (needs 200 days)".into();
+            }
+            if c > m {
+                format!("IBS {:.2} (close in the day's range, 0 = low) · close {} above the 200-day average {}: long when IBS closes under 0.20.", ibs(s, i), px(c), px(m))
+            } else {
+                format!("IBS {:.2} · close {} is below the 200-day average {}: no trades until it is back above.", ibs(s, i), px(c), px(m))
+            }
+        }
+        "dbl7" => {
+            let m = s.sma200[i];
+            if i < 7 || !ok(&[m]) {
+                return "warming up (needs 200 days)".into();
+            }
+            let lo = s.c[i - 6..=i].iter().copied().fold(f64::MAX, f64::min);
+            if c > m {
+                format!("close {} · lowest close of 7 days {} ({:+.1}% away) · above the 200-day average: long on a close at a new 7-day low.", px(c), px(lo), pct(lo, c))
+            } else {
+                format!("close {} is below the 200-day average {}: no trades until it is back above.", px(c), px(m))
+            }
+        }
+        "tom" => {
+            let d = s.day[i];
+            let mut x = d;
+            let mut n = 0;
+            while !second_last_weekday(x) && n < 40 {
+                x = next_weekday(x);
+                n += 1;
+            }
+            format!("next entry: the close of {} (in the market for the month's last day and the first 3 of the next){}.", x.format("%a %d %b"), if c > s.sma200[i] { "" } else { ", if the close is above the 200-day average by then" })
+        }
         _ => String::new(),
     }
 }
@@ -1141,6 +1263,9 @@ pub fn plan(key: &str, s: &Series, i: usize) -> (Vec<Leg>, String) {
             let r = (c - stop).abs();
             (vec![Leg { long, entry: c, stop, target: Some(if long { c + 2.0 * r } else { c - 2.0 * r }), approx: true }], "target 2× the risk, flat before the close".into())
         }
+        "ibs" => (vec![leg(true, c, 3.0, None, true)], format!("exits when IBS > 0.7, on a close above {} (today's high), or after 5 days", px(s.bars[i].h))),
+        "dbl7" => (vec![leg(true, c, 3.0, None, true)], "exits on a close at the highest close of 7 days, or after 10 days".into()),
+        "tom" => (vec![leg(true, c, 3.0, None, true)], "exits at the close of the 3rd trading day of the next month".into()),
         _ => (vec![], String::new()),
     }
 }
@@ -1172,6 +1297,26 @@ mod tests {
             assert!(!s.what.is_empty() && !s.rules.is_empty() && !s.best_in.is_empty(), "{}", s.key);
         }
         assert!(info("rsi2").is_some());
+    }
+
+    #[test]
+    fn turn_of_month_and_ibs() {
+        let d = |y, m, dd| NaiveDate::from_ymd_opt(y, m, dd).unwrap();
+        // Dec 2026: last weekday Thu 31, second-last Wed 30.
+        assert!(second_last_weekday(d(2026, 12, 30)));
+        assert!(!second_last_weekday(d(2026, 12, 31)));
+        assert!(!second_last_weekday(d(2026, 12, 29)));
+        // Jan 2027 ends on a Sunday: last weekday Fri 29, second-last Thu 28.
+        assert!(second_last_weekday(d(2027, 1, 28)));
+        assert!(!second_last_weekday(d(2027, 1, 29)));
+        for k in ["ibs", "dbl7", "tom"] {
+            assert!(info(k).is_some(), "{k}");
+        }
+        // IBS: close at the low = 0, at the high = 1.
+        let b = vec![Bar { t: 0, o: 10.0, h: 11.0, l: 9.0, c: 9.0, v: 1.0 }, Bar { t: 86_400, o: 10.0, h: 11.0, l: 9.0, c: 11.0, v: 1.0 }];
+        let s = Series::new(Tf::Daily, Market::Us, &b, 10 * 86_400);
+        assert_eq!(ibs(&s, 0), 0.0);
+        assert_eq!(ibs(&s, 1), 1.0);
     }
 
     #[test]

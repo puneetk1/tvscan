@@ -571,7 +571,7 @@ impl App {
             egui::CollapsingHeader::new("How and when it trades").id_salt("algo_how").show(ui, |ui| {
                 for line in [
                     "Every 30 seconds it reads live prices, checks the stops and targets of open positions, then runs each strategy on each stock.",
-                    "Daily strategies (EMA trend, Turtle breakout, RSI(2), Bollinger, MACD, Supertrend) look at the last completed daily close. A signal from today's close is acted on once: after hours from 16:15 ET (when extended hours are on), otherwise from 9:35 ET the next morning, or in the pre-market from 4:00 ET.",
+                    "Daily strategies (EMA trend, Turtle breakout, RSI(2), Bollinger, MACD, Supertrend, IBS, Double Seven, Turn of the month) look at the last completed daily close. A signal from today's close is acted on once: after hours from 16:15 ET (when extended hours are on), otherwise from 9:35 ET the next morning, or in the pre-market from 4:00 ET.",
                     "Hourly strategies (opening-range breakout, gap and go) look at the latest completed hourly bar and trade only in the regular session, flat 10 minutes before the close.",
                     "Each signal gives a buy or short with a stop (and sometimes a target). The size is the smaller of amount ÷ most positions and the share count that loses at most your per-trade limit at the stop.",
                     "Regular hours: a bracket order (entry, stop, target) goes to the broker. Pre-market and after hours: a limit order only, and tvscan watches the stop and target itself.",
