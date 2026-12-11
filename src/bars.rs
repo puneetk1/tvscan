@@ -98,5 +98,8 @@ pub async fn fetch_range(http: &reqwest::Client, symbol: &str, interval: &str, r
     if out.len() < 5 {
         bail!("not enough price history for {symbol} ({} bars)", out.len());
     }
+    let (sym, tf, bars) = (yahoo_symbol(symbol), interval.to_string(), out.clone());
+    // Archive off the async thread; a slow disk never delays a scan.
+    let _ = tokio::task::spawn_blocking(move || crate::store::save_bars(&sym, &tf, &bars));
     Ok(out)
 }

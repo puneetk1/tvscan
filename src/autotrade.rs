@@ -243,7 +243,9 @@ impl AlgoState {
         Ok(())
     }
     pub fn note(&mut self, msg: impl Into<String>) {
-        self.log.insert(0, LogLine { time: chrono::Local::now().format("%m-%d %H:%M:%S").to_string(), msg: msg.into() });
+        let msg = msg.into();
+        crate::store::record("algo_log", "", "", &serde_json::json!({ "msg": msg }));
+        self.log.insert(0, LogLine { time: chrono::Local::now().format("%m-%d %H:%M:%S").to_string(), msg });
         self.log.truncate(300);
     }
     /// Realised P&L of trades closed on `day` (US date, YYYY-MM-DD).
@@ -495,6 +497,7 @@ impl Engine {
             pnl.abs()
         ));
         st.positions.remove(k);
+        crate::store::record("algo_trade", Market::of(&trade.symbol).key(), &trade.symbol, &serde_json::to_value(&trade).unwrap_or_default());
         st.trades.push(trade.clone());
         let n = st.trades.len();
         if n > 2000 {

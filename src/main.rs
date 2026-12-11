@@ -228,6 +228,28 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Back up everything (settings, history, models, agent memory) into one encrypted file.
+    /// The passphrase is asked for, or read from $TVSCAN_BACKUP_PASSPHRASE.
+    Backup {
+        /// Folder for the backup file (default: ~/tvscan-backups)
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+        /// Also include the API keys and broker sign-ins stored in the Keychain (encrypted)
+        #[arg(long)]
+        with_keys: bool,
+    },
+    /// Rebuild the data folder from a backup file (the current folder is kept, renamed aside)
+    Restore {
+        file: std::path::PathBuf,
+        /// Only check the file and passphrase, and show what is inside
+        #[arg(long)]
+        check: bool,
+        /// Restore even though tvscan looks like it is running
+        #[arg(long)]
+        force: bool,
+    },
+    /// What the permanent history holds, and today's AI spend
+    History,
 }
 
 #[derive(Subcommand)]
@@ -438,6 +460,9 @@ async fn run() -> Result<()> {
         Cmd::Quant { symbols, json, memory, market } => quant_cmd(&cfg, symbols, json, memory, market).await?,
         Cmd::Idea { symbol } => idea_cmd(&cfg, &symbol).await?,
         Cmd::Algo { symbols, strategies, years, capital, list } => algo_cmd(&cfg, symbols, strategies, years, capital, list).await?,
+        Cmd::Backup { out, with_keys } => backup_cmd(out, with_keys)?,
+        Cmd::Restore { file, check, force } => restore_cmd(&file, check, force)?,
+        Cmd::History => history_cmd(&cfg)?,
     }
     Ok(())
 }
@@ -1304,5 +1329,75 @@ async fn algo_cmd(cfg: &Config, symbols: Vec<String>, strategies: Option<String>
         }
     }
     println!("\n★ recommended (validated, best risk-adjusted)  ✓ validated (profitable in both parts)");
+    Ok(())
+}
+
+fn passphrase(confirm: bool) -> Result<String> {
+    if let Ok(p) = std::env::var("TVSCAN_BACKUP_PASSPHRASE") {
+        if !p.is_empty() {
+            return Ok(p);
+        }
+    }
+    let p = rpassword::prompt_password("Backup passphrase: ")?;
+    if confirm && rpassword::prompt_password("Repeat passphrase: ")? != p {
+        anyhow::bail!("the two passphrases differ");
+    }
+    Ok(p)
+}
+
+fn human_bytes(b: u64) -> String {
+    match b {
+        b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
+        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
+        b => format!("{:.0} KB", b as f64 / 1024.0),
+    }
+}
+
+fn backup_cmd(out: Option<std::path::PathBuf>, with_keys: bool) -> Result<()> {
+    let out = out.or_else(tvscan::backup::default_out_dir).context("no home directory")?;
+    let pass = passphrase(true)?;
+    let (file, m) = tvscan::backup::backup(&out, &pass, with_keys)?;
+    let size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+    println!("Backed up {} files ({} before compression) to\n  {}\n  ({} encrypted)", m.files, human_bytes(m.bytes), file.display(), human_bytes(size));
+    if with_keys {
+        println!("Included {} Keychain item(s): {}", m.keys.len(), m.keys.join(", "));
+    }
+    println!("Keep the passphrase safe: without it the backup cannot be opened. Restore with `tvscan restore <file>`.");
+    Ok(())
+}
+
+fn restore_cmd(file: &std::path::Path, check: bool, force: bool) -> Result<()> {
+    let pass = passphrase(false)?;
+    if check {
+        let m = tvscan::backup::inspect(file, &pass)?;
+        println!("OK: backup from {} (tvscan {}), {} files, {}{}.", m.created, m.tvscan_version, m.files, human_bytes(m.bytes), if m.with_keys { format!(", with {} Keychain item(s)", m.keys.len()) } else { String::new() });
+        return Ok(());
+    }
+    if !force && tvscan::backup::app_recently_active(120) {
+        anyhow::bail!("tvscan looks like it is running (the algo saved its state in the last 2 minutes). Quit it first, or pass --force.");
+    }
+    let r = tvscan::backup::restore(file, &pass)?;
+    println!("Restored {} files into {}.", r.files, r.data_dir.display());
+    if let Some(p) = r.previous {
+        println!("The previous data folder was kept at {}.", p.display());
+    }
+    if r.keys > 0 {
+        println!("Put {} item(s) back in the Keychain.", r.keys);
+    }
+    Ok(())
+}
+
+fn history_cmd(cfg: &Config) -> Result<()> {
+    let p = tvscan::store::db_path().context("no home directory")?;
+    println!("History database: {}", p.display());
+    for (k, n) in tvscan::store::summary()? {
+        println!("  {k:<22} {n:>10}");
+    }
+    let (spent, calls) = tvscan::store::ai_spend_today();
+    let budget = cfg.ai.daily_budget_usd;
+    println!(
+        "AI today: ${spent:.2} estimated over {calls} call(s){}",
+        if budget > 0.0 { format!(" (background budget ${budget:.2})") } else { String::new() }
+    );
     Ok(())
 }

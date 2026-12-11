@@ -873,6 +873,7 @@ impl Memory {
         m
     }
     pub fn save(&self) -> Result<()> {
+        crate::store::record_changed("quant_memory", self.market.key(), "", &serde_json::to_value(self)?);
         if let Some(p) = Self::path_for(self.market) {
             if let Some(d) = p.parent() {
                 std::fs::create_dir_all(d)?;
@@ -1123,6 +1124,7 @@ impl QuantReport {
         serde_json::from_str(&std::fs::read_to_string(Self::path()?).ok()?).ok()
     }
     pub fn save(&self) -> Result<()> {
+        crate::store::record_changed("quant_plans", "", "", &serde_json::to_value(self)?);
         if let Some(p) = Self::path() {
             if let Some(d) = p.parent() {
                 std::fs::create_dir_all(d)?;

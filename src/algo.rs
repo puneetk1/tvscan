@@ -927,6 +927,20 @@ pub async fn backtest_all(http: &reqwest::Client, keys: &[String], symbols: &[St
     let now = chrono::Utc::now().timestamp();
     let mut out: Vec<BtResult> = keys.iter().map(|k| backtest(k, &data, symbols, years, capital, now)).collect();
     rank(&mut out);
+    for r in &out {
+        crate::store::record(
+            "backtest",
+            "",
+            "",
+            &serde_json::json!({
+                "strategy": r.key, "symbols": r.symbols, "years": r.years, "capital": capital, "start": r.start, "end": r.end,
+                "return_pct": r.total_ret_pct, "buy_hold_pct": r.buy_hold_pct, "trades": r.trades, "win_rate": r.win_rate,
+                "profit_factor": r.profit_factor, "max_dd_pct": r.max_dd_pct, "sharpe": r.sharpe,
+                "first_part_pct": r.first_part_pct, "last_part_pct": r.last_part_pct, "validated": r.validated, "recommended": r.recommended,
+                "per_symbol": r.per_symbol,
+            }),
+        );
+    }
     out
 }
 

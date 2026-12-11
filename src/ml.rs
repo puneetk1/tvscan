@@ -567,7 +567,14 @@ impl Model {
     pub fn save(&self) -> Result<PathBuf> {
         let p = Self::path().context("no home directory")?;
         std::fs::create_dir_all(p.parent().unwrap())?;
-        std::fs::write(&p, serde_json::to_vec(self)?)?;
+        let bytes = serde_json::to_vec(self)?;
+        // Keep every trained model, so any past model can be reloaded and compared.
+        let hist = p.parent().unwrap().join("history");
+        std::fs::create_dir_all(&hist)?;
+        let name = format!("daily-{}.json", chrono::DateTime::from_timestamp(self.report.trained_at, 0).map(|d| d.format("%Y%m%d-%H%M%S").to_string()).unwrap_or_else(|| self.report.trained_at.to_string()));
+        std::fs::write(hist.join(&name), &bytes)?;
+        crate::store::record("model_trained", "", "", &serde_json::json!({ "file": format!("models/history/{name}"), "version": self.version, "report": &self.report }));
+        std::fs::write(&p, &bytes)?;
         Ok(p)
     }
     /// (P(long 2:1 works), P(short 2:1 works)) for the last bar.

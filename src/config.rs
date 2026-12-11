@@ -84,6 +84,15 @@ pub struct AiCfg {
     pub agent_interval_min: u64,
     /// Also run a Claude analysis automatically when the agent sees a BUY/SELL signal
     pub agent_uses_claude: bool,
+    /// Model for background agents (Agent pool, chart agent). "" = Claude Haiku 5.5 when the
+    /// provider is Anthropic, otherwise the main model. Background calls also skip web search
+    /// and use low effort.
+    pub background_model: String,
+    /// Pause background AI calls once today's estimated AI spend reaches this many US$
+    /// (0 = no limit). Questions you ask yourself always go through.
+    pub daily_budget_usd: f64,
+    /// Reuse the answer to an identical AI request for this many hours (0 = never)
+    pub cache_hours: f64,
 }
 
 impl Default for AiCfg {
@@ -98,6 +107,9 @@ impl Default for AiCfg {
             auto_agent: true,
             agent_interval_min: 2,
             agent_uses_claude: false,
+            background_model: String::new(),
+            daily_budget_usd: 5.0,
+            cache_hours: 6.0,
         }
     }
 }
@@ -476,17 +488,24 @@ impl Config {
         if let Some(d) = p.parent() {
             std::fs::create_dir_all(d)?;
         }
-        std::fs::write(&p, toml::to_string_pretty(self)?)?;
+        let text = toml::to_string_pretty(self)?;
+        crate::store::record_changed("config", "", "", &serde_json::json!({ "toml": text }));
+        std::fs::write(&p, text)?;
         Ok(p)
     }
 
-    /// ~/.config/tvscan (models, journal, agent weights live here too).
+    /// The data folder: $TVSCAN_HOME if set, else ~/.config/tvscan. Settings, history
+    /// (tvscan.db), models, journals and agent memory all live here, so copying or restoring
+    /// this one folder moves the whole of tvscan.
     pub fn data_dir() -> Option<PathBuf> {
+        if let Some(h) = std::env::var_os("TVSCAN_HOME").filter(|h| !h.is_empty()) {
+            return Some(PathBuf::from(h));
+        }
         dirs::home_dir().map(|h| h.join(".config").join("tvscan"))
     }
 
     pub fn user_path() -> Option<PathBuf> {
-        dirs::home_dir().map(|h| h.join(".config").join("tvscan").join("config.toml"))
+        Self::data_dir().map(|d| d.join("config.toml"))
     }
 
     /// Load config: explicit path > ./tvscan.toml > ~/.config/tvscan/config.toml > built-in.

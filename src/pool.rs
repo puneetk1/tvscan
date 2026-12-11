@@ -355,7 +355,9 @@ impl Pool {
     }
 
     pub fn log(&self, msg: impl Into<String>) {
-        let line = format!("{} {}", chrono::Local::now().format("%H:%M:%S"), msg.into());
+        let msg = msg.into();
+        crate::store::record("pool_log", "", "", &serde_json::json!({ "msg": msg }));
+        let line = format!("{} {}", chrono::Local::now().format("%H:%M:%S"), msg);
         let mut s = self.st();
         s.log.insert(0, line);
         s.log.truncate(300);
@@ -363,8 +365,10 @@ impl Pool {
 
     /// Record one agent action in the activity feed.
     pub fn act(&self, role: Role, kind: &'static str, text: impl Into<String>) {
+        let text = text.into();
+        crate::store::record("pool_activity", "", "", &serde_json::json!({ "role": format!("{role:?}"), "kind": kind, "text": text }));
         let mut s = self.st();
-        s.activity.push_front(Activity { ts: now(), role, kind, text: text.into() });
+        s.activity.push_front(Activity { ts: now(), role, kind, text });
         s.activity.truncate(500);
     }
 
@@ -600,7 +604,7 @@ impl Pool {
         // Strategist (Claude): explain the approved ones.
         if cfg.pool.use_claude {
             for e in evaluated.iter_mut().filter(|e| e.proposed) {
-                let opts = crate::ai::AiOptions::from_cfg(&cfg.ai);
+                let opts = crate::ai::AiOptions::background_from_cfg(&cfg.ai);
                 let ctx = serde_json::json!({ "proposal": &e, "note": "Votes are from a rule-based technician, a random-forest model (probabilities vs base rates) and a news/sentiment analyst, weighted by each agent's track record." });
                 let q = format!("Our agent pool proposes a {} trade in {}. Interpret the votes and model outputs, check for anything the agents missed, and say whether you agree.", e.side, e.symbol);
                 match self.on_worker(crate::ai::analyze(self.sc.http(), &opts, None, &ctx, &q)).await {

@@ -57,7 +57,22 @@ pub struct AiReport {
     pub model: String,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    #[serde(default)]
+    pub web_searches: u64,
+    /// Estimated cost in US$ (0 when the provider's prices are unknown or it runs locally).
+    #[serde(default)]
+    pub cost_usd: f64,
+    /// Served from tvscan's answer cache (no cost).
+    #[serde(default)]
+    pub cached: bool,
 }
+
+/// Model used for background agents when none is set (Anthropic provider).
+pub const BACKGROUND_MODEL: &str = "claude-haiku-5-5";
 
 pub struct AiOptions {
     /// Provider id from [`PROVIDERS`] ("anthropic", "openai", "ollama", "custom", …).
@@ -67,17 +82,55 @@ pub struct AiOptions {
     pub model: String,
     pub effort: String,
     pub web_search: bool,
+    /// A background agent's call (counts against the daily budget).
+    pub background: bool,
+    /// Reuse an identical answer for this many hours (0 = never).
+    pub cache_hours: f64,
+    /// Daily budget in US$ for background calls (0 = no limit).
+    pub budget_usd: f64,
 }
 
 impl Default for AiOptions {
     fn default() -> Self {
-        Self { provider: "anthropic".into(), base_url: String::new(), model: DEFAULT_MODEL.into(), effort: "medium".into(), web_search: true }
+        Self {
+            provider: "anthropic".into(),
+            base_url: String::new(),
+            model: DEFAULT_MODEL.into(),
+            effort: "medium".into(),
+            web_search: true,
+            background: false,
+            cache_hours: 0.0,
+            budget_usd: 0.0,
+        }
     }
 }
 
 impl AiOptions {
+    /// For questions you ask yourself: your chosen model, effort and web search.
     pub fn from_cfg(c: &crate::config::AiCfg) -> Self {
-        Self { provider: c.provider.clone(), base_url: c.base_url.clone(), model: c.model.clone(), effort: c.effort.clone(), web_search: c.web_search }
+        Self {
+            provider: c.provider.clone(),
+            base_url: c.base_url.clone(),
+            model: c.model.clone(),
+            effort: c.effort.clone(),
+            web_search: c.web_search,
+            background: false,
+            cache_hours: c.cache_hours.max(0.0),
+            budget_usd: c.daily_budget_usd.max(0.0),
+        }
+    }
+
+    /// For background agents: the cheaper background model, low effort, no web search, and
+    /// paused once the daily budget is spent.
+    pub fn background_from_cfg(c: &crate::config::AiCfg) -> Self {
+        let model = if !c.background_model.trim().is_empty() {
+            c.background_model.trim().to_string()
+        } else if provider(&c.provider).api == Api::Anthropic {
+            BACKGROUND_MODEL.to_string()
+        } else {
+            c.model.clone()
+        };
+        Self { model, effort: "low".into(), web_search: false, background: true, ..Self::from_cfg(c) }
     }
 
     pub fn provider(&self) -> &'static Provider {
@@ -172,8 +225,97 @@ pub fn ready(opts: &AiOptions) -> bool {
     }
 }
 
-/// Run one system + user prompt through the chosen provider.
+/// Estimated Anthropic prices per million tokens: (input, output, cache read). Cache writes
+/// (5-minute) cost 1.25x input; web searches US$10 per 1,000. Prices as of Nov 2026.
+pub fn price_per_mtok(model: &str) -> Option<(f64, f64, f64)> {
+    const TABLE: &[(&str, (f64, f64, f64))] = &[
+        ("claude-opus-5-5", (4.0, 20.0, 0.20)),
+        ("claude-sonnet-5-5", (2.0, 10.0, 0.10)),
+        ("claude-haiku-5-5", (0.10, 0.50, 0.01)),
+        ("claude-fable-5-2", (8.0, 40.0, 0.20)),
+        ("claude-mythos-5-2", (8.0, 40.0, 0.20)),
+        ("claude-fable-5-1", (10.0, 50.0, 0.25)),
+        ("claude-fable-5", (10.0, 50.0, 0.25)),
+        ("claude-opus-5", (5.0, 25.0, 0.50)),
+        ("claude-sonnet-5", (2.0, 10.0, 0.20)),
+        ("claude-opus-4", (5.0, 25.0, 0.50)),
+        ("claude-sonnet-4", (3.0, 15.0, 0.30)),
+        ("claude-haiku-4-5", (1.0, 5.0, 0.10)),
+    ];
+    TABLE.iter().find(|(k, _)| model.starts_with(k)).map(|(_, p)| *p)
+}
+
+/// Estimated cost of one report in US$ (0 when the model's prices are unknown).
+pub fn estimate_cost(r: &AiReport) -> f64 {
+    let Some((i, o, cr)) = price_per_mtok(&r.model) else { return 0.0 };
+    (r.input_tokens as f64 * i + r.cache_write_tokens as f64 * i * 1.25 + r.cache_read_tokens as f64 * cr + r.output_tokens as f64 * o) / 1e6 + r.web_searches as f64 * 0.01
+}
+
+fn cache_key(opts: &AiOptions, system: &str, user: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for part in [opts.provider.as_str(), opts.model.as_str(), opts.effort.as_str(), if opts.web_search { "web" } else { "" }, system, user] {
+        h.update(part.as_bytes());
+        h.update([0u8]);
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Run one system + user prompt through the chosen provider: reuses an identical recent answer,
+/// holds background calls once the daily budget is spent, and records every call and its
+/// estimated cost in the permanent history.
 pub async fn complete(http: &reqwest::Client, opts: &AiOptions, system: &str, user: &str) -> Result<AiReport> {
+    let purpose = if opts.background { "background" } else { "user" };
+    let key = cache_key(opts, system, user);
+    if opts.cache_hours > 0.0 {
+        if let Some(mut r) = crate::store::ai_cache_get(&key, (opts.cache_hours * 3600.0) as i64).and_then(|s| serde_json::from_str::<AiReport>(&s).ok()) {
+            r.cached = true;
+            crate::store::record_ai(&crate::store::AiCall {
+                purpose: purpose.into(),
+                provider: opts.provider.clone(),
+                model: r.model.clone(),
+                cached: true,
+                question: user.chars().take(4000).collect(),
+                answer: r.text.clone(),
+                ..Default::default()
+            });
+            return Ok(r);
+        }
+    }
+    if opts.background && opts.budget_usd > 0.0 {
+        let (spent, _) = crate::store::ai_spend_today();
+        if spent >= opts.budget_usd {
+            bail!(
+                "Today's AI budget for background agents (US${:.2}) is used up (about US${spent:.2} spent). They pause until midnight; raise the budget in Settings › AI.",
+                opts.budget_usd
+            );
+        }
+    }
+    let mut r = complete_uncached(http, opts, system, user).await?;
+    r.cost_usd = estimate_cost(&r);
+    crate::store::record_ai(&crate::store::AiCall {
+        purpose: purpose.into(),
+        provider: opts.provider.clone(),
+        model: r.model.clone(),
+        input_tokens: r.input_tokens,
+        output_tokens: r.output_tokens,
+        cache_read: r.cache_read_tokens,
+        cache_write: r.cache_write_tokens,
+        web_searches: r.web_searches,
+        cost_usd: r.cost_usd,
+        cached: false,
+        question: user.chars().take(4000).collect(),
+        answer: r.text.clone(),
+    });
+    if opts.cache_hours > 0.0 {
+        if let Ok(s) = serde_json::to_string(&r) {
+            crate::store::ai_cache_put(&key, &s);
+        }
+    }
+    Ok(r)
+}
+
+async fn complete_uncached(http: &reqwest::Client, opts: &AiOptions, system: &str, user: &str) -> Result<AiReport> {
     match opts.provider().api {
         Api::Anthropic => match credential() {
             Some(cred) => call_api(http, &cred, opts, system, user).await,
@@ -276,6 +418,7 @@ async fn call_openai(http: &reqwest::Client, opts: &AiOptions, system: &str, use
         model: v["model"].as_str().unwrap_or(&opts.model).to_string(),
         input_tokens: v["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
         output_tokens: v["usage"]["completion_tokens"].as_u64().unwrap_or(0),
+        ..Default::default()
     })
 }
 
@@ -308,7 +451,7 @@ pub async fn list_models(http: &reqwest::Client, opts: &AiOptions) -> Result<Vec
 /// Send a tiny prompt to check the provider, key and model work. Returns the reply and seconds taken.
 pub async fn test_connection(http: &reqwest::Client, opts: &AiOptions) -> Result<(String, f64)> {
     let t = std::time::Instant::now();
-    let o = AiOptions { web_search: false, effort: "low".into(), ..AiOptions { provider: opts.provider.clone(), base_url: opts.base_url.clone(), model: opts.model.clone(), ..Default::default() } };
+    let o = AiOptions { web_search: false, effort: "low".into(), cache_hours: 0.0, ..AiOptions { provider: opts.provider.clone(), base_url: opts.base_url.clone(), model: opts.model.clone(), ..Default::default() } };
     let r = complete(http, &o, "You are a connection test. Reply with one short line.", "Reply with: tvscan connected").await?;
     Ok((format!("{} · {}", r.model, r.text.lines().next().unwrap_or("").chars().take(80).collect::<String>()), t.elapsed().as_secs_f64()))
 }
@@ -405,7 +548,9 @@ async fn call_api(http: &reqwest::Client, cred: &Credential, opts: &AiOptions, s
             "thinking": { "type": "adaptive" },
             "output_config": { "effort": opts.effort },
             "fallbacks": "default",
-            "system": system,
+            // The instructions are the same on every call: cache them (reads cost a fraction
+            // of normal input). The question and live data come after, uncached.
+            "system": [{ "type": "text", "text": system, "cache_control": { "type": "ephemeral" } }],
             "messages": messages,
         });
         if !tools.is_empty() {
@@ -430,6 +575,9 @@ async fn call_api(http: &reqwest::Client, cred: &Credential, opts: &AiOptions, s
         }
         report.input_tokens += v["usage"]["input_tokens"].as_u64().unwrap_or(0);
         report.output_tokens += v["usage"]["output_tokens"].as_u64().unwrap_or(0);
+        report.cache_read_tokens += v["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+        report.cache_write_tokens += v["usage"]["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+        report.web_searches += v["usage"]["server_tool_use"]["web_search_requests"].as_u64().unwrap_or(0);
         if let Some(m) = v["model"].as_str() {
             report.model = m.to_string();
         }
@@ -508,6 +656,23 @@ pub async fn movers_brief(http: &reqwest::Client, opts: &AiOptions, movers: &Val
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn costs_and_background_model() {
+        let r = AiReport { model: "claude-opus-5-5".into(), input_tokens: 1_000_000, output_tokens: 100_000, cache_read_tokens: 1_000_000, web_searches: 5, ..Default::default() };
+        // 4.00 input + 2.00 output + 0.20 cache read + 0.05 search
+        assert!((estimate_cost(&r) - 6.25).abs() < 1e-9);
+        assert_eq!(estimate_cost(&AiReport { model: "llama3.1".into(), input_tokens: 5, ..Default::default() }), 0.0);
+        let mut c = crate::config::AiCfg::default();
+        let b = AiOptions::background_from_cfg(&c);
+        assert_eq!((b.model.as_str(), b.web_search, b.effort.as_str(), b.background), (BACKGROUND_MODEL, false, "low", true));
+        assert_eq!(AiOptions::from_cfg(&c).model, DEFAULT_MODEL);
+        c.provider = "ollama".into();
+        c.model = "llama3.1".into();
+        assert_eq!(AiOptions::background_from_cfg(&c).model, "llama3.1");
+    }
+
     #[test]
     fn verdict() {
         assert_eq!(super::verdict_of("VERDICT: BUY\nrest"), "BUY");

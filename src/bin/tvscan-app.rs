@@ -819,7 +819,7 @@ impl App {
                                         if flipped && matches!(sig.action, Action::BuyBreakout | Action::SellBreakdown) {
                                             notify("tvscan agent", &format!("{} {} (score {:.0})", r.ticker, sig.action.label(), sig.score));
                                             if c.ai.agent_uses_claude {
-                                                let opts = AiOptions::from_cfg(&c.ai);
+                                                let opts = AiOptions::background_from_cfg(&c.ai);
                                                 let q = format!("The tvscan agent flagged {} as {}. Confirm or reject it.", r.ticker, sig.action.label());
                                                 if let Ok(rep) = ai::analyze(sc.http(), &opts, None, &r.context(), &q).await {
                                                     ev.ai = Some(rep);
@@ -4607,6 +4607,23 @@ impl App {
                         ui.selectable_value(&mut self.edit.ai.skill, s.name.clone(), &s.name).on_hover_text(&s.description);
                     }
                 });
+                ui.end_row();
+                ui.label("Background model").on_hover_text(
+                    "Used by agents that run on their own (Agent pool, chart agent). They also skip web search and use low effort. \
+                     Questions you ask yourself use the model above.",
+                );
+                let auto = if p.api == ai::Api::Anthropic { format!("automatic ({})", ai::BACKGROUND_MODEL) } else { "automatic (same as above)".to_string() };
+                ui.add(egui::TextEdit::singleline(&mut self.edit.ai.background_model).hint_text(auto).desired_width(220.0));
+                ui.end_row();
+                ui.label("Daily AI budget").on_hover_text("Background agents pause for the rest of the day once today's estimated AI spend reaches this. 0 = no limit. Your own questions always go through.");
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut self.edit.ai.daily_budget_usd).range(0.0..=1000.0).speed(0.5).prefix("US$").max_decimals(2));
+                    let (spent, calls) = tvscan::store::ai_spend_today();
+                    ui.label(RichText::new(format!("today: about US${spent:.2} over {calls} call(s)")).weak());
+                });
+                ui.end_row();
+                ui.label("Reuse answers").on_hover_text("An identical AI request (same question and same data) within this time gets the saved answer, at no cost. 0 = always ask again.");
+                ui.add(egui::DragValue::new(&mut self.edit.ai.cache_hours).range(0.0..=48.0).speed(0.25).suffix(" h").max_decimals(1));
                 ui.end_row();
             });
             if self.edit.ai.provider != before {
