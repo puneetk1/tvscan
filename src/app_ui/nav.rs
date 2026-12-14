@@ -69,6 +69,7 @@ pub(crate) const NAV: &[(&str, &[NavItem])] = &[
         &[
             NavItem { tab: Tab::Alerts, icon: "🔔", name: "Alerts", hint: "Every LONG / SHORT idea in one place, with entry, stop, target and hold time" },
             NavItem { tab: Tab::Trade, icon: "💱", name: "Orders & positions", hint: "Connect your broker, see positions and orders, and place an order" },
+            NavItem { tab: Tab::Review, icon: "🩺", name: "Position review", hint: "Hold, take profit, tighten the stop or exit: each open position checked against the chart, strategies and news" },
             NavItem { tab: Tab::Algo, icon: "⚙", name: "Algo trading", hint: "Backtest strategies and let the auto-trader run them" },
         ],
     ),
@@ -141,6 +142,11 @@ pub(crate) fn page_info(t: Tab) -> (&'static str, &'static str, Horizon) {
             Horizon::Both,
         ),
         Tab::Trade => ("Orders & positions", "Connect your broker (Interactive Brokers, moomoo, Tiger, Saxo or Alpaca directly; CommSec, nabtrade, CMC, Robinhood and others with a prepared order), see positions and open orders, and place orders. Nothing is sent until you review and confirm it.", Horizon::None),
+        Tab::Review => (
+            "Position review",
+            "Every open position checked against the daily chart, tvscan's strategies, the news and analysts: hold, take profit, tighten the stop or exit, with the reasons and a suggested stop and target. Advice only: nothing is sent to the broker from this page.",
+            Horizon::Swing,
+        ),
         Tab::Algo => (
             "Algo trading",
             "Backtest strategies on your stocks, then let the auto-trader run them in a simulated, paper or live account. It checks every 30 seconds and trades only after you press Start.",

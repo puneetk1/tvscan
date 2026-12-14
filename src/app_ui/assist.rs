@@ -38,6 +38,7 @@ fn tab_name(t: Tab) -> &'static str {
         Tab::Learning => "Learning",
         Tab::Trade => "Trade",
         Tab::Alerts => "Alerts",
+        Tab::Review => "Position review",
         Tab::Algo => "Algo Trading",
         Tab::Settings => "Settings",
         Tab::License => "Licence",
@@ -164,6 +165,9 @@ impl App {
                 "order_ticket": { "symbol": self.ticket.symbol, "side": format!("{:?}", self.ticket.side), "type": format!("{:?}", self.ticket.order_type),
                     "qty": self.ticket.quantity, "limit": self.ticket.limit_price, "stop_loss": self.ticket.stop_loss, "take_profit": self.ticket.take_profit },
             }),
+            Tab::Review => json!({
+                "review": g.review.as_ref().map(|r| json!({ "source": r.source, "reviews": val(&r.reviews, 40) })),
+            }),
             Tab::Alerts => json!({
                 "idea": g.idea.as_ref().map(|i| json!({
                     "symbol": i.symbol, "company": i.company, "price": i.price, "verdict": i.verdict, "confidence": i.confidence,
@@ -233,6 +237,7 @@ impl App {
                             Tab::Flow => "e.g. Is this level being absorbed? Where would you put the stop?",
                             Tab::Trade => "e.g. How much am I risking on my open positions?",
                             Tab::Alerts => "e.g. Should I take this trade?",
+                            Tab::Review => "e.g. Which of my positions is the weakest, and why?",
                             _ => "Ask about this tab… (Enter to send, Shift+Enter for a new line)",
                         }),
                 );

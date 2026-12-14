@@ -55,6 +55,8 @@ mod assist_ui;
 mod agent_ui;
 #[path = "../app_ui/nav.rs"]
 mod nav_ui;
+#[path = "../app_ui/review.rs"]
+mod review_ui;
 #[path = "../app_ui/algo_guide.rs"]
 mod algo_guide_ui;
 #[path = "../app_ui/broker_connect.rs"]
@@ -453,6 +455,7 @@ struct Busy {
     quant: bool,
     idea: bool,
     backtest: bool,
+    review: bool,
 }
 
 /// Something you asked the auto-trader to do; it runs on the trader's own loop.
@@ -460,6 +463,15 @@ struct Busy {
 enum AlgoCmd {
     CloseAll,
     Close(String),
+}
+
+/// The last position review (Position review tab).
+#[derive(Clone)]
+struct ReviewRun {
+    at: i64,
+    source: String,
+    live: bool,
+    reviews: Vec<tvscan::review::Review>,
 }
 
 #[derive(Default)]
@@ -494,6 +506,7 @@ struct Shared {
     ib_status: Option<ibkr::Status>,
     ib_accounts: Vec<String>,
     ib_positions: Vec<Position>,
+    review: Option<ReviewRun>,
     ib_orders: Vec<LiveOrder>,
     ib_pending: Option<(String, Vec<String>)>,
     ib_msg: String,
@@ -571,6 +584,7 @@ enum Tab {
     Pool,
     Learning,
     Trade,
+    Review,
     Alerts,
     Algo,
     Settings,
@@ -2305,6 +2319,7 @@ impl eframe::App for App {
                 Tab::Pool => self.ui_pool(ui, ctx),
                 Tab::Learning => self.ui_learning(ui, ctx),
                 Tab::Trade => self.ui_trade(ui, ctx),
+                Tab::Review => self.ui_review(ui, ctx),
                 Tab::Alerts => self.ui_alerts(ui, ctx),
                 Tab::Algo => self.ui_algo(ui, ctx),
                 Tab::Settings => self.ui_settings(ui, ctx),
