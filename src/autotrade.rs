@@ -120,6 +120,47 @@ impl Venue {
     }
 }
 
+/// What flat-by-the-close does with a position on this pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlatBy {
+    /// Not intraday, or not time yet.
+    Keep,
+    /// Send the closing order.
+    Close,
+    /// Due, but the broker doesn't list it on this pass: it may already be closed (its stop or
+    /// target filled, or closed outside tvscan). Sending a closing order could open the opposite
+    /// position, so leave it to the missing-position check.
+    NotListed,
+    /// Due, but the broker's position list couldn't be read: send nothing blind, try next pass.
+    Unconfirmed,
+}
+
+/// Intraday positions are closed from 10 minutes before the close, and any still open from an
+/// earlier day at once. `held` is the broker's list of held codes (None when it couldn't be
+/// read); `sim` means simulated fills, where there is no broker to confirm with.
+fn flat_by(p: &AlgoPos, now: i64, held: Option<&[String]>, sim: bool) -> FlatBy {
+    if !p.intraday {
+        return FlatBy::Keep;
+    }
+    let mk = Market::of(&p.symbol);
+    let d = mk.at(now);
+    let m = d.hour() * 60 + d.minute();
+    if !(m + 10 >= mk.close_min() || mk.at(p.opened).date_naive() != d.date_naive()) {
+        return FlatBy::Keep;
+    }
+    if sim {
+        return FlatBy::Close;
+    }
+    match held {
+        Some(h) if h.contains(&code(&p.symbol)) => FlatBy::Close,
+        // Never seen at the broker: its entry order is still working or was cancelled; the
+        // entry check cancels it, and there is nothing to close.
+        Some(_) if !p.seen => FlatBy::Keep,
+        Some(_) => FlatBy::NotListed,
+        None => FlatBy::Unconfirmed,
+    }
+}
+
 /// The average price a position of `qty` was closed at, from the broker's fills since it opened
 /// (oldest first): the latest sells for a long, the latest buys for a short, up to `qty`. None
 /// when those fills cover less than `qty` (part of the close isn't in the list).
@@ -706,6 +747,35 @@ impl Engine {
         ev
     }
 
+    /// Flat by the close: close intraday positions that are due (see [`flat_by`]). Runs on every
+    /// pass, also when prices or the position list could not be read, so a bad read in the
+    /// last minutes does not carry an intraday trade past the close.
+    async fn flat_by_close(&self, venue: &Venue, st: &mut AlgoState, now: i64, held: Option<&[String]>, ev: &mut Vec<Event>) {
+        let sim = matches!(venue, Venue::Sim);
+        let mut k = 0;
+        while k < st.positions.len() {
+            let p = st.positions[k].clone();
+            match flat_by(&p, now, held, sim) {
+                FlatBy::Close => {
+                    let before = st.positions.len();
+                    self.close(venue, st, k, "flat by the close", ev).await;
+                    if st.positions.len() < before {
+                        continue;
+                    }
+                }
+                FlatBy::Unconfirmed => {
+                    st.note(format!(
+                        "{}: due to close by the close, but {} did not return its positions: sent nothing, trying again next pass.",
+                        p.symbol,
+                        venue.name()
+                    ));
+                }
+                FlatBy::Keep | FlatBy::NotListed => {}
+            }
+            k += 1;
+        }
+    }
+
     /// Close the algo's position in one stock (you pressed Close on the Algo Trading tab).
     pub async fn close_symbol(&self, venue: &Venue, st: &mut AlgoState, sym: &str, reason: &str) -> Vec<Event> {
         let mut ev = vec![];
@@ -970,6 +1040,15 @@ impl Engine {
         let (prices, ext_quote) = match self.quotes(sc, &syms, now, st).await {
             Ok(x) => x,
             Err(e) => {
+                // No prices, but intraday positions still have to be out by the close: confirm
+                // them at the broker and close them at market (the last known price prices a
+                // limit order outside regular hours).
+                let held: Option<Vec<String>> = if matches!(venue, Venue::Sim) {
+                    None
+                } else {
+                    venue.positions().await.ok().map(|bp| bp.iter().filter(|p| p.quantity != 0.0).map(|p| code(&p.symbol)).collect())
+                };
+                self.flat_by_close(venue, st, now, held.as_deref(), &mut ev).await;
                 st.status = format!("Waiting for prices: {e:#}");
                 return ev;
             }
@@ -1053,6 +1132,7 @@ impl Engine {
                     }
                 }
                 Err(e) => {
+                    self.flat_by_close(venue, st, now, None, &mut ev).await;
                     st.status = format!("Could not read positions from {}: {e:#}", venue.name());
                     return ev;
                 }
@@ -1107,19 +1187,8 @@ impl Engine {
             ev.push(Event::Halt { msg });
             ev.extend(self.flatten(venue, st, "daily loss limit").await);
         }
-        // Intraday positions: out 10 minutes before the close.
-        let mut k = 0;
-        while k < st.positions.len() {
-            let p = &st.positions[k];
-            let mk = Market::of(&p.symbol);
-            let d = mk.at(now);
-            let m = d.hour() * 60 + d.minute();
-            if p.intraday && (m + 10 >= mk.close_min() || mk.at(p.opened).date_naive() != d.date_naive()) {
-                self.close(venue, st, k, "flat by the close", &mut ev).await;
-                continue;
-            }
-            k += 1;
-        }
+        // Intraday positions: out 10 minutes before the close (only those the broker still lists).
+        self.flat_by_close(venue, st, now, Some(&held_at_broker), &mut ev).await;
         if st.halted_day == day {
             st.status = "Stopped for today: daily loss limit reached.".into();
             return ev;
@@ -1718,5 +1787,62 @@ mod exit_fill_tests {
     fn a_correction_replaces_the_fill_it_corrects() {
         let fills = vec![f(true, 20.0, 61.00, "x.01"), f(true, 20.0, 61.68, "x.02")];
         assert!(near(exit_fill(&fills, false, 20.0), 61.68));
+    }
+}
+
+#[cfg(test)]
+mod flat_by_tests {
+    use super::{flat_by, AlgoPos, FlatBy};
+    use chrono::TimeZone;
+
+    fn ny(d: u32, h: u32, mi: u32) -> i64 {
+        chrono_tz::America::New_York.with_ymd_and_hms(2026, 12, d, h, mi, 0).unwrap().timestamp()
+    }
+
+    fn pos(intraday: bool, opened: i64) -> AlgoPos {
+        AlgoPos { symbol: "AVGO".into(), intraday, opened, seen: true, qty: 4.0, long: true, ..Default::default() }
+    }
+
+    #[test]
+    fn closes_a_held_intraday_position_from_ten_minutes_before_the_close() {
+        let p = pos(true, ny(15, 10, 0));
+        let held = vec!["AVGO".to_string()];
+        assert_eq!(flat_by(&p, ny(15, 15, 49), Some(&held), false), FlatBy::Keep);
+        assert_eq!(flat_by(&p, ny(15, 15, 50), Some(&held), false), FlatBy::Close);
+        assert_eq!(flat_by(&p, ny(15, 16, 30), Some(&held), false), FlatBy::Close);
+    }
+
+    #[test]
+    fn closes_one_left_over_from_an_earlier_day_at_once() {
+        let p = pos(true, ny(14, 10, 0));
+        assert_eq!(flat_by(&p, ny(15, 9, 40), Some(&["AVGO".to_string()]), false), FlatBy::Close);
+    }
+
+    #[test]
+    fn swing_positions_are_left_alone() {
+        let p = pos(false, ny(15, 10, 0));
+        assert_eq!(flat_by(&p, ny(15, 15, 55), Some(&["AVGO".to_string()]), false), FlatBy::Keep);
+    }
+
+    #[test]
+    fn sends_nothing_blind_when_the_position_list_could_not_be_read() {
+        let p = pos(true, ny(15, 10, 0));
+        assert_eq!(flat_by(&p, ny(15, 15, 55), None, false), FlatBy::Unconfirmed);
+    }
+
+    #[test]
+    fn does_not_close_what_the_broker_no_longer_lists() {
+        // Its stop may have filled at 15:49: a closing sell now would open a short.
+        let p = pos(true, ny(15, 10, 0));
+        assert_eq!(flat_by(&p, ny(15, 15, 55), Some(&[]), false), FlatBy::NotListed);
+        // Never filled at all: nothing to close.
+        let never = AlgoPos { seen: false, ..pos(true, ny(15, 10, 0)) };
+        assert_eq!(flat_by(&never, ny(15, 15, 55), Some(&[]), false), FlatBy::Keep);
+    }
+
+    #[test]
+    fn simulated_positions_close_without_a_broker() {
+        let p = pos(true, ny(15, 10, 0));
+        assert_eq!(flat_by(&p, ny(15, 15, 55), None, true), FlatBy::Close);
     }
 }
