@@ -177,6 +177,9 @@ impl Api {
         }
     }
     pub async fn place(&self, t: &crate::ibkr::Ticket) -> anyhow::Result<crate::ibkr::Outcome> {
+        if crate::futures::is_future(&t.symbol) {
+            anyhow::bail!("{} can't trade futures in tvscan: connect IB Gateway or TWS for futures", self.name());
+        }
         match self {
             Api::Moomoo(m) => m.place(t).await,
             Api::Tiger(x) => x.place(t).await,

@@ -115,7 +115,7 @@ impl Ticket {
             s.push_str(&format!(", take profit {tp:.2}"));
         }
         if let (Some(sl), Some(px)) = (self.stop_loss, self.limit_price) {
-            s.push_str(&format!(". Max loss at stop ≈ ${:.2}", (px - sl).abs() * self.quantity));
+            s.push_str(&format!(". Max loss at stop ≈ ${:.2}", (px - sl).abs() * self.quantity * crate::futures::mult(&self.symbol)));
         }
         s
     }
@@ -255,6 +255,9 @@ impl Ibkr {
     }
 
     pub async fn place(&self, account: &str, t: &Ticket) -> Result<Outcome> {
+        if crate::futures::is_future(&t.symbol) {
+            anyhow::bail!("{} can't trade futures in tvscan: connect IB Gateway or TWS for futures", "The IBKR Client Portal link");
+        }
         t.validate()?;
         let conid = self.conid(&t.symbol).await?;
         let side = if t.side == Side::Buy { "BUY" } else { "SELL" };

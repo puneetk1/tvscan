@@ -55,12 +55,35 @@ impl Timeframe {
 
 /// "NASDAQ:BRK.B" -> "BRK-B", "ASX:BHP" / "BHP.AX" -> "BHP.AX" (Yahoo format)
 pub fn yahoo_symbol(s: &str) -> String {
+    // Futures: "NQ", "NQ1!", "CME_MINI:NQ1!" → "NQ=F".
+    if let Some(f) = crate::futures::spec(s) {
+        return f.key();
+    }
     if crate::market::Market::of(s) == crate::market::Market::Asx {
         return crate::market::qsym(s);
     }
     let s = crate::market::canon(s);
     let b = s.rsplit(':').next().unwrap_or(&s).trim().to_string();
     b.replace('.', "-")
+}
+
+/// Latest price from Yahoo's chart metadata (futures trade nearly around the clock, so this is
+/// live in the pre-market and after hours too).
+pub async fn last_price(http: &reqwest::Client, symbol: &str) -> Result<f64> {
+    let url = format!("https://query1.finance.yahoo.com/v8/finance/chart/{}", yahoo_symbol(symbol));
+    let v: Value = http
+        .get(&url)
+        .query(&[("interval", "1m"), ("range", "1d")])
+        .send()
+        .await
+        .context("quote request failed")?
+        .json()
+        .await
+        .context("bad quote response")?;
+    if let Some(e) = v["chart"]["error"].as_object() {
+        bail!("quote: {}", e.get("description").and_then(|d| d.as_str()).unwrap_or("error"));
+    }
+    v["chart"]["result"][0]["meta"]["regularMarketPrice"].as_f64().filter(|p| *p > 0.0).context("no price in quote")
 }
 
 pub async fn fetch(http: &reqwest::Client, symbol: &str, tf: Timeframe) -> Result<Vec<Bar>> {

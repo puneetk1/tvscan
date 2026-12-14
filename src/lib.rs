@@ -12,6 +12,7 @@ pub mod browser;
 pub mod config;
 pub mod display;
 pub mod feeds;
+pub mod futures;
 pub mod ibkr;
 pub mod indicators;
 pub mod license;

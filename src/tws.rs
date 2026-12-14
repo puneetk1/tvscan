@@ -7,7 +7,7 @@
 use crate::ibkr::{IbkrCfg, LiveOrder, OrderType as TicketType, Outcome, Position, Side, Status, Ticket};
 use anyhow::{bail, Context, Result};
 use ibapi::accounts::PositionUpdate;
-use ibapi::contracts::Contract;
+use ibapi::contracts::{Contract, ContractMonth};
 use ibapi::orders::{Action, Order, OrderOutcome, OrderType, Orders, TimeInForce};
 use ibapi::Client;
 use ibapi::subscriptions::SubscriptionItemStreamExt;
@@ -163,11 +163,14 @@ impl Tws {
                         });
                     }
                 }
-                Ok(Some(Ok(PositionUpdate::End))) | Ok(None) | Err(_) => break,
+                Ok(Some(Ok(PositionUpdate::End))) => return Ok(out),
+                // A list that stops without its end marker is incomplete: never report it as
+                // "nothing held", or open positions look closed.
+                Ok(None) => bail!("IB Gateway ended the position list early"),
+                Err(_) => bail!("IB Gateway did not finish the position list within 5 seconds"),
                 Ok(Some(Err(e))) => return Err(e.into()),
             }
         }
-        Ok(out)
     }
 
     /// Open orders from every client connected to this gateway.
@@ -215,10 +218,15 @@ impl Tws {
         t.validate()?;
         // ASX stocks: SMART routing (IB Gateway rejects direct-routed orders by default, error
         // 10311), pinned to the ASX listing in AUD so IBKR never picks a US namesake.
-        let sym = crate::scanner::bare(&t.symbol).trim_end_matches(".AX").to_string();
-        let contract = match crate::market::Market::of(&t.symbol) {
-            crate::market::Market::Asx => asx_contract(&sym),
-            crate::market::Market::Us => Contract::stock(sym.as_str()).build(),
+        // Futures: the contract month the symbol pins ("MNQ=F@202603"), else IBKR's front month.
+        let contract = if crate::futures::is_future(&t.symbol) {
+            self.future_contract(&t.symbol).await?.0
+        } else {
+            let sym = crate::scanner::bare(&t.symbol).trim_end_matches(".AX").to_string();
+            match crate::market::Market::of(&t.symbol) {
+                crate::market::Market::Asx => asx_contract(&sym),
+                crate::market::Market::Us => Contract::stock(sym.as_str()).build(),
+            }
         };
         let (side, exit) = if t.side == Side::Buy { (Action::Buy, Action::Sell) } else { (Action::Sell, Action::Buy) };
         let tif = if t.tif == "GTC" { TimeInForce::GoodTillCanceled } else { TimeInForce::Day };
@@ -277,6 +285,49 @@ impl Tws {
             OrderOutcome::TimedOut(Some(s)) => Ok(Outcome::Placed { order_id: parent_id.to_string(), status: format!("{}", s.status) }),
             OrderOutcome::TimedOut(None) => Ok(Outcome::Placed { order_id: parent_id.to_string(), status: "sent (no status yet, check Open orders)".into() }),
         }
+    }
+
+    /// A futures contract, fully defined by IBKR, and its month ("202603"). The symbol's pinned
+    /// month ("MNQ=F@202603") when it has one, else the contract IBKR treats as the front month.
+    pub async fn future_contract(&self, sym: &str) -> Result<(Contract, String)> {
+        let (f, month) = crate::futures::parse(sym).with_context(|| format!("{sym} is not a future tvscan knows"))?;
+        let wait = Duration::from_secs(15);
+        let details = match &month {
+            None => {
+                let c = Contract::continuous_futures(f.root).on_exchange(f.exchange).build();
+                tokio::time::timeout(wait, self.client.front_month(&c))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("IB Gateway did not answer the front-month lookup for {}", f.root))?
+                    .with_context(|| format!("IBKR has no front month for {} on {}", f.root, f.exchange))?
+            }
+            Some(m) => {
+                let (y, mo) = (m[..4].parse::<u16>()?, m[4..].parse::<u8>()?);
+                let c = Contract::futures(f.root).expires_in(ContractMonth::new(y, mo)?).on_exchange(f.exchange).build();
+                let rows = tokio::time::timeout(wait, self.client.contract_details(&c).fetch())
+                    .await
+                    .map_err(|_| anyhow::anyhow!("IB Gateway did not answer the contract lookup for {} {m}", f.root))??;
+                rows.into_iter()
+                    .find(|d| d.contract.trading_class.is_empty() || d.contract.trading_class == f.root)
+                    .with_context(|| format!("IBKR lists no {} contract for {m}", f.root))?
+            }
+        };
+        let got = details.contract.last_trade_date_or_contract_month.as_ref().map(|e| e.to_string()).unwrap_or_default();
+        let got: String = got.chars().filter(|c| c.is_ascii_digit()).take(6).collect();
+        if got.len() != 6 {
+            bail!("IBKR returned {} without a contract month", f.root);
+        }
+        if let Some(m) = &month {
+            if &got != m {
+                bail!("IBKR returned {} {got}, not the {m} contract asked for", f.root);
+            }
+        }
+        Ok((details.contract, got))
+    }
+
+    /// IBKR's front-month contract for a future, as its month ("202603").
+    pub async fn front_month(&self, sym: &str) -> Result<String> {
+        let f = crate::futures::spec(sym).with_context(|| format!("{sym} is not a future tvscan knows"))?;
+        Ok(self.future_contract(&f.key()).await?.1)
     }
 
     pub async fn cancel(&self, order_id: &str) -> Result<()> {

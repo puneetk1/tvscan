@@ -15,6 +15,7 @@ use crate::algo::{self, Phase, PosCtx, Series, Sig, Tf};
 use crate::alpaca::Alpaca;
 use crate::bars::{self, Bar};
 use crate::config::AlgoCfg;
+use crate::futures;
 use crate::ibkr::{self, OrderType, Outcome, Position, Side, Ticket};
 use crate::market::{qsym, tv_ticker, Market};
 use crate::scanner::Scanner;
@@ -70,7 +71,23 @@ impl Venue {
             Venue::Api(a) => a.orders().await,
         }
     }
+    /// Can trade futures (IB Gateway / TWS, and simulated fills).
+    pub fn futures(&self) -> bool {
+        matches!(self, Venue::Sim | Venue::Tws(..))
+    }
+    /// The contract month IBKR treats as the front month for a future ("202603"); empty when
+    /// simulated.
+    async fn front_month(&self, sym: &str) -> Result<String> {
+        match self {
+            Venue::Tws(t, _) => t.front_month(sym).await,
+            Venue::Sim => Ok(String::new()),
+            _ => bail!("{} can't trade futures in tvscan: use IBKR (IB Gateway or TWS)", self.name()),
+        }
+    }
     async fn place(&self, t: &Ticket) -> Result<Outcome> {
+        if futures::is_future(&t.symbol) && !self.futures() {
+            bail!("{} can't trade futures in tvscan: use IBKR (IB Gateway or TWS)", self.name());
+        }
         match self {
             Venue::Sim => bail!("simulated"),
             Venue::Alpaca(a) => a.place(t).await,
@@ -96,7 +113,11 @@ impl Venue {
 }
 
 /// Bare exchange code as brokers report it: "BHP.AX" → "BHP", "NASDAQ:AAPL" → "AAPL".
+/// Futures: the root ("MNQ=F" → "MNQ"), as IBKR reports it.
 fn code(sym: &str) -> String {
+    if let Some(f) = futures::spec(sym) {
+        return f.root.to_string();
+    }
     crate::scanner::bare(sym).trim_end_matches(".AX").replace('-', ".")
 }
 
@@ -120,11 +141,40 @@ pub struct AlgoPos {
     /// The broker has shown this position as held (so the entry filled).
     #[serde(default)]
     pub seen: bool,
+    /// Futures: the contract month the position is in ("202603"), so it is closed in that month
+    /// even after the front month rolls. Empty for stocks and simulated futures.
+    #[serde(default)]
+    pub contract: String,
+    /// Passes in a row the broker has not listed this position (it is booked as closed only
+    /// after several, so one bad read never closes it).
+    #[serde(default)]
+    pub missing: u32,
 }
 
 impl AlgoPos {
     pub fn pnl(&self) -> f64 {
-        (self.last - self.entry) * self.qty * if self.long { 1.0 } else { -1.0 }
+        (self.last - self.entry) * self.qty * futures::mult(&self.symbol) * if self.long { 1.0 } else { -1.0 }
+    }
+    /// The symbol to send orders for: the pinned contract month for a future.
+    fn order_symbol(&self) -> String {
+        if futures::is_future(&self.symbol) {
+            futures::order_symbol(&self.symbol, &self.contract)
+        } else {
+            tv_ticker(&self.symbol)
+        }
+    }
+}
+
+/// Passes in a row a position must be missing at the broker before it is booked as closed.
+const GONE_AFTER: u32 = 3;
+
+/// "shares" or "contracts".
+pub fn unit(sym: &str, qty: f64) -> &'static str {
+    match (futures::is_future(sym), qty == 1.0) {
+        (true, true) => "contract",
+        (true, false) => "contracts",
+        (false, true) => "share",
+        (false, false) => "shares",
     }
 }
 
@@ -294,18 +344,26 @@ pub fn today() -> String {
     Market::Us.now().format("%Y-%m-%d").to_string()
 }
 
-/// How many shares the algo buys for a trade at `price` with a stop at `stop`: the smaller of an
-/// equal slice of capital (capital ÷ most positions) and the share count that loses at most
-/// risk_pct of capital at the stop. When that is under one share, the second value says why in
-/// plain words and how much capital these settings would need.
-pub fn size(cfg: &AlgoCfg, mk: Market, price: f64, stop: f64) -> (f64, Option<String>) {
+/// How many shares (or futures contracts) the algo buys for a trade at `price` with a stop at
+/// `stop`: the smaller of an equal slice of capital (capital ÷ most positions) and the count that
+/// loses at most risk_pct of capital at the stop. When that is under one, the second value says
+/// why in plain words and how much capital these settings would need.
+///
+/// A futures contract counts at its full value (price × multiplier) against the slice, the same
+/// as stocks: the algo never uses leverage, whatever margin the broker would allow.
+pub fn size(cfg: &AlgoCfg, sym: &str, price: f64, stop: f64) -> (f64, Option<String>) {
+    let mk = Market::of(sym);
+    let mult = futures::mult(sym);
+    let fut = futures::is_future(sym);
+    let one = if fut { "contract" } else { "share" };
     let cur = mk.currency();
     let fp = |v: f64| format!("{cur}{}", crate::quant::fmt_px(v));
     let capital = cfg.capital_for(mk);
     let n = cfg.max_positions.max(1) as f64;
     let slice = capital / n;
     let risk_cap = capital * cfg.risk_pct / 100.0;
-    let per_share = (price - stop).abs();
+    let per_share = (price - stop).abs() * mult;
+    let price = price * mult;
     if price <= 0.0 || per_share <= 0.0 {
         return (0.0, None);
     }
@@ -315,11 +373,18 @@ pub fn size(cfg: &AlgoCfg, mk: Market, price: f64, stop: f64) -> (f64, Option<St
     }
     let mut why = vec![];
     if price > slice {
-        why.push(format!("1 share costs {} but each position gets {} ({} ÷ {} positions)", fp(price), fp(slice), fp(capital), cfg.max_positions.max(1)));
+        why.push(format!(
+            "1 {one} {} {} but each position gets {} ({} ÷ {} positions)",
+            if fut { "is worth" } else { "costs" },
+            fp(price),
+            fp(slice),
+            fp(capital),
+            cfg.max_positions.max(1)
+        ));
     }
     if per_share > risk_cap {
         why.push(format!(
-            "the stop is {} away per share but a trade may lose at most {} ({}% of {})",
+            "the stop is {} away per {one} but a trade may lose at most {} ({}% of {})",
             fp(per_share),
             fp(risk_cap),
             cfg.risk_pct,
@@ -389,6 +454,14 @@ fn live_prices(rows: Vec<crate::scanner::Row>, now: i64) -> (HashMap<String, f64
     (px, ext)
 }
 
+/// Round to the symbol's price step (a future's tick, else the market's).
+fn round_px(sym: &str, px: f64, up: bool) -> f64 {
+    match futures::spec(sym) {
+        Some(f) => f.round(px, up),
+        None => round_tick(Market::of(sym), px, up),
+    }
+}
+
 fn round_tick(mk: Market, px: f64, up: bool) -> f64 {
     let t = mk.tick(px);
     let q = px / t;
@@ -405,9 +478,56 @@ pub struct Engine {
     ratings: HashMap<String, (Option<f64>, Option<f64>)>,
     /// Daily closes rebuilt from hourly bars per symbol ("Thu 12-10"), when the source had none.
     filled: HashMap<String, String>,
+    /// Futures whose last quote failed (reported once until it works again).
+    quote_errs: HashSet<String>,
+    /// "symbol|strategy" whose price history failed, with the error: logged once, not on every
+    /// pass, so one broken symbol can't push everything else out of the activity log.
+    series_errs: HashMap<String, String>,
+    /// Signals kept for a retry, with the reason, already reported once.
+    retry_noted: HashSet<String>,
 }
 
 impl Engine {
+    /// Live prices: stocks from TradingView (with pre-market / after-hours prices), futures from
+    /// Yahoo (they trade nearly around the clock, so every price counts as an extended-hours one).
+    async fn quotes(&mut self, sc: &Scanner, syms: &[String], now: i64, st: &mut AlgoState) -> Result<(HashMap<String, f64>, HashSet<String>)> {
+        let tickers: Vec<String> = syms.iter().filter(|s| !futures::is_future(s)).map(|s| tv_ticker(s)).collect();
+        let rows = sc.quotes(&tickers).await?;
+        self.ratings = ratings_of(&rows);
+        let (mut px, mut ext) = live_prices(rows, now);
+        // Stocks TradingView has no quote for (new listings like SKHY): Yahoo's last price. It is
+        // the regular-session price, so it does not count as a pre-market / after-hours price.
+        let missing: Vec<String> = syms.iter().filter(|s| !futures::is_future(s) && !px.contains_key(*s)).cloned().collect();
+        for sym in &missing {
+            match bars::last_price(sc.http(), sym).await {
+                Ok(p) => {
+                    px.insert(sym.clone(), p);
+                    self.quote_errs.remove(sym);
+                }
+                Err(e) => {
+                    if self.quote_errs.insert(sym.clone()) {
+                        st.note(format!("{sym}: no live price: {e:#}"));
+                    }
+                }
+            }
+        }
+        for sym in syms.iter().filter(|s| futures::is_future(s)) {
+            match bars::last_price(sc.http(), sym).await {
+                Ok(p) => {
+                    px.insert(sym.clone(), p);
+                    ext.insert(sym.clone());
+                    self.quote_errs.remove(sym);
+                }
+                Err(e) => {
+                    if self.quote_errs.insert(sym.clone()) {
+                        st.note(format!("{sym}: no live price: {e:#}"));
+                    }
+                }
+            }
+        }
+        Ok((px, ext))
+    }
+
     async fn series(&mut self, http: &reqwest::Client, sym: &str, tf: Tf, now: i64) -> Result<Series> {
         let max_age = if tf == Tf::Hourly { 240 } else { 1800 };
         let key = (sym.to_string(), tf);
@@ -421,11 +541,24 @@ impl Engine {
         };
         let fresh = self.cache.get(&key).map(|(t, _)| now - t < max_age && settled(*t)).unwrap_or(false);
         if !fresh {
+            // Futures: hourly bars on the half hour (9:30, 10:30, …) built from 30-minute bars,
+            // so they line up with the session like stock bars do.
+            let hourly = |http: &reqwest::Client| {
+                let http = http.clone();
+                let sym = sym.to_string();
+                async move {
+                    if futures::is_future(&sym) {
+                        bars::fetch_range(&http, &sym, "30m", "1mo").await.map(|b| futures::half_hour_bars(&b))
+                    } else {
+                        bars::fetch_range(&http, &sym, "60m", "1mo").await
+                    }
+                }
+            };
             let b = match tf {
                 Tf::Daily => {
                     let mut d = bars::fetch_range(http, sym, "1d", "2y").await?;
                     // Days the source has no daily close for: rebuild them from hourly bars.
-                    if let Ok(h) = bars::fetch_range(http, sym, "60m", "1mo").await {
+                    if let Ok(h) = hourly(http).await {
                         let filled = algo::fill_daily_from_hourly(&mut d, &h, mk, now);
                         if !filled.is_empty() {
                             let days: Vec<String> = filled.iter().map(|x| x.format("%a %m-%d").to_string()).collect();
@@ -436,7 +569,7 @@ impl Engine {
                     }
                     d
                 }
-                Tf::Hourly => bars::fetch_range(http, sym, "60m", "1mo").await?,
+                Tf::Hourly => hourly(http).await?,
             };
             self.cache.insert(key.clone(), (now, b));
         }
@@ -460,11 +593,11 @@ impl Engine {
             let ext = algo::phase(mk, chrono::Utc::now().timestamp()).extended();
             let px = if p.last > 0.0 { p.last } else { p.entry };
             let t = Ticket {
-                symbol: tv_ticker(&p.symbol),
+                symbol: p.order_symbol(),
                 side: if p.long { Side::Sell } else { Side::Buy },
                 quantity: p.qty,
                 order_type: if ext { OrderType::Limit } else { OrderType::Market },
-                limit_price: ext.then(|| round_tick(mk, px * if p.long { 0.995 } else { 1.005 }, !p.long)),
+                limit_price: ext.then(|| round_px(&p.symbol, px * if p.long { 0.995 } else { 1.005 }, !p.long)),
                 stop_loss: None,
                 take_profit: None,
                 tif: "DAY".into(),
@@ -482,9 +615,13 @@ impl Engine {
         if exit <= 0.0 {
             exit = p.entry;
         }
-        let cost = Market::of(&p.symbol).cost();
-        let gross = (exit - p.entry) * p.qty * if p.long { 1.0 } else { -1.0 };
-        let pnl = gross - cost * (p.entry + exit) * p.qty;
+        let mult = futures::mult(&p.symbol);
+        let gross = (exit - p.entry) * p.qty * mult * if p.long { 1.0 } else { -1.0 };
+        let costs = match futures::spec(&p.symbol) {
+            Some(f) => 2.0 * f.cost_per_side() * p.qty,
+            None => Market::of(&p.symbol).cost() * (p.entry + exit) * p.qty,
+        };
+        let pnl = gross - costs;
         let trade = AlgoTrade {
             symbol: p.symbol.clone(),
             strategy: p.strategy.clone(),
@@ -495,14 +632,15 @@ impl Engine {
             opened: p.opened,
             closed: chrono::Utc::now().timestamp(),
             pnl,
-            pnl_pct: if p.entry > 0.0 { pnl / (p.entry * p.qty) * 100.0 } else { 0.0 },
+            pnl_pct: if p.entry > 0.0 { pnl / (p.entry * p.qty * mult) * 100.0 } else { 0.0 },
             reason: reason.into(),
             venue: p.venue.clone(),
         };
         st.note(format!(
-            "Closed {} {} {} @ {} ({reason}): {}{:.2}",
+            "Closed {} {} {} {} @ {} ({reason}): {}{:.2}",
             if p.long { "long" } else { "short" },
             p.qty,
+            unit(&p.symbol, p.qty),
             p.symbol,
             crate::quant::fmt_px(exit),
             if pnl >= 0.0 { "+" } else { "-" },
@@ -545,12 +683,8 @@ impl Engine {
     pub async fn preview(&mut self, sc: &Scanner, cfg: &AlgoCfg, symbols: &[String], st: &mut AlgoState) {
         let now = chrono::Utc::now().timestamp();
         let syms: Vec<String> = symbols.iter().map(|s| qsym(s)).collect();
-        let tickers: Vec<String> = syms.iter().map(|s| tv_ticker(s)).collect();
-        let prices = match sc.quotes(&tickers).await {
-            Ok(rows) => {
-                self.ratings = ratings_of(&rows);
-                live_prices(rows, now).0
-            }
+        let prices = match self.quotes(sc, &syms, now, st).await {
+            Ok((p, _)) => p,
             Err(_) => HashMap::new(),
         };
         self.build_board(sc, cfg, &syms, st, now, &prices).await;
@@ -652,8 +786,9 @@ impl Engine {
                         row.approx = false;
                         let pending = if p.seen { "" } else { "order working, not filled yet · " };
                         row.next = format!(
-                            "{pending}{} sh @ {} · stop {}{}{} · P&L {:+.2}. Exits on the strategy's exit rule or the stop.",
+                            "{pending}{} {} @ {} · stop {}{}{} · P&L {:+.2}. Exits on the strategy's exit rule or the stop.",
                             p.qty,
+                            if futures::is_future(&p.symbol) { unit(&p.symbol, p.qty) } else { "sh" },
                             px(p.entry),
                             px(p.stop),
                             if p.soft { " (watched by tvscan)" } else { "" },
@@ -717,7 +852,7 @@ impl Engine {
                     }
                 }
                 if row.entry > 0.0 && row.stop > 0.0 {
-                    if let (_, Some(msg)) = size(cfg, mk, row.entry, row.stop) {
+                    if let (_, Some(msg)) = size(cfg, sym, row.entry, row.stop) {
                         if row.state.ends_with("SIGNAL") {
                             row.next = format!("Not traded: {}", msg.trim_start_matches("Too small to trade: "));
                         }
@@ -796,12 +931,8 @@ impl Engine {
                 syms.push(p.symbol.clone());
             }
         }
-        let tickers: Vec<String> = syms.iter().map(|s| tv_ticker(s)).collect();
-        let (prices, ext_quote) = match sc.quotes(&tickers).await {
-            Ok(rows) => {
-                self.ratings = ratings_of(&rows);
-                live_prices(rows, now)
-            }
+        let (prices, ext_quote) = match self.quotes(sc, &syms, now, st).await {
+            Ok(x) => x,
             Err(e) => {
                 st.status = format!("Waiting for prices: {e:#}");
                 return ev;
@@ -824,6 +955,7 @@ impl Engine {
                         let p = st.positions[k].clone();
                         if held_at_broker.contains(&code(&p.symbol)) {
                             st.positions[k].seen = true;
+                            st.positions[k].missing = 0;
                         } else if !p.seen && now - p.opened > 120 {
                             // Never filled: wait up to 30 minutes while the order is working, then cancel it.
                             let mine: Vec<&ibkr::LiveOrder> = open_orders.iter().filter(|o| code(&o.symbol) == code(&p.symbol)).collect();
@@ -844,13 +976,25 @@ impl Engine {
                             continue;
                         }
                         if p.seen && now - p.opened > 120 && !held_at_broker.contains(&code(&p.symbol)) {
-                            // Gone: the stop or the target filled. Book it at whichever is closer.
-                            let px = match p.target {
-                                Some(tg) if (p.last - tg).abs() < (p.last - p.stop).abs() => tg,
-                                _ => p.stop,
+                            // Not listed: book it as closed only after it has been missing for
+                            // GONE_AFTER passes in a row, so one incomplete read closes nothing.
+                            st.positions[k].missing += 1;
+                            if st.positions[k].missing < GONE_AFTER {
+                                k += 1;
+                                continue;
+                            }
+                            // Gone. With stop and target orders at the broker, one of them filled:
+                            // book it at whichever is closer. With no orders there (a stop watched
+                            // by tvscan), it was closed outside tvscan: book it at the last price.
+                            let (px, why) = if p.soft {
+                                (p.last, "no longer held at the broker (closed outside tvscan)")
+                            } else {
+                                match p.target {
+                                    Some(tg) if (p.last - tg).abs() < (p.last - p.stop).abs() => (tg, "target filled at the broker"),
+                                    _ => (p.stop, "stop filled at the broker"),
+                                }
                             };
                             st.positions[k].last = px;
-                            let why = if Some(px) == p.target { "target filled at the broker" } else { "stop filled at the broker" };
                             // Nothing to send: record only.
                             let mut tmp = vec![];
                             self.close(&Venue::Sim, st, k, why, &mut tmp).await;
@@ -957,11 +1101,21 @@ impl Engine {
                 if ph == Phase::Post && minute_of(mk, now) < mk.close_min() + 15 {
                     continue;
                 }
+                let ek = format!("{sym}|{key}");
                 let s = match self.series(sc.http(), sym, info.tf, now).await {
-                    Ok(s) if !s.is_empty() => s,
+                    Ok(s) if !s.is_empty() => {
+                        if self.series_errs.remove(&ek).is_some() {
+                            st.note(format!("{sym}: prices for {} are back.", info.name));
+                        }
+                        s
+                    }
                     Ok(_) => continue,
                     Err(e) => {
-                        st.note(format!("{sym}: no prices for {}: {e:#}", info.name));
+                        let msg = format!("{e:#}");
+                        if self.series_errs.get(&ek) != Some(&msg) {
+                            st.note(format!("{sym}: no prices for {}: {msg} (logged once; it keeps retrying)", info.name));
+                            self.series_errs.insert(ek, msg);
+                        }
                         continue;
                     }
                 };
@@ -981,13 +1135,11 @@ impl Engine {
                     st.acted.insert(ak.clone(), bar_t);
                     continue;
                 }
-                // A signal that arrives before its entry window opens (e.g. 9:30–9:35) waits for it
-                // instead of being thrown away: the bar is marked done only once it was acted on.
+                // A signal is marked done (acted) only once it was traded or turned down for a
+                // lasting reason. One that arrives before its entry window opens (e.g. 9:30–9:35),
+                // or that has no price to trade at yet, waits and is tried again on later passes.
                 let wait_key = format!("{ak}|{bar_t}");
                 let window = entry_window(mk, now, info.tf, ph);
-                if window {
-                    st.acted.insert(ak.clone(), bar_t);
-                }
                 let bar_local = mk.at(bar_t);
                 let label = match info.tf {
                     Tf::Daily => format!("{}{} close", if mk == Market::Us { "" } else { "ASX " }, bar_local.format("%a %m-%d")),
@@ -1010,6 +1162,7 @@ impl Engine {
                     if !window {
                         continue;
                     }
+                    st.acted.insert(ak.clone(), bar_t);
                     if algo::decide(key, &s, i, pc) == Sig::Exit {
                         if let Some(c) = checks.get_mut(&label) {
                             c.2.push(format!("{sym} {} EXIT", info.name));
@@ -1040,36 +1193,65 @@ impl Engine {
                     }
                     continue;
                 }
-                if ph.extended() && !ext_quote.contains(sym) {
-                    st.note(format!("{sym}: {} signal skipped: no {} price yet.", info.name, ph.label()));
+                // Passing problems (no price yet, every position slot in use): keep the signal and
+                // try again on the next pass, saying so once.
+                let price = prices.get(sym).copied().filter(|p| *p > 0.0);
+                let retry = if ph.extended() && !ext_quote.contains(sym) {
+                    Some(format!("no {} price yet; tries again when there is one (at the latest at the regular session)", ph.label()))
+                } else if price.is_none() {
+                    Some("no live price yet; tries again on the next pass".to_string())
+                } else if st.positions.len() >= cfg.max_positions.max(1) {
+                    Some(format!("already {} positions (the most allowed); enters if one closes while the signal still holds", st.positions.len()))
+                } else {
+                    None
+                };
+                if let Some(why) = retry {
+                    if self.retry_noted.insert(format!("{wait_key}|{why}")) {
+                        st.note(format!("{sym}: {} {} signal waiting: {why}.", info.name, if long { "LONG" } else { "SHORT" }));
+                    }
                     continue;
                 }
-                if st.positions.len() >= cfg.max_positions.max(1) {
-                    st.note(format!("{sym}: {} signal skipped: already {} positions (the most allowed).", info.name, st.positions.len()));
-                    continue;
-                }
+                let price = price.unwrap_or_default();
+                // From here on the signal is decided: traded, or turned down for good.
+                st.acted.insert(ak.clone(), bar_t);
                 if held_at_broker.contains(&code(sym)) {
                     st.note(format!("{sym}: skipped: you already hold it at the broker, and the algo never touches your own positions."));
                     continue;
                 }
-                let Some(&price) = prices.get(sym) else { continue };
                 if (long && stop >= price) || (!long && stop <= price) {
                     st.note(format!("{sym}: {} signal skipped: price {} is already past the stop.", info.name, crate::quant::fmt_px(price)));
                     continue;
                 }
                 if let Some(t) = target {
                     if (long && t <= price) || (!long && t >= price) {
+                        st.note(format!("{sym}: {} signal skipped: price {} is already past the target.", info.name, crate::quant::fmt_px(price)));
                         continue;
                     }
                 }
                 // Size: an equal slice of capital, cut so the loss at the stop fits risk_pct.
-                let (qty, too_small) = size(cfg, mk, price, stop);
+                if futures::is_future(sym) && !venue.futures() {
+                    st.note(format!("{sym}: {} signal skipped: {} can't trade futures in tvscan (use IBKR).", info.name, venue.name()));
+                    continue;
+                }
+                let (qty, too_small) = size(cfg, sym, price, stop);
                 if qty < 1.0 {
                     st.note(format!("{sym}: {} signal skipped. {}", info.name, too_small.unwrap_or_else(|| "No valid size.".into())));
                     continue;
                 }
-                let stop = round_tick(mk, stop, !long);
-                let target = target.map(|t| round_tick(mk, t, long));
+                let stop = round_px(sym, stop, !long);
+                let target = target.map(|t| round_px(sym, t, long));
+                // Futures: pin the contract month now, so the position is closed in the same one.
+                let contract = if futures::is_future(sym) {
+                    match venue.front_month(sym).await {
+                        Ok(m) => m,
+                        Err(e) => {
+                            st.note(format!("{sym}: {} signal skipped: could not find the front-month contract: {e:#}", info.name));
+                            continue;
+                        }
+                    }
+                } else {
+                    String::new()
+                };
                 let mut pos = AlgoPos {
                     symbol: sym.clone(),
                     strategy: key.clone(),
@@ -1085,6 +1267,8 @@ impl Engine {
                     venue: venue.name(),
                     soft: false,
                     seen: false,
+                    contract,
+                    missing: 0,
                 };
                 let ext = ph.extended();
                 // No attached stop (after hours, or a broker that can't attach one): tvscan watches it.
@@ -1095,9 +1279,9 @@ impl Engine {
                 } else {
                     // Regular hours: a bracket (entry + stop + target) at the broker. Pre-market and
                     // after hours: brokers take a plain limit order only, and tvscan watches the stop.
-                    let limit = round_tick(mk, price * if long { 1.0 + if ext { 0.003 } else { 0.002 } } else { 1.0 - if ext { 0.003 } else { 0.002 } }, long);
+                    let limit = round_px(sym, price * if long { 1.0 + if ext { 0.003 } else { 0.002 } } else { 1.0 - if ext { 0.003 } else { 0.002 } }, long);
                     let t = Ticket {
-                        symbol: tv_ticker(sym),
+                        symbol: pos.order_symbol(),
                         side: if long { Side::Buy } else { Side::Sell },
                         quantity: qty,
                         order_type: OrderType::Limit,
@@ -1132,7 +1316,8 @@ impl Engine {
                     crate::quant::fmt_px(stop),
                     target.map(|t| format!(", target {}", crate::quant::fmt_px(t))).unwrap_or_default()
                 );
-                st.note(format!("Opened {} {} {}: {why}", if long { "long" } else { "short" }, qty, sym));
+                let what = if pos.contract.is_empty() { sym.clone() } else { format!("{sym} ({})", pos.contract) };
+                st.note(format!("Opened {} {} {} {what}: {why}", if long { "long" } else { "short" }, qty, unit(sym, qty)));
                 if info.tf == Tf::Hourly {
                     st.traded_day.insert(ak, day.clone());
                 }
@@ -1214,22 +1399,50 @@ mod tests {
         assert_eq!(round_tick(Market::Us, 101.234, false), 101.23);
         assert_eq!(code("BHP.AX"), "BHP");
         assert_eq!(code("NYSE:BRK-B"), "BRK.B");
+        assert_eq!(code("MNQ=F"), "MNQ");
+        assert_eq!(round_px("MNQ=F", 25800.3, true), 25800.5);
+        assert_eq!(round_px("AAPL", 101.234, false), 101.23);
+    }
+
+    #[test]
+    fn futures_size_and_pnl() {
+        // MNQ at 25,800 is worth $51,600 a contract: too big for a $20,000 / 6-slot algo.
+        let cfg = AlgoCfg { capital: 20_000.0, max_positions: 6, risk_pct: 1.0, ..Default::default() };
+        let (q, why) = size(&cfg, "MNQ=F", 25_800.0, 25_700.0);
+        assert_eq!(q, 0.0);
+        let why = why.unwrap();
+        assert!(why.contains("1 contract is worth $51,600") || why.contains("1 contract is worth $51600"), "{why}");
+        // $300,000 in one slot, 1% risk ($3,000): slice → 5 contracts, 100-point stop risks $200 each → 15.
+        let big = AlgoCfg { capital: 300_000.0, max_positions: 1, risk_pct: 1.0, ..Default::default() };
+        assert_eq!(size(&big, "MNQ=F", 25_800.0, 25_700.0).0, 5.0);
+        // A 2,000-point stop risks $4,000 a contract: over the $3,000 limit.
+        let (q, why) = size(&big, "MNQ=F", 25_800.0, 23_800.0);
+        assert_eq!(q, 0.0);
+        assert!(why.unwrap().contains("per contract"));
+        // P&L uses $2 a point.
+        let p = AlgoPos { symbol: "MNQ=F".into(), long: true, qty: 3.0, entry: 25_800.0, last: 25_850.0, ..Default::default() };
+        assert_eq!(p.pnl(), 300.0);
+        assert_eq!(p.order_symbol(), "MNQ=F");
+        let p = AlgoPos { contract: "202603".into(), ..p };
+        assert_eq!(p.order_symbol(), "MNQ=F@202603");
+        assert_eq!(unit("MNQ=F", 1.0), "contract");
+        assert_eq!(unit("AAPL", 2.0), "shares");
     }
 
     #[test]
     fn sizing_explains_too_small() {
         let cfg = AlgoCfg { capital: 900.0, max_positions: 4, risk_pct: 1.0, ..Default::default() };
         // CASY-like: $735 share, stop $87 away.
-        let (q, why) = size(&cfg, Market::Us, 735.0, 822.0);
+        let (q, why) = size(&cfg, "AAPL", 735.0, 822.0);
         assert_eq!(q, 0.0);
         let why = why.unwrap();
         assert!(why.contains("1 share costs") && why.contains("stop is") && why.contains("Needs about"), "{why}");
         // Cheap stock, tight stop: fits.
-        let (q, why) = size(&cfg, Market::Us, 20.0, 19.5);
+        let (q, why) = size(&cfg, "AAPL", 20.0, 19.5);
         assert_eq!(q, 11.0);
         assert!(why.is_none());
         // Only the risk limit blocks it.
-        let (q, why) = size(&cfg, Market::Us, 100.0, 120.0);
+        let (q, why) = size(&cfg, "AAPL", 100.0, 120.0);
         assert_eq!(q, 0.0);
         let why = why.unwrap();
         assert!(!why.contains("1 share costs") && why.contains("stop is"), "{why}");
@@ -1245,10 +1458,10 @@ mod tests {
         assert_eq!(cfg.capital_for(Market::Us), 600.0);
         assert_eq!(cfg.capital_for(Market::Asx), 2000.0);
         // A$40 share, A$2 stop: slice A$500 → 12, risk A$20 → 10 shares.
-        assert_eq!(size(&cfg, Market::Asx, 40.0, 38.0).0, 10.0);
+        assert_eq!(size(&cfg, "BHP.AX", 40.0, 38.0).0, 10.0);
         // Same numbers on a US stock: slice US$150 → 3, risk US$6 → 3 shares.
-        assert_eq!(size(&cfg, Market::Us, 40.0, 38.0).0, 3.0);
-        let why = size(&cfg, Market::Asx, 600.0, 500.0).1.unwrap();
+        assert_eq!(size(&cfg, "AAPL", 40.0, 38.0).0, 3.0);
+        let why = size(&cfg, "BHP.AX", 600.0, 500.0).1.unwrap();
         assert!(why.contains("A$") && why.contains("ASX capital (AUD)"), "{why}");
     }
 
@@ -1259,5 +1472,149 @@ mod tests {
         st.trades.push(AlgoTrade { pnl: -50.0, closed: now, ..Default::default() });
         st.positions.push(AlgoPos { long: true, qty: 10.0, entry: 100.0, last: 98.0, ..Default::default() });
         assert_eq!(st.realised_on(&today()) + st.unrealised(), -70.0);
+    }
+}
+
+#[cfg(test)]
+mod live_futures {
+    /// Network check against Yahoo: `cargo test --lib live_futures -- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn futures_prices_load() {
+        let http = reqwest::Client::builder().user_agent("Mozilla/5.0").build().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let mut e = super::Engine::default();
+        for sym in ["MNQ", "NQ"] {
+            let key = crate::market::qsym(sym);
+            let px = crate::bars::last_price(&http, &key).await.unwrap();
+            let d = e.series(&http, &key, super::Tf::Daily, now).await.unwrap();
+            let h = e.series(&http, &key, super::Tf::Hourly, now).await.unwrap();
+            let lb = h.bars.last().unwrap();
+            println!(
+                "{key}: last {px}, {} daily bars (last {}), {} hourly bars (last {})",
+                d.len(),
+                crate::market::Market::Us.at(d.bars.last().unwrap().t).format("%a %m-%d"),
+                h.len(),
+                crate::market::Market::Us.at(lb.t).format("%a %m-%d %H:%M")
+            );
+            assert!(px > 1000.0 && d.len() > 200 && h.len() > 50);
+            assert!(h.bars.iter().all(|b| crate::market::Market::Us.at(b.t).format("%M").to_string() == "30"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod replay_signals {
+    /// Replays the configured strategies over the last weeks of real bars and prints every entry
+    /// they would have taken: `cargo test --lib replay_signals -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore]
+    async fn replay() {
+        use super::{algo, Tf};
+        let http = reqwest::Client::builder().user_agent("Mozilla/5.0").build().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let cfg = crate::config::Config::load(None).map(|(c, _)| c).unwrap_or_default();
+        let mut e = super::Engine::default();
+        let us = crate::market::Market::Us;
+        let mut total = 0;
+        for sym in cfg.algo.symbols.iter().map(|s| crate::market::qsym(s)) {
+            for key in &cfg.algo.strategies {
+                let Some(info) = algo::info(key) else { continue };
+                let Ok(s) = e.series(&http, &sym, info.tf, now).await else { println!("{sym} {key}: no data"); continue };
+                let n = s.len();
+                // Daily: last 30 sessions. Hourly: last 20 sessions (~130 bars).
+                let from = n.saturating_sub(if info.tf == Tf::Daily { 30 } else { 130 });
+                let (mut pos, mut stop, mut opened, mut day_done) = (0i8, 0.0, 0usize, String::new());
+                let mut hits = vec![];
+                for i in from..n {
+                    let b = s.bars[i];
+                    let day = us.at(b.t).format("%m-%d").to_string();
+                    if pos != 0 {
+                        let stopped = if pos > 0 { b.l <= stop } else { b.h >= stop };
+                        let ctx = algo::PosCtx { pos, bars_in: i - opened, traded_today: true };
+                        if stopped || algo::decide(key, &s, i, ctx) == algo::Sig::Exit {
+                            hits.push(format!("{} exit{}", us.at(b.t).format("%m-%d %H:%M"), if stopped { "(stop)" } else { "" }));
+                            pos = 0;
+                        }
+                        continue;
+                    }
+                    let ctx = algo::PosCtx { pos: 0, bars_in: 0, traded_today: day_done == day };
+                    match algo::decide(key, &s, i, ctx) {
+                        algo::Sig::Long { stop: st, .. } => {
+                            pos = 1;
+                            stop = st;
+                            opened = i;
+                            day_done = day.clone();
+                            hits.push(format!("{} LONG", us.at(b.t).format("%m-%d %H:%M")));
+                            total += 1;
+                        }
+                        algo::Sig::Short { stop: st, .. } => {
+                            pos = -1;
+                            stop = st;
+                            opened = i;
+                            day_done = day.clone();
+                            hits.push(format!("{} SHORT", us.at(b.t).format("%m-%d %H:%M")));
+                            total += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                println!("{sym:6} {key:10} {:>6}: {}", if info.tf == Tf::Daily { "daily" } else { "hourly" }, if hits.is_empty() { "—".into() } else { hits.join(", ") });
+            }
+        }
+        println!("entries in the window: {total}");
+    }
+}
+
+#[cfg(test)]
+mod log_once {
+    /// A symbol with no price history is logged once, not on every pass (network:
+    /// `cargo test --lib log_once -- --ignored`).
+    #[tokio::test]
+    #[ignore]
+    async fn missing_prices_logged_once() {
+        let sc = crate::scanner::Scanner::new().unwrap();
+        let cfg = crate::config::AlgoCfg { mode: "sim".into(), strategies: vec!["rsi2".into(), "macd".into()], ..Default::default() };
+        let mut e = super::Engine::default();
+        let mut st = super::AlgoState::default();
+        // Tue 2026-12-08 11:00 ET: regular session.
+        let now = chrono::TimeZone::with_ymd_and_hms(&chrono_tz::America::New_York, 2026, 12, 8, 11, 0, 0).unwrap().timestamp();
+        let syms = vec!["ZZQXNOTREAL".to_string()];
+        for _ in 0..3 {
+            e.tick_at(&sc, &cfg, &syms, &super::Venue::Sim, &mut st, now).await;
+        }
+        let n = st.log.iter().filter(|l| l.msg.contains("no prices")).count();
+        assert_eq!(n, 2, "one line per strategy, not per pass: {:?}", st.log);
+    }
+}
+
+#[cfg(test)]
+mod signal_retry {
+    /// A signal with no price to trade at is kept and tried again, not marked done (network for
+    /// the quote lookup: `cargo test --lib signal_retry -- --ignored`).
+    #[tokio::test]
+    #[ignore]
+    async fn signal_without_price_is_kept() {
+        use super::{Bar, Tf};
+        let sc = crate::scanner::Scanner::new().unwrap();
+        let cfg = crate::config::AlgoCfg { mode: "sim".into(), strategies: vec!["donchian".into()], extended_hours: true, ..Default::default() };
+        let ny = |d: u32, h: u32, m: u32| chrono::TimeZone::with_ymd_and_hms(&chrono_tz::America::New_York, 2026, 12, d, h, m, 0).unwrap().timestamp();
+        // 60 flat daily bars, then Monday 12-07 closes well above the 20-day high: a LONG breakout.
+        let last = ny(7, 9, 30);
+        let mut bars: Vec<Bar> = (0..60).map(|k| Bar { t: last - (60 - k) * 86_400, o: 100.0, h: 101.0, l: 99.0, c: 100.0, v: 1e6 }).collect();
+        bars.push(Bar { t: last, o: 100.0, h: 111.0, l: 100.0, c: 110.0, v: 1e6 });
+        let sym = "ZZQXNOPRICE".to_string();
+        let mut e = super::Engine::default();
+        let mut st = super::AlgoState::default();
+        for (k, now) in [ny(8, 6, 0), ny(8, 6, 1), ny(8, 10, 0), ny(8, 10, 1)].into_iter().enumerate() {
+            e.cache.insert((sym.clone(), Tf::Daily), (now, bars.clone()));
+            e.tick_at(&sc, &cfg, &[sym.clone()], &super::Venue::Sim, &mut st, now).await;
+            assert!(!st.acted.contains_key(&format!("{sym}|donchian")), "pass {k}: the signal was thrown away: {:?}", st.log);
+        }
+        let waits: Vec<&String> = st.log.iter().map(|l| &l.msg).filter(|m| m.contains("signal waiting")).collect();
+        // Pre-market: "no pre-market price yet" once; regular session: "no live price yet" once.
+        assert_eq!(waits.len(), 2, "{waits:?}");
+        assert!(waits.iter().any(|m| m.contains("pre-market")) && waits.iter().any(|m| m.contains("no live price")), "{waits:?}");
+        assert!(st.positions.is_empty());
     }
 }

@@ -185,6 +185,9 @@ impl Alpaca {
     }
 
     pub async fn place(&self, t: &Ticket) -> Result<Outcome> {
+        if crate::futures::is_future(&t.symbol) {
+            anyhow::bail!("{} can't trade futures in tvscan: connect IB Gateway or TWS for futures", "Alpaca");
+        }
         t.validate()?;
         if crate::market::Market::of(&t.symbol) != crate::market::Market::Us {
             anyhow::bail!("Alpaca trades US stocks only: place ASX orders through Interactive Brokers or your own broker");

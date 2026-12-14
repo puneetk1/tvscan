@@ -251,8 +251,11 @@ impl AlgoCfg {
     /// May strategy `key` trade `sym`?
     pub fn allows(&self, sym: &str, key: &str) -> bool {
         self.pairs.is_empty() || {
-            let want = format!("{}|{}", crate::market::qsym(sym), key);
-            self.pairs.iter().any(|p| p.eq_ignore_ascii_case(&want))
+            let want = crate::market::qsym(sym);
+            self.pairs.iter().any(|p| match p.rsplit_once('|') {
+                Some((s, k)) => k.trim().eq_ignore_ascii_case(key) && crate::market::qsym(s).eq_ignore_ascii_case(&want),
+                None => false,
+            })
         }
     }
 }

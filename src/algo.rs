@@ -294,12 +294,19 @@ pub fn fill_daily_from_hourly(daily: &mut Vec<Bar>, hourly: &[Bar], mk: Market, 
     filled
 }
 
-/// Drop today's daily bar while the market is still open (it is not a finished bar yet).
+/// Drop today's daily bar while the market is still open (it is not a finished bar yet), and any
+/// bar dated after today (futures start the next day's bar at 18:00 ET).
 fn complete_daily(b: &[Bar], mk: Market, now: i64) -> Vec<Bar> {
     let n = mk.at(now);
     let today = n.date_naive();
     let open = n.hour() * 60 + n.minute() < mk.close_min();
-    b.iter().copied().filter(|x| !(open && mk.at(x.t).date_naive() == today)).collect()
+    b.iter()
+        .copied()
+        .filter(|x| {
+            let d = mk.at(x.t).date_naive();
+            d < today || (d == today && !open)
+        })
+        .collect()
 }
 
 impl Series {

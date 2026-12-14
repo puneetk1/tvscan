@@ -416,6 +416,10 @@ pub fn canon(ticker: &str) -> String {
 }
 
 pub fn qsym(ticker: &str) -> String {
+    // Futures go by Yahoo's key, "NQ=F", whichever way they were written.
+    if let Some(f) = crate::futures::spec(ticker) {
+        return f.key();
+    }
     let t = canon(ticker);
     let bare = t.rsplit(':').next().unwrap_or(&t).trim().to_string();
     match Market::of(&t) {
@@ -426,6 +430,10 @@ pub fn qsym(ticker: &str) -> String {
 
 /// TradingView ticker for a key or ticker: "BHP.AX" → "ASX:BHP"; others unchanged.
 pub fn tv_ticker(sym: &str) -> String {
+    // Futures: TradingView's continuous front month, "CME_MINI:NQ1!".
+    if let Some(f) = crate::futures::spec(sym) {
+        return f.tv();
+    }
     let t = canon(sym);
     match t.strip_suffix(".AX") {
         Some(b) => format!("ASX:{}", b.rsplit(':').next().unwrap_or(b)),
@@ -463,6 +471,14 @@ mod tests {
         assert_eq!(Market::of("NYSE:ASX"), Market::Us);
         assert_eq!(crate::scanner::bare("VAS:ASX"), "VAS");
         assert_eq!(crate::bars::yahoo_symbol("GEAR:ASX"), "GEAR.AX");
+        // Futures.
+        assert_eq!(qsym("MNQ"), "MNQ=F");
+        assert_eq!(qsym("CME_MINI:NQ1!"), "NQ=F");
+        assert_eq!(tv_ticker("NQ=F"), "CME_MINI:NQ1!");
+        assert_eq!(Market::of("MNQ=F"), Market::Us);
+        assert_eq!(crate::bars::yahoo_symbol("MNQ"), "MNQ=F");
+        assert_eq!(crate::bars::yahoo_symbol("CME_MINI:MNQ1!"), "MNQ=F");
+        assert_eq!(qsym("ES"), "ES");
     }
 
     #[test]
