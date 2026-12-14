@@ -483,6 +483,31 @@ pub fn from_algo_state() -> Vec<Holding> {
         .collect()
 }
 
+/// Read the account's positions from IB Gateway now, for the review. A failed or incomplete read
+/// is an error, never an empty list, so open positions are not shown as "nothing held".
+/// Returns the account used and its positions.
+pub async fn tws_positions(t: &crate::tws::Tws, pref_account: &str) -> anyhow::Result<(String, Vec<crate::ibkr::Position>)> {
+    // Right after connecting, IB Gateway can answer the account list empty: ask a few times.
+    let mut accts = vec![];
+    for i in 0..3 {
+        accts = t.accounts().await?;
+        if !accts.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500 * (i + 1))).await;
+    }
+    let acct = if !pref_account.is_empty() && accts.iter().any(|a| a == pref_account) { pref_account.to_string() } else { accts.first().cloned().unwrap_or_default() };
+    if acct.is_empty() {
+        anyhow::bail!("IB Gateway returned no account");
+    }
+    // One retry: a busy gateway can miss the 5-second window once.
+    let pos = match t.positions(&acct).await {
+        Ok(p) => p,
+        Err(_) => t.positions(&acct).await?,
+    };
+    Ok((acct, pos))
+}
+
 /// Broker positions, with the algo's stop, target and strategy added where tvscan opened them.
 pub fn from_broker(pos: &[crate::ibkr::Position]) -> Vec<Holding> {
     let algo = from_algo_state();

@@ -25,19 +25,46 @@ fn pnl_text(v: f64) -> String {
 }
 
 impl App {
-    /// Review the open positions in the background: the broker's when connected, else the algo's.
+    /// Review the open positions in the background. With IB Gateway, positions are read live each
+    /// time (connecting if needed), so the review never works from a stale or failed read.
+    /// Other brokers use the positions the app last loaded; with none, the algo's own record.
     pub(crate) fn run_review(&mut self, ctx: &egui::Context) {
         let (s, http, ctx2) = (self.s.clone(), self.sc.http().clone(), ctx.clone());
-        let (holdings, source, live) = {
+        let c = self.cfg();
+        let tws_mode = c.broker.kind == "ibkr" && c.ibkr.mode == "tws";
+        let snapshot = {
             let mut g = lock(&s);
             g.busy.review = true;
             if g.ib_positions.is_empty() {
-                (tvscan::review::from_algo_state(), "tvscan's algo record: the broker is not connected in this app, so positions opened outside tvscan are not shown".to_string(), false)
+                None
             } else {
-                (tvscan::review::from_broker(&g.ib_positions), "your broker account".to_string(), true)
+                Some(g.ib_positions.clone())
             }
         };
         self.spawn(async move {
+            let (holdings, source, live) = if tws_mode {
+                let existing = lock(&s).tws.clone().filter(|t| t.is_connected());
+                let t = match existing {
+                    Some(t) => Ok(t),
+                    None => Tws::connect(&c.ibkr).await.map(Arc::new).inspect(|t| lock(&s).tws = Some(t.clone())),
+                };
+                match t {
+                    Ok(t) => match tvscan::review::tws_positions(&t, &c.ibkr.account).await {
+                        Ok((acct, pos)) => (
+                            tvscan::review::from_broker(&pos),
+                            format!("IBKR {} {acct}, read live from IB Gateway", if tvscan::ibkr::is_paper(&acct) { "paper" } else { "LIVE" }),
+                            true,
+                        ),
+                        Err(e) => (tvscan::review::from_algo_state(), format!("tvscan's algo record only: could not read your positions from IB Gateway ({e:#}), so positions opened outside tvscan are missing. Re-check in a moment"), false),
+                    },
+                    Err(e) => (tvscan::review::from_algo_state(), format!("tvscan's algo record only: IB Gateway is not reachable ({e:#}), so positions opened outside tvscan are missing. Start IB Gateway, log in, then Re-check"), false),
+                }
+            } else {
+                match snapshot {
+                    Some(p) => (tvscan::review::from_broker(&p), "your broker account".to_string(), true),
+                    None => (tvscan::review::from_algo_state(), "tvscan's algo record: the broker is not connected in this app, so positions opened outside tvscan are not shown".to_string(), false),
+                }
+            };
             let r = tvscan::review::run(&http, &holdings).await;
             let mut g = lock(&s);
             g.review = Some(ReviewRun { at: chrono::Local::now().timestamp(), source, live, reviews: r });
@@ -92,7 +119,7 @@ impl App {
             ui.label(RichText::new("Advice from rules on public data, not a guarantee. Nothing is sent to the broker from this page: use Orders & positions to act.").weak().size(12.0));
             ui.add_space(8.0);
             if rv.is_empty() {
-                ui.label("No open positions.");
+                ui.label(if r.live { "No open positions." } else { "Nothing to review from tvscan's algo record: see the note above." });
                 return;
             }
             let mut sorted: Vec<&Review> = rv.iter().collect();
