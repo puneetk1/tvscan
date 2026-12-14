@@ -22,6 +22,7 @@ pub mod ml;
 pub mod moomoo;
 pub mod movers;
 pub mod research;
+pub mod review;
 pub mod news;
 pub mod oauth;
 pub mod patterns;

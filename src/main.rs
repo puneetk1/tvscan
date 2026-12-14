@@ -228,6 +228,15 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Review open positions: P&L, chart, strategies, news, and hold / take profit / exit advice.
+    /// Reads tvscan's algo positions (or the symbols given as SYM:QTY@COST). Never places orders.
+    Review {
+        /// Optional positions as SYM:QTY@COST (negative QTY for a short), e.g. AAPL:10@180
+        positions: Vec<String>,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Back up everything (settings, history, models, agent memory) into one encrypted file.
     /// The passphrase is asked for, or read from $TVSCAN_BACKUP_PASSPHRASE.
     Backup {
@@ -457,6 +466,7 @@ async fn run() -> Result<()> {
             }
         }
         Cmd::Plan { symbols, json } => plan_cmd(&cfg, symbols, json).await?,
+        Cmd::Review { positions, json } => review_cmd(positions, json).await?,
         Cmd::Quant { symbols, json, memory, market } => quant_cmd(&cfg, symbols, json, memory, market).await?,
         Cmd::Idea { symbol } => idea_cmd(&cfg, &symbol).await?,
         Cmd::Algo { symbols, strategies, years, capital, list } => algo_cmd(&cfg, symbols, strategies, years, capital, list).await?,
@@ -499,6 +509,61 @@ fn stocks_cmd(mut cfg: Config, source: &str, action: StocksCmd) -> Result<()> {
         println!("My stocks ({}): {}", list.len(), list.join(", "));
         println!("{}", "Scan them: tvscan scan -p my_stocks · plans: tvscan plan".dimmed());
     }
+    Ok(())
+}
+
+async fn review_cmd(positions: Vec<String>, json: bool) -> Result<()> {
+    use tvscan::review::{Holding, Verdict};
+    let holdings: Vec<Holding> = if positions.is_empty() {
+        tvscan::review::from_algo_state()
+    } else {
+        positions
+            .iter()
+            .map(|p| -> Result<Holding> {
+                let (sym, rest) = p.split_once(':').context("use SYM:QTY@COST, e.g. AAPL:10@180")?;
+                let (q, c) = rest.split_once('@').context("use SYM:QTY@COST, e.g. AAPL:10@180")?;
+                Ok(Holding { symbol: sym.trim().to_uppercase(), qty: q.trim().parse().context("quantity")?, avg_cost: c.trim().parse().context("cost")?, ..Default::default() })
+            })
+            .collect::<Result<_>>()?
+    };
+    if holdings.is_empty() {
+        bail!("no open positions in tvscan's algo record: pass some, e.g. tvscan review AAPL:10@180 TSLA:-5@250");
+    }
+    let http = reqwest::Client::builder().user_agent("Mozilla/5.0").timeout(std::time::Duration::from_secs(20)).build()?;
+    let reviews = tvscan::review::run(&http, &holdings).await;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&reviews)?);
+        return Ok(());
+    }
+    for r in &reviews {
+        let tag = format!("{:<13}", r.verdict_label);
+        let tag = match r.verdict {
+            Verdict::Hold => tag.green().bold(),
+            Verdict::TakeProfit => tag.cyan().bold(),
+            Verdict::Tighten => tag.yellow().bold(),
+            Verdict::Exit => tag.red().bold(),
+        };
+        let pnl = format!("{:+.2} ({:+.1}%)", r.pnl, r.pnl_pct);
+        println!("{} {:<6} {} {} @ {:.2} → {:.2}  P&L {}  confidence {}%", tag, r.symbol.bold(), r.side, r.qty, r.avg_cost, r.last, if r.pnl >= 0.0 { pnl.green() } else { pnl.red() }, r.confidence);
+        println!("    {}", r.advice);
+        for x in &r.reasons {
+            println!("    • {x}");
+        }
+        for x in &r.risks {
+            println!("    {} {x}", "!".yellow());
+        }
+        if let Some(s) = r.stop {
+            println!("    stop {s:.2} ({}){}", r.stop_why, r.target.map(|t| format!(" · target {t:.2} ({})", r.target_why)).unwrap_or_default());
+        }
+        for h in r.headlines.iter().take(3) {
+            println!("    {} {} ({}h ago)", "›".dimmed(), h.title, h.age_min / 60);
+        }
+        if let Some(e) = &r.error {
+            println!("    {} {e}", "partial:".yellow());
+        }
+        println!();
+    }
+    println!("{}", "Advice only: tvscan has not placed, changed or cancelled any order.".dimmed());
     Ok(())
 }
 
