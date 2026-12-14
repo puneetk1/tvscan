@@ -138,6 +138,20 @@ pub struct Position {
     pub unrealized_pnl: f64,
 }
 
+/// One execution (fill) reported by the broker.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct Fill {
+    pub symbol: String,
+    /// true for a buy, false for a sell.
+    pub bought: bool,
+    pub shares: f64,
+    /// Fill price, before commission.
+    pub price: f64,
+    /// IBKR execution id. A correction keeps the id up to its last "." and raises the part
+    /// after it ("….01" is corrected by "….02").
+    pub exec_id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LiveOrder {
     pub order_id: String,

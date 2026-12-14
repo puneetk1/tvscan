@@ -43,6 +43,7 @@ walkdir = "2"
 feed-rs = "2"
 keyring = { version = "3", features = ["apple-native", "windows-native"] }
 chrono-tz = "0.10"
+time = "0.3"
 eframe = "0.31"
 egui_plot = "0.31"
 egui_extras = "0.31"

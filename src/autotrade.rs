@@ -71,6 +71,14 @@ impl Venue {
             Venue::Api(a) => a.orders().await,
         }
     }
+    /// Fills of `sym` since `since` (unix seconds). Empty where the broker's fills aren't read
+    /// (only IB Gateway / TWS for now).
+    async fn fills(&self, sym: &str, since: i64) -> Result<Vec<ibkr::Fill>> {
+        match self {
+            Venue::Tws(t, acct) => t.fills(acct, &code(sym), since).await,
+            _ => Ok(vec![]),
+        }
+    }
     /// Can trade futures (IB Gateway / TWS, and simulated fills).
     pub fn futures(&self) -> bool {
         matches!(self, Venue::Sim | Venue::Tws(..))
@@ -110,6 +118,34 @@ impl Venue {
             _ => true,
         }
     }
+}
+
+/// The average price a position of `qty` was closed at, from the broker's fills since it opened
+/// (oldest first): the latest sells for a long, the latest buys for a short, up to `qty`. None
+/// when those fills cover less than `qty` (part of the close isn't in the list).
+fn exit_fill(fills: &[ibkr::Fill], long: bool, qty: f64) -> Option<f64> {
+    if qty <= 0.0 {
+        return None;
+    }
+    // A correction replaces the fill with the same id before its last ".".
+    let mut kept: Vec<&ibkr::Fill> = vec![];
+    for f in fills {
+        let key = |x: &ibkr::Fill| x.exec_id.rsplit_once('.').map(|(a, _)| a.to_string()).unwrap_or_else(|| x.exec_id.clone());
+        match kept.iter().position(|k| !f.exec_id.is_empty() && key(k) == key(f)) {
+            Some(i) => kept[i] = f,
+            None => kept.push(f),
+        }
+    }
+    let (mut left, mut cost) = (qty, 0.0);
+    for f in kept.iter().rev().filter(|f| f.bought != long) {
+        let n = f.shares.min(left);
+        cost += n * f.price;
+        left -= n;
+        if left <= 1e-9 {
+            return Some(cost / qty);
+        }
+    }
+    None
 }
 
 /// Bare exchange code as brokers report it: "BHP.AX" → "BHP", "NASDAQ:AAPL" → "AAPL".
@@ -983,15 +1019,27 @@ impl Engine {
                                 k += 1;
                                 continue;
                             }
-                            // Gone. With stop and target orders at the broker, one of them filled:
-                            // book it at whichever is closer. With no orders there (a stop watched
-                            // by tvscan), it was closed outside tvscan: book it at the last price.
-                            let (px, why) = if p.soft {
-                                (p.last, "no longer held at the broker (closed outside tvscan)")
-                            } else {
-                                match p.target {
-                                    Some(tg) if (p.last - tg).abs() < (p.last - p.stop).abs() => (tg, "target filled at the broker"),
-                                    _ => (p.stop, "stop filled at the broker"),
+                            // Gone. Book it at the broker's actual closing fill when it reports one.
+                            // Otherwise: with stop and target orders at the broker, one of them
+                            // filled, so book it at whichever is closer; with no orders there (a
+                            // stop watched by tvscan), it was closed outside tvscan, so book it at
+                            // the last price.
+                            let fill = match venue.fills(&p.symbol, p.opened).await {
+                                Ok(f) => exit_fill(&f, p.long, p.qty),
+                                Err(_) => None,
+                            };
+                            let (px, why) = match (p.soft, fill) {
+                                (true, Some(f)) => (f, "closed outside tvscan; booked at the IBKR fill price"),
+                                (true, None) => (p.last, "no longer held at the broker (closed outside tvscan)"),
+                                (false, f) => {
+                                    let near = f.unwrap_or(p.last);
+                                    let target_hit = matches!(p.target, Some(tg) if (near - tg).abs() < (near - p.stop).abs());
+                                    match (target_hit, f) {
+                                        (true, Some(f)) => (f, "target filled at the broker"),
+                                        (true, None) => (p.target.unwrap_or(p.last), "target filled at the broker"),
+                                        (false, Some(f)) => (f, "stop filled at the broker"),
+                                        (false, None) => (p.stop, "stop filled at the broker"),
+                                    }
                                 }
                             };
                             st.positions[k].last = px;
@@ -1616,5 +1664,59 @@ mod signal_retry {
         assert_eq!(waits.len(), 2, "{waits:?}");
         assert!(waits.iter().any(|m| m.contains("pre-market")) && waits.iter().any(|m| m.contains("no live price")), "{waits:?}");
         assert!(st.positions.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod exit_fill_tests {
+    use super::exit_fill;
+    use crate::ibkr::Fill;
+
+    fn near(got: Option<f64>, want: f64) -> bool {
+        got.map(|g| (g - want).abs() < 1e-9).unwrap_or(false)
+    }
+
+    fn f(bought: bool, shares: f64, price: f64, id: &str) -> Fill {
+        Fill { symbol: "MSTR".into(), bought, shares, price, exec_id: id.into() }
+    }
+
+    #[test]
+    fn short_closed_by_one_buy_uses_its_price() {
+        // The 12-14 MSTR case: short 20, bought back 20 @ 61.68 outside tvscan.
+        let fills = vec![f(false, 20.0, 75.0, "a.01"), f(true, 20.0, 61.68, "b.01")];
+        assert!(near(exit_fill(&fills, false, 20.0), 61.68));
+    }
+
+    #[test]
+    fn long_closed_in_parts_averages_the_latest_sells() {
+        let fills = vec![f(true, 4.0, 250.0, "a.01"), f(false, 1.0, 266.0, "b.01"), f(false, 3.0, 264.0, "c.01")];
+        assert!(near(exit_fill(&fills, true, 4.0), (266.0 + 3.0 * 264.0) / 4.0));
+    }
+
+    #[test]
+    fn takes_only_the_latest_shares_needed() {
+        // An older sell of 2 (a trim) plus a later sell of 4: the position of 4 closed at 270.
+        let fills = vec![f(false, 2.0, 260.0, "a.01"), f(false, 4.0, 270.0, "b.01")];
+        assert!(near(exit_fill(&fills, true, 4.0), 270.0));
+    }
+
+    #[test]
+    fn too_few_shares_in_the_list_is_no_answer() {
+        let fills = vec![f(false, 2.0, 264.0, "a.01")];
+        assert_eq!(exit_fill(&fills, true, 4.0), None);
+        assert_eq!(exit_fill(&[], true, 4.0), None);
+    }
+
+    #[test]
+    fn opposite_side_fills_are_ignored() {
+        // A long is closed by sells; buys after it are a new position, not the exit.
+        let fills = vec![f(true, 4.0, 264.0, "a.01")];
+        assert_eq!(exit_fill(&fills, true, 4.0), None);
+    }
+
+    #[test]
+    fn a_correction_replaces_the_fill_it_corrects() {
+        let fills = vec![f(true, 20.0, 61.00, "x.01"), f(true, 20.0, 61.68, "x.02")];
+        assert!(near(exit_fill(&fills, false, 20.0), 61.68));
     }
 }

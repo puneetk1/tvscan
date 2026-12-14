@@ -4,11 +4,11 @@
 //! on this Mac (127.0.0.1). It never sees your IBKR password and only sends an order when
 //! you confirm it in the app.
 
-use crate::ibkr::{IbkrCfg, LiveOrder, OrderType as TicketType, Outcome, Position, Side, Status, Ticket};
+use crate::ibkr::{Fill, IbkrCfg, LiveOrder, OrderType as TicketType, Outcome, Position, Side, Status, Ticket};
 use anyhow::{bail, Context, Result};
 use ibapi::accounts::PositionUpdate;
 use ibapi::contracts::{Contract, ContractMonth};
-use ibapi::orders::{Action, Order, OrderOutcome, OrderType, Orders, TimeInForce};
+use ibapi::orders::{Action, ExecutionFilter, ExecutionSide, Executions, Order, OrderOutcome, OrderType, Orders, TimeInForce};
 use ibapi::Client;
 use ibapi::subscriptions::SubscriptionItemStreamExt;
 use futures::StreamExt;
@@ -168,6 +168,43 @@ impl Tws {
                 // "nothing held", or open positions look closed.
                 Ok(None) => bail!("IB Gateway ended the position list early"),
                 Err(_) => bail!("IB Gateway did not finish the position list within 5 seconds"),
+                Ok(Some(Err(e))) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// Fills of `symbol` in `account` since `since` (unix seconds), oldest first, from every
+    /// client and from orders placed outside the API. IBKR keeps at most 7 days of them.
+    pub async fn fills(&self, account: &str, symbol: &str, since: i64) -> Result<Vec<Fill>> {
+        let now = chrono::Utc::now().timestamp();
+        let days = ((now - since).max(0) / 86_400 + 1).min(7) as i32;
+        let filter = ExecutionFilter {
+            account: account.to_string(),
+            symbol: symbol.to_string(),
+            time: time::OffsetDateTime::from_unix_timestamp(since.max(now - 7 * 86_400)).ok(),
+            last_n_days: days,
+            ..Default::default()
+        };
+        let mut sub = self.client.executions(filter).await?.filter_data();
+        let mut out = vec![];
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), sub.next()).await {
+                Ok(Some(Ok(Executions::ExecutionData(d)))) => {
+                    let e = &d.execution;
+                    if e.shares > 0.0 && e.price > 0.0 && d.contract.symbol.to_string().eq_ignore_ascii_case(symbol) {
+                        out.push(Fill {
+                            symbol: d.contract.symbol.to_string(),
+                            bought: e.side == ExecutionSide::Bought,
+                            shares: e.shares,
+                            price: e.price,
+                            exec_id: e.execution_id.clone(),
+                        });
+                    }
+                }
+                Ok(Some(Ok(_))) => {}
+                // The list ends with IBKR's end marker.
+                Ok(None) => return Ok(out),
+                Err(_) => bail!("IB Gateway did not finish the fill list within 5 seconds"),
                 Ok(Some(Err(e))) => return Err(e.into()),
             }
         }
