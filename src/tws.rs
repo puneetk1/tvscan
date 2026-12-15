@@ -282,6 +282,43 @@ impl Tws {
     }
 
     /// This connection's API client id (order ids are per client).
+    /// Regular-session 5-minute TRADES bars for the last `days` days from IB Gateway, oldest first,
+    /// each stamped with its start time (the bar still forming included). ASX stocks use the
+    /// ASX listing in AUD. Needs IBKR market data for the exchange: without it IBKR answers
+    /// with an error (no bars), never with delayed bars.
+    pub async fn bars_5m(&self, sym: &str, days: i32) -> Result<Vec<crate::bars::Bar>> {
+        use ibapi::market_data::historical::{BarSize, BarTimestamp, Duration, WhatToShow};
+        use ibapi::market_data::TradingHours;
+        let bare = crate::scanner::bare(sym).trim_end_matches(".AX").to_string();
+        let contract = match crate::market::Market::of(sym) {
+            crate::market::Market::Asx => asx_contract(&bare),
+            crate::market::Market::Us => Contract::stock(bare.as_str()).build(),
+        };
+        let data = self
+            .client
+            .historical_data(&contract, BarSize::Min5)
+            .what_to_show(WhatToShow::Trades)
+            .duration(Duration::days(days.max(1)))
+            .trading_hours(TradingHours::Regular)
+            .fetch()
+            .await
+            .map_err(|e| anyhow::anyhow!("IBKR 5-minute bars for {sym}: {e}"))?;
+        let mut out: Vec<crate::bars::Bar> = data
+            .bars
+            .iter()
+            .filter_map(|b| {
+                let t = match b.date {
+                    BarTimestamp::DateTime(d) => d.unix_timestamp(),
+                    BarTimestamp::Date(_) => return None,
+                };
+                Some(crate::bars::Bar { t, o: b.open, h: b.high, l: b.low, c: b.close, v: b.volume.unwrap_or(0.0).max(0.0) })
+            })
+            .collect();
+        out.sort_by_key(|b| b.t);
+        out.dedup_by_key(|b| b.t);
+        Ok(out)
+    }
+
     pub fn client_id(&self) -> i32 {
         self.client.client_id()
     }
@@ -500,5 +537,28 @@ mod tests {
         assert!(c.contains("\"SMART\""), "{c}");
         assert!(c.contains("\"ASX\"") && c.contains("\"AUD\""), "{c}");
         assert!(c.contains("\"NAB\""), "{c}");
+    }
+}
+
+#[cfg(test)]
+mod live_bars {
+    /// Asks the running IB Gateway for ASX 5-minute bars (client id 91, read only):
+    /// `cargo test --lib live_bars -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore]
+    async fn asx_bars_from_ib_gateway() {
+        let mut cfg = crate::config::Config::load(None).map(|(c, _)| c).unwrap_or_default().ibkr;
+        cfg.tws_client_id = 91;
+        let tws = super::Tws::connect(&cfg).await.expect("connect");
+        for sym in ["CBA.AX", "BHP.AX"] {
+            match tws.bars_5m(sym, 2).await {
+                Ok(b) => {
+                    let last = b.last().unwrap();
+                    let age = (chrono::Utc::now().timestamp() - last.t) / 60;
+                    println!("{sym}: {} bars, last starts {} min ago: o {} h {} l {} c {} v {}", b.len(), age, last.o, last.h, last.l, last.c, last.v);
+                }
+                Err(e) => println!("{sym}: ERROR {e:#}"),
+            }
+        }
     }
 }

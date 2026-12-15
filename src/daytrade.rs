@@ -1424,7 +1424,10 @@ impl DayTrader {
         Self::default()
     }
 
-    async fn bars(&mut self, http: &reqwest::Client, sym: &str, now: i64) -> Result<Vec<Bar>> {
+    async fn bars(&mut self, http: &reqwest::Client, tws: Option<&Tws>, sym: &str, now: i64) -> Result<Vec<Bar>> {
+        if asx() {
+            return self.ibkr_bars(tws, sym, now).await;
+        }
         if let Some((t, b)) = self.bars.get(sym) {
             if now - t < 25 {
                 return Ok(b.clone());
@@ -1432,6 +1435,25 @@ impl DayTrader {
         }
         let raw = crate::bars::fetch_range(http, sym, "5m", "5d").await?;
         // Drop the bar still forming.
+        let b: Vec<Bar> = session_bars(&raw).into_iter().filter(|x| x.t + BAR <= now).collect();
+        self.bars.insert(sym.to_string(), (now, b.clone()));
+        Ok(b)
+    }
+
+    /// ASX 5-minute bars from IB Gateway: Yahoo's and TradingView's ASX bars run 20 minutes late,
+    /// too late to trade. IBKR allows about 60 bar requests per 10 minutes, so each stock is
+    /// asked again only once a new bar should have closed (and at most once a minute while
+    /// IBKR has not sent it yet).
+    async fn ibkr_bars(&mut self, tws: Option<&Tws>, sym: &str, now: i64) -> Result<Vec<Bar>> {
+        let newest_closed = (now / BAR) * BAR - BAR; // start of the bar that closed last
+        if let Some((t, b)) = self.bars.get(sym) {
+            let have = b.last().map(|x| x.t).unwrap_or(0);
+            if have >= newest_closed || now - t < 60 {
+                return Ok(b.clone());
+            }
+        }
+        let tws = tws.ok_or_else(|| anyhow::anyhow!("ASX bars come from IB Gateway, which is not connected"))?;
+        let raw = tws.bars_5m(sym, 5).await?;
         let b: Vec<Bar> = session_bars(&raw).into_iter().filter(|x| x.t + BAR <= now).collect();
         self.bars.insert(sym.to_string(), (now, b.clone()));
         Ok(b)
@@ -1689,7 +1711,7 @@ impl DayTrader {
                 cands.push(c);
                 continue;
             }
-            let b = match self.bars(&http, &sym, now).await {
+            let b = match self.bars(&http, broker.as_ref().map(|b| b.tws), &sym, now).await {
                 Ok(b) if b.len() >= 60 => b,
                 Ok(_) => {
                     c.note = "not enough 5-minute bars yet".into();
@@ -1706,7 +1728,13 @@ impl DayTrader {
             let i = b.len() - 1;
             // Only act on the bar that just closed.
             if now - (b[i].t + BAR) > 6 * 60 {
-                c.note = "chart data is stale".into();
+                let late = (now - (b[i].t + BAR)) / 60;
+                c.note = if asx() && (12..=30).contains(&late) && in_session(now) {
+                    // IBKR sends 20-minute delayed ASX bars to accounts without ASX real-time data.
+                    format!("ASX prices are {late} min late: add ASX real-time market data in IBKR (Settings > Market Data Subscriptions) to trade")
+                } else {
+                    "chart data is stale".into()
+                };
                 cands.push(c);
                 continue;
             }
