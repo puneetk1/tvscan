@@ -10,6 +10,7 @@ pub mod bars;
 pub mod brokers;
 pub mod browser;
 pub mod config;
+pub mod daytrade;
 pub mod display;
 pub mod feeds;
 pub mod futures;

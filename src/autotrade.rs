@@ -1746,7 +1746,7 @@ mod exit_fill_tests {
     }
 
     fn f(bought: bool, shares: f64, price: f64, id: &str) -> Fill {
-        Fill { symbol: "MSTR".into(), bought, shares, price, exec_id: id.into() }
+        Fill { symbol: "MSTR".into(), bought, shares, price, exec_id: id.into(), ..Default::default() }
     }
 
     #[test]

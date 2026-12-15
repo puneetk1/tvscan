@@ -20,6 +20,26 @@ pub struct Tws {
     pub addr: String,
 }
 
+/// Order ids of a sent order and its bracket legs, and IBKR's first answer.
+#[derive(Debug, Clone)]
+pub struct Placed {
+    pub parent: i32,
+    pub stop: Option<i32>,
+    pub target: Option<i32>,
+    pub status: std::result::Result<String, String>,
+}
+
+/// One of this client's orders as IBKR last reported it.
+#[derive(Debug, Clone, Default)]
+pub struct MyOrder {
+    pub symbol: String,
+    pub status: String,
+    /// Still able to fill (not Filled, Cancelled or Inactive).
+    pub working: bool,
+    pub filled: f64,
+    pub remaining: f64,
+}
+
 /// Which IBKR program usually listens on a port.
 pub fn port_label(port: u16) -> &'static str {
     match port {
@@ -198,6 +218,8 @@ impl Tws {
                             shares: e.shares,
                             price: e.price,
                             exec_id: e.execution_id.clone(),
+                            order_id: e.order_id,
+                            client_id: e.client_id,
                         });
                     }
                 }
@@ -252,6 +274,50 @@ impl Tws {
     /// Send an order (with optional protective stop and profit target as child orders).
     /// Only called after the user reviewed and confirmed the ticket in the app.
     pub async fn place(&self, account: &str, t: &Ticket) -> Result<Outcome> {
+        let p = self.place_tracked(account, t).await?;
+        match p.status {
+            Ok(status) => Ok(Outcome::Placed { order_id: p.parent.to_string(), status }),
+            Err(e) => Err(anyhow::anyhow!(e)),
+        }
+    }
+
+    /// This connection's API client id (order ids are per client).
+    pub fn client_id(&self) -> i32 {
+        self.client.client_id()
+    }
+
+    /// This client's open orders by order id, read to IBKR's end-of-list marker. An
+    /// incomplete or timed-out list is an error, never a short list, so a working order is
+    /// never taken for a finished one.
+    pub async fn my_orders(&self) -> Result<HashMap<i32, MyOrder>> {
+        let mut sub = self.client.open_orders().await?.filter_data();
+        let mut out: HashMap<i32, MyOrder> = HashMap::new();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), sub.next()).await {
+                Ok(Some(Ok(Orders::OpenOrder(d)))) => {
+                    let e = out.entry(d.order.order_id).or_default();
+                    e.symbol = d.contract.symbol.to_string();
+                    e.status = format!("{}", d.order_state.status);
+                    e.working = !d.order_state.status.is_terminal();
+                }
+                Ok(Some(Ok(Orders::OrderStatus(s)))) => {
+                    let e = out.entry(s.order_id).or_default();
+                    e.status = format!("{}", s.status);
+                    e.working = !s.status.is_terminal();
+                    e.filled = s.filled;
+                    e.remaining = s.remaining;
+                }
+                Ok(None) => return Ok(out),
+                Err(_) => bail!("IB Gateway did not finish the open-order list within 5 seconds"),
+                Ok(Some(Err(e))) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// Send an order (and its bracket legs) and return every order id. Err only when nothing
+    /// was sent; once the orders are submitted the ids come back even if IBKR's answer is a
+    /// rejection or never arrives (then `status` is Err), so the caller can track them.
+    pub async fn place_tracked(&self, account: &str, t: &Ticket) -> Result<Placed> {
         t.validate()?;
         // ASX stocks: SMART routing (IB Gateway rejects direct-routed orders by default, error
         // 10311), pinned to the ASX listing in AUD so IBKR never picks a US namesake.
@@ -287,10 +353,13 @@ impl Tws {
             .flatten()
             .collect();
         let n = children.len();
+        let (mut stop_id, mut target_id) = (None, None);
         for (k, (kind, px)) in children.into_iter().enumerate() {
             let stop = kind == OrderType::Stop;
+            let id = self.client.next_order_id();
+            if stop { stop_id = Some(id) } else { target_id = Some(id) }
             orders.push(Order {
-                order_id: self.client.next_order_id(),
+                order_id: id,
                 parent_id,
                 action: exit,
                 total_quantity: t.quantity,
@@ -305,8 +374,13 @@ impl Tws {
             });
         }
         self.client.submit_orders(orders.iter().map(|o| (o.order_id, &contract, o))).await?;
+        let placed = |status: std::result::Result<String, String>| Placed { parent: parent_id, stop: stop_id, target: target_id, status };
         // Wait briefly for IBKR to accept or reject the entry order.
-        match self.client.wait_for_fill(parent_id, Duration::from_secs(4)).await? {
+        let outcome = match self.client.wait_for_fill(parent_id, Duration::from_secs(4)).await {
+            Ok(o) => o,
+            Err(e) => return Ok(placed(Err(format!("sent, but no answer from IBKR yet: {e}")))),
+        };
+        Ok(placed(match outcome {
             OrderOutcome::Rejected(notice) => {
                 let msg = notice.to_string();
                 let hint = if msg.to_lowercase().contains("read-only") || msg.contains("321") {
@@ -314,14 +388,14 @@ impl Tws {
                 } else {
                     ""
                 };
-                bail!("IBKR rejected the order: {msg}.{hint}")
+                Err(format!("IBKR rejected the order: {msg}.{hint}"))
             }
-            OrderOutcome::PendingCreation(notice) => Ok(Outcome::Placed { order_id: parent_id.to_string(), status: format!("pending: {notice}") }),
-            OrderOutcome::Filled(s) => Ok(Outcome::Placed { order_id: parent_id.to_string(), status: format!("filled {} @ {:.2}", s.filled, s.average_fill_price.unwrap_or(0.0)) }),
-            OrderOutcome::Ended(s) => bail!("IBKR ended the order without filling it: {}", s.status),
-            OrderOutcome::TimedOut(Some(s)) => Ok(Outcome::Placed { order_id: parent_id.to_string(), status: format!("{}", s.status) }),
-            OrderOutcome::TimedOut(None) => Ok(Outcome::Placed { order_id: parent_id.to_string(), status: "sent (no status yet, check Open orders)".into() }),
-        }
+            OrderOutcome::PendingCreation(notice) => Ok(format!("pending: {notice}")),
+            OrderOutcome::Filled(s) => Ok(format!("filled {} @ {:.2}", s.filled, s.average_fill_price.unwrap_or(0.0))),
+            OrderOutcome::Ended(s) => Err(format!("IBKR ended the order without filling it: {}", s.status)),
+            OrderOutcome::TimedOut(Some(s)) => Ok(format!("{}", s.status)),
+            OrderOutcome::TimedOut(None) => Ok("sent (no status yet, check Open orders)".into()),
+        }))
     }
 
     /// A futures contract, fully defined by IBKR, and its month ("202603"). The symbol's pinned

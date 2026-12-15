@@ -150,6 +150,12 @@ pub struct Fill {
     /// IBKR execution id. A correction keeps the id up to its last "." and raises the part
     /// after it ("….01" is corrected by "….02").
     pub exec_id: String,
+    /// The API order id and client id of the order that filled (0 for orders placed outside
+    /// the API). Order ids are per client: compare both.
+    #[serde(default)]
+    pub order_id: i32,
+    #[serde(default)]
+    pub client_id: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

@@ -57,6 +57,8 @@ mod agent_ui;
 mod nav_ui;
 #[path = "../app_ui/review.rs"]
 mod review_ui;
+#[path = "../app_ui/daytrade.rs"]
+mod daytrade_ui;
 #[path = "../app_ui/algo_guide.rs"]
 mod algo_guide_ui;
 #[path = "../app_ui/broker_connect.rs"]
@@ -587,6 +589,7 @@ enum Tab {
     Review,
     Alerts,
     Algo,
+    DayTrade,
     Settings,
     License,
 }
@@ -661,6 +664,9 @@ struct App {
     algo_kick: Arc<tokio::sync::Notify>,
     /// "Ask AI" side panel shown on every tab.
     assist: assist_ui::Assist,
+    /// Day Trader: a command waiting for its confirmation (command, symbol), and the last note.
+    day_confirm: Option<(String, String)>,
+    day_note: Option<(i64, String)>,
     agent_desk: agent_ui::AgentDesk,
 }
 
@@ -745,6 +751,8 @@ impl App {
             live_word: String::new(),
             algo_kick: Arc::new(tokio::sync::Notify::new()),
             assist: Default::default(),
+            day_confirm: None,
+            day_note: None,
             agent_desk: Default::default(),
         };
         lock(&app.s).license = Some(tvscan::license::status());
@@ -2322,6 +2330,7 @@ impl eframe::App for App {
                 Tab::Review => self.ui_review(ui, ctx),
                 Tab::Alerts => self.ui_alerts(ui, ctx),
                 Tab::Algo => self.ui_algo(ui, ctx),
+                Tab::DayTrade => self.ui_daytrade(ui, ctx),
                 Tab::Settings => self.ui_settings(ui, ctx),
                 Tab::License => self.ui_license(ui, ctx),
             }

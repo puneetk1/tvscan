@@ -114,6 +114,18 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Day Trader: backtest its setups on 60 days of 5-minute bars (the live gate)
+    DaytradeBacktest {
+        /// Symbols to test (default: the built-in basket of liquid, volatile names)
+        symbols: Vec<String>,
+        /// Try other settings: target in R, time stop (minutes), smallest stop in 5-minute ATRs
+        #[arg(long)]
+        target_r: Option<f64>,
+        #[arg(long)]
+        time_stop: Option<i64>,
+        #[arg(long)]
+        min_stop_atr: Option<f64>,
+    },
     /// Today's targets: intraday BUY / SHORT / WATCH signals from news, earnings, analysts,
     /// regulators and debt news, spread across sectors
     Targets {
@@ -445,6 +457,13 @@ async fn run() -> Result<()> {
         Cmd::Analyze { symbol, skill, ask, dry_run } => analyze(&cfg, &symbol, skill, ask, dry_run).await?,
         Cmd::Signal { symbol, tf, pine, json } => signal_cmd(&cfg, &symbol, &tf, pine, json).await?,
         Cmd::Movers { limit, ai, json } => movers_cmd(&cfg, limit, ai, json).await?,
+        Cmd::DaytradeBacktest { symbols, target_r, time_stop, min_stop_atr } => {
+            let mut dc = cfg.daytrade.clone();
+            if let Some(v) = target_r { dc.target_r = v; }
+            if let Some(v) = time_stop { dc.time_stop_min = v; }
+            if let Some(v) = min_stop_atr { dc.min_stop_atr = v; }
+            daytrade_backtest_cmd(&dc, symbols).await?
+        }
         Cmd::Targets { apply, session, json } => targets_cmd(cfg, apply, session, json).await?,
         Cmd::Train { symbols } => train_cmd(&cfg, symbols).await?,
         Cmd::Backtest => match ml::Model::load() {
@@ -985,6 +1004,27 @@ async fn signal_cmd(cfg: &Config, symbol: &str, tf: &str, pine: bool, json: bool
         println!("  {} {:.2}–{:.2}: {}", "avoid".yellow(), z.low, z.high, z.why);
     }
     println!("  investor mood: {} ({:+.0}) — {}", r.mood.label.bold(), r.mood.score, r.mood.summary);
+    Ok(())
+}
+
+async fn daytrade_backtest_cmd(dc: &tvscan::daytrade::DayCfg, symbols: Vec<String>) -> Result<()> {
+    let http = tvscan::scanner::Scanner::new()?.http().clone();
+    let syms: Vec<String> = if symbols.is_empty() { tvscan::daytrade::BACKTEST_BASKET.iter().map(|s| s.to_string()).collect() } else { symbols };
+    let mut series = vec![];
+    for s in &syms {
+        match tvscan::bars::fetch_range(&http, s, "5m", "60d").await {
+            Ok(b) => series.push((s.clone(), b)),
+            Err(e) => eprintln!("{s}: {e:#}"),
+        }
+    }
+    println!("{} symbols, 60 days of 5-minute bars, costs: 0.05% slippage per side + $0.0035/share", series.len());
+    for b in tvscan::daytrade::backtest(&series, dc) {
+        println!(
+            "{:<14} {:>4} trades ({:>3} long, {:>3} short)  win {:>5.1}%  {:+.3}R/trade  PF {:>5.2}  total {:+7.1}R  max DD {:>5.1}R  {}",
+            b.setup, b.trades, b.longs, b.shorts, if b.trades > 0 { 100.0 * b.wins as f64 / b.trades as f64 } else { 0.0 },
+            b.exp_r, b.profit_factor, b.total_r, b.max_dd_r, if b.passed { "PASS" } else { "off" }
+        );
+    }
     Ok(())
 }
 

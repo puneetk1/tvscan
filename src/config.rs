@@ -40,6 +40,8 @@ pub struct Config {
     pub alerts: AlertsCfg,
     #[serde(default)]
     pub algo: AlgoCfg,
+    #[serde(default)]
+    pub daytrade: crate::daytrade::DayCfg,
     #[serde(default = "crate::feeds::default_sources")]
     pub news_sources: Vec<crate::feeds::Source>,
     /// "My stocks": tickers you typed in yourself. Scanned on the dashboard (profile

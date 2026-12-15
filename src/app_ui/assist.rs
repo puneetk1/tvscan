@@ -40,6 +40,7 @@ fn tab_name(t: Tab) -> &'static str {
         Tab::Alerts => "Alerts",
         Tab::Review => "Position review",
         Tab::Algo => "Algo Trading",
+        Tab::DayTrade => "Day Trader",
         Tab::Settings => "Settings",
         Tab::License => "Licence",
     }
@@ -184,6 +185,10 @@ impl App {
                 "backtest_note": g.algo_bt_note,
                 "strategy_library": tvscan::algo::STRATEGIES.iter().map(|s| json!({"key": s.key, "name": s.name, "what": s.what, "rules": s.rules, "best_in": s.best_in})).collect::<Vec<_>>(),
             }),
+            Tab::DayTrade => {
+                let d = tvscan::daytrade::DayState::load();
+                json!({ "status": d.status, "running": d.running, "halted": d.halted, "realised": d.realised(), "open_pnl": d.open_pnl(), "trades": d.trades.iter().filter(|t| !t.id.is_empty()).collect::<Vec<_>>(), "candidates": d.candidates, "backtest": d.backtest, "log": d.log.iter().take(30).collect::<Vec<_>>() })
+            }
             Tab::Settings => json!({ "note": "Settings tab: AI provider and key, broker connection, news sources, alerts, Quant Lab. Keys are never shown here." }),
             Tab::License => json!({ "note": "Licence page: tvscan is proprietary software of Rekognition Pty Ltd. Free 4-month trial, then a licence key issued by Rekognition for this computer.", "status": g.license.as_ref().map(|l| l.short()) }),
         }

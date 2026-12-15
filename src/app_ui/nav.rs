@@ -71,6 +71,7 @@ pub(crate) const NAV: &[(&str, &[NavItem])] = &[
             NavItem { tab: Tab::Trade, icon: "💱", name: "Orders & positions", hint: "Connect your broker, see positions and orders, and place an order" },
             NavItem { tab: Tab::Review, icon: "🩺", name: "Position review", hint: "Hold, take profit, tighten the stop or exit: each open position checked against the chart, strategies and news" },
             NavItem { tab: Tab::Algo, icon: "⚙", name: "Algo trading", hint: "Backtest strategies and let the auto-trader run them" },
+            NavItem { tab: Tab::DayTrade, icon: "⚡", name: "Day Trader", hint: "Fast intraday trading of today's movers, long and short, run by the web service" },
         ],
     ),
     (
@@ -146,6 +147,11 @@ pub(crate) fn page_info(t: Tab) -> (&'static str, &'static str, Horizon) {
             "Position review",
             "Every open position checked against the daily chart, tvscan's strategies, the news and analysts: hold, take profit, tighten the stop or exit, with the reasons and a suggested stop and target. Advice only: nothing is sent to the broker from this page.",
             Horizon::Swing,
+        ),
+        Tab::DayTrade => (
+            "Day Trader",
+            "Fast intraday trading of today's US movers, long and short: it reads each mover's 5-minute chart and news, takes a tested setup as an IBKR bracket (stop and target at the broker), and keeps hard daily limits. Run by the tvscan web service; start and stop it in the web app.",
+            Horizon::Both,
         ),
         Tab::Algo => (
             "Algo trading",
