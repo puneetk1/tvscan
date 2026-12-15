@@ -17,6 +17,29 @@ impl App {
         let _ = live.save_user();
     }
 
+    /// The "ASX trading" tick box, shown on the Algo Trading and Day Trader tabs (one setting).
+    pub(super) fn ui_asx_toggle(&mut self, ui: &mut egui::Ui) {
+        let c = self.cfg();
+        let mut on = c.asx_mode;
+        ui.horizontal_wrapped(|ui| {
+            let r = ui.checkbox(&mut on, RichText::new("ASX trading").strong()).on_hover_text(
+                "Ticked: the Day Trader and the algo trade ASX stocks only. Tickers without an exchange (CBA) mean the ASX listing; the Day Trader scans ASX 300 movers on Sydney hours (10:00-16:00, flat by 15:50) with your A$ capital. Unticked: US stocks.",
+            );
+            if r.changed() {
+                let mut live = self.cfg.lock().unwrap();
+                live.asx_mode = on;
+                self.edit.asx_mode = on;
+                let _ = live.save_user();
+            }
+            if on {
+                badge(ui, "ASX · Sydney hours · A$", AMBER);
+                ui.label(RichText::new("Day Trader and algo use ASX stocks only.").small().weak());
+            } else {
+                ui.label(RichText::new("US stocks. Tick to trade the ASX instead.").small().weak());
+            }
+        });
+    }
+
     fn run_backtest(&mut self, ctx: &egui::Context) {
         let c = self.cfg();
         let syms = algo_symbols(&c);
@@ -65,6 +88,7 @@ impl App {
         let day = autotrade::today();
         let halted = st.halted_day == day;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            self.ui_asx_toggle(ui);
             // ── Header ──
             ui.horizontal_wrapped(|ui| {
                 
@@ -589,6 +613,42 @@ impl App {
             let n_sig = st.board.iter().filter(|r| r.state.ends_with("SIGNAL")).count();
             let n_in = st.board.iter().filter(|r| r.state.starts_with("IN ")).count();
             ui.label(RichText::new(format!("{} stock/strategy pairs · {n_sig} with a signal · {n_in} open position(s)", st.board.len())).weak());
+            if n_sig > 0 {
+                // Spell out each signal: which stock, which strategy, and what the algo does with it.
+                ui.label(RichText::new("Signals now").strong().color(GREEN));
+                for r in st.board.iter().filter(|r| r.state.ends_with("SIGNAL")) {
+                    let side_col = match r.side.as_str() {
+                        "Long" => GREEN,
+                        "Short" => RED,
+                        _ => NEUTRAL,
+                    };
+                    let fp = |v: f64| if v > 0.0 { tvscan::quant::fmt_px(v) } else { "—".into() };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(&r.symbol).strong());
+                        ui.label(RichText::new("·").weak());
+                        ui.label(RichText::new(&r.strategy));
+                        ui.label(RichText::new("·").weak());
+                        ui.label(RichText::new(if r.call.is_empty() { r.state.as_str() } else { r.call.as_str() }).color(side_col).strong());
+                        if !r.side.is_empty() {
+                            ui.label(RichText::new(&r.side).color(side_col));
+                        }
+                        if r.entry > 0.0 {
+                            ui.label(RichText::new(format!(
+                                "entry {}{} · stop {} · target {}",
+                                if r.approx { "~" } else { "" },
+                                fp(r.entry),
+                                fp(r.stop),
+                                if r.target > 0.0 { fp(r.target) } else { "exit rule".into() }
+                            )).small());
+                        }
+                    });
+                    let why = if !r.next.is_empty() { r.next.as_str() } else { r.detail.as_str() };
+                    if !why.is_empty() {
+                        ui.label(RichText::new(format!("   {why}")).small().color(if r.too_small.is_empty() { BLUE } else { AMBER }));
+                    }
+                }
+                ui.add_space(4.0);
+            }
             let n_small = st.board.iter().filter(|r| !r.too_small.is_empty()).count();
             if n_small > 0 {
                 let sig_small = st.board.iter().filter(|r| !r.too_small.is_empty() && r.state.ends_with("SIGNAL")).count();
@@ -630,7 +690,10 @@ impl App {
                         -1 => RED,
                         _ => NEUTRAL,
                     };
-                    for r in &st.board {
+                    // Signals first, then open positions, then the rest (stable order within each group).
+                    let mut rows: Vec<&autotrade::BoardRow> = st.board.iter().collect();
+                    rows.sort_by_key(|r| if r.state.ends_with("SIGNAL") { 0 } else if r.state.starts_with("IN ") { 1 } else { 2 });
+                    for r in rows {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&r.symbol).strong());
                             if !r.too_small.is_empty() {

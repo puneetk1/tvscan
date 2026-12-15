@@ -22,7 +22,7 @@
 use crate::bars::Bar;
 use crate::indicators as ind;
 use crate::ibkr::{Fill, OrderType, Position, Side, Ticket};
-use crate::scanner::{bare, Row, Scanner};
+use crate::scanner::{Row, Scanner};
 use crate::tws::Tws;
 use anyhow::Result;
 use chrono::{Datelike, NaiveDate, TimeZone, Timelike};
@@ -30,6 +30,45 @@ use chrono_tz::America::New_York as NY;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+// ───────────────────────────── market (US or ASX) ─────────────────────────────
+
+/// The market the Day Trader trades this pass: false = US, true = ASX ("ASX trading" ticked).
+static ASX: AtomicBool = AtomicBool::new(false);
+
+/// Trading the ASX this pass.
+pub fn asx() -> bool {
+    ASX.load(Ordering::Relaxed)
+}
+
+/// The market the Day Trader's clock and tickers follow.
+pub fn market() -> crate::market::Market {
+    if asx() { crate::market::Market::Asx } else { crate::market::Market::Us }
+}
+
+/// Point the Day Trader at a market. `tick` does this itself from the settings.
+pub fn set_market(m: crate::market::Market) {
+    ASX.store(m == crate::market::Market::Asx, Ordering::Relaxed);
+}
+
+/// The ASX session runs 10:00-16:00 Sydney. The Day Trader keeps one clock in New York terms
+/// (open 9:30), so on the ASX it reads Sydney time 30 minutes earlier: 10:00 Sydney is 9:30 on
+/// its clock, 16:00 is 15:30 (like a short day). Entry and exit times then fall at the same
+/// distance from the open and close: first entry 10:15, last entry 15:15, flat by 15:50 Sydney.
+const ASX_SHIFT: i64 = 30 * 60;
+
+/// The key a stock goes by in the Day Trader. US: the bare ticker ("TSLA"). ASX: the Yahoo key
+/// ("CBA.AX"), so prices come from the ASX listing and IBKR orders go to the ASX in AUD, never to
+/// a US stock with the same code.
+pub fn bare(s: &str) -> String {
+    let b = crate::scanner::bare(s);
+    if asx() && !crate::futures::is_future(s) && !b.is_empty() {
+        format!("{}.AX", b.trim_end_matches(".AX"))
+    } else {
+        b
+    }
+}
 
 /// 5-minute bars.
 pub const BAR: i64 = 300;
@@ -156,7 +195,9 @@ pub fn hhmm(s: &str, default: u32) -> u32 {
 }
 
 fn ny(t: i64) -> chrono::DateTime<chrono_tz::Tz> {
-    NY.timestamp_opt(t, 0).single().unwrap_or_else(|| NY.timestamp_opt(0, 0).unwrap())
+    // On the ASX: Sydney time, read 30 minutes earlier (see ASX_SHIFT).
+    let (tz, t) = if asx() { (chrono_tz::Australia::Sydney, t - ASX_SHIFT) } else { (NY, t) };
+    tz.timestamp_opt(t, 0).single().unwrap_or_else(|| tz.timestamp_opt(0, 0).unwrap())
 }
 
 /// Minutes after midnight, New York time.
@@ -1101,6 +1142,13 @@ impl DayState {
         self.log.insert(0, LogLine { t: now, msg: msg.into() });
         self.log.truncate(400);
     }
+    /// Log a line unless it is already the newest one (for messages repeated every pass).
+    pub fn note_once(&mut self, now: i64, msg: impl Into<String>) {
+        let msg = msg.into();
+        if self.log.first().map(|l| l.msg != msg).unwrap_or(true) {
+            self.note(now, msg);
+        }
+    }
     pub fn realised(&self) -> f64 {
         self.trades.iter().filter(|t| !t.open && t.filled).map(|t| t.pnl).sum()
     }
@@ -1142,8 +1190,14 @@ pub fn us_early_close(d: NaiveDate) -> bool {
 pub fn session_for(d: NaiveDate) -> Option<(u32, u32)> {
     // The holiday and early-close lists cover 2026-2027: later dates count as closed until
     // the calendar is updated, rather than trading through an unknown early close.
-    if d.year() > 2027 || d.weekday().number_from_monday() > 5 || crate::market::Market::Us.holiday(d).is_some() {
+    if d.year() > 2027 || d.weekday().number_from_monday() > 5 || market().holiday(d).is_some() {
         return None;
+    }
+    if asx() {
+        // 10:00 to the close in Sydney (14:10 on Christmas Eve and New Year's Eve), on the
+        // Day Trader's clock (30 minutes earlier).
+        let close = crate::market::Market::Asx.close_on(d).saturating_sub(30);
+        return Some((OPEN, close));
     }
     Some((OPEN, if us_early_close(d) { 13 * 60 } else { CLOSE }))
 }
@@ -1156,7 +1210,8 @@ pub fn in_session(t: i64) -> bool {
 /// The after-hours window (4:00 to 8:00pm New York) on a full trading day. Early-close days
 /// have no after-hours window here.
 pub fn ah_window(t: i64) -> bool {
-    session_for(ny_date(t)).is_some_and(|(_, c)| c == CLOSE) && (AH_OPEN..AH_CLOSE).contains(&ny_mins(t))
+    // The ASX has no after-hours trading.
+    !asx() && session_for(ny_date(t)).is_some_and(|(_, c)| c == CLOSE) && (AH_OPEN..AH_CLOSE).contains(&ny_mins(t))
 }
 
 /// The limit price of an after-hours stop-limit: 1% (at least $0.05) past the stop.
@@ -1186,10 +1241,33 @@ pub struct DayTrader {
 }
 
 pub fn capital(cfg: &crate::config::Config) -> f64 {
-    if cfg.daytrade.capital > 0.0 { cfg.daytrade.capital } else { cfg.algo.capital }
+    if cfg.daytrade.capital > 0.0 {
+        cfg.daytrade.capital
+    } else if cfg.asx_mode {
+        // The algo's ASX money (AUD).
+        cfg.algo.capital_for(crate::market::Market::Asx)
+    } else {
+        cfg.algo.capital
+    }
 }
 
 fn movers_profile(c: &DayCfg) -> crate::config::Profile {
+    if asx() {
+        // ASX 300 movers. ASX prices and volumes run lower than US ones, so the floors are
+        // capped at A$1 and 300,000 shares a day; the move and relative volume filters stay.
+        return crate::config::Profile {
+            description: "Day Trader ASX movers".into(),
+            universe: vec!["asx300".into()],
+            market: Some("asx".into()),
+            min_price: Some(c.min_price.min(1.0)),
+            min_avg_volume: Some(c.min_avg_volume.min(300_000.0)),
+            min_rel_volume: Some(c.min_rel_volume),
+            min_abs_change_pct: Some(c.min_move_pct),
+            sort_by: Some("rel_volume".into()),
+            limit: Some(60),
+            ..Default::default()
+        };
+    }
     crate::config::Profile {
         description: "Day Trader movers".into(),
         universe: vec!["all".into()],
@@ -1390,7 +1468,8 @@ impl DayTrader {
     /// Run the daily backtest gate when it is stale (once per New York day).
     pub async fn refresh_backtest(&mut self, http: &reqwest::Client, cfg: &DayCfg, st: &mut DayState, now: i64) {
         let today = ny_date(now).to_string();
-        if st.backtest_day == today {
+        if st.backtest_day == today || asx() {
+            // On the ASX the last US backtest result stays: its basket is US stocks on New York hours.
             return;
         }
         let mut syms: Vec<String> = BACKTEST_BASKET.iter().map(|s| s.to_string()).collect();
@@ -1431,6 +1510,20 @@ impl DayTrader {
 
     /// One pass: limits, reconcile with IBKR, scan, signals, entries. Call every few seconds.
     pub async fn tick(&mut self, sc: &Scanner, cfg: &crate::config::Config, broker: Option<Broker<'_>>, st: &mut DayState, now: i64) {
+        // The market follows "ASX trading", but never while a trade is open: trades opened on one
+        // market are managed on that market's clock and tickers until they are closed.
+        let want = cfg.trade_market();
+        let open_mkt = st.trades.iter().find(|t| t.open).map(|t| crate::market::Market::of(&t.symbol));
+        let mkt = open_mkt.unwrap_or(want);
+        if mkt != market() {
+            set_market(mkt);
+            self.rows.clear();
+            self.bars.clear();
+            self.ext.clear();
+        }
+        if open_mkt.is_some_and(|m| m != want) {
+            st.note_once(now, format!("ASX trading was switched, but open {} trades are managed first; the switch takes effect once they are closed.", mkt.name()));
+        }
         let dc = &cfg.daytrade;
         let http = sc.http().clone();
         let today = ny_date(now).to_string();
@@ -2522,5 +2615,42 @@ mod tests {
         assert_eq!(decide(&t, &View { closes_working: vec![21], ..v.clone() }, 2_000, 120, false), Step::Wait);
         // With its bracket stop still working, nothing is placed.
         assert_eq!(decide(&t, &View { stop_working: true, ..v }, 2_000, 120, false), Step::Wait);
+    }
+}
+
+#[cfg(test)]
+mod asx_clock {
+    use super::*;
+    use chrono::TimeZone;
+
+    /// Changes the market for the whole process, so it runs alone:
+    /// `cargo test --lib asx_clock -- --ignored --test-threads=1`.
+    #[test]
+    #[ignore]
+    fn asx_mode_uses_sydney_hours_and_asx_tickers() {
+        let syd = chrono_tz::Australia::Sydney;
+        let at = |h, m| syd.with_ymd_and_hms(2026, 12, 16, h, m, 0).unwrap().timestamp();
+        set_market(crate::market::Market::Asx);
+        assert_eq!(bare("ASX:CBA"), "CBA.AX");
+        assert_eq!(bare("CBA"), "CBA.AX");
+        assert_eq!(bare("BHP.AX"), "BHP.AX");
+        assert_eq!(ny_mins(at(10, 0)), OPEN, "10:00 Sydney is the open");
+        assert!(!in_session(at(9, 59)));
+        assert!(in_session(at(10, 0)) && in_session(at(15, 59)));
+        assert!(!in_session(at(16, 0)));
+        assert!(!ah_window(at(17, 0)), "no after hours on the ASX");
+        // first entry 9:45 on the clock = 10:15 Sydney; flat by 15:50 Sydney = 15:20 on the clock.
+        assert_eq!(ny_mins(at(10, 15)), 9 * 60 + 45);
+        assert_eq!(session_for(ny_date(at(12, 0))), Some((OPEN, 15 * 60 + 30)));
+        // Christmas Eve: the ASX closes at 14:10.
+        let xmas = syd.with_ymd_and_hms(2026, 12, 24, 12, 0, 0).unwrap().timestamp();
+        assert_eq!(session_for(ny_date(xmas)), Some((OPEN, 13 * 60 + 40)));
+        // Australia Day: closed.
+        let aus = syd.with_ymd_and_hms(2027, 1, 26, 12, 0, 0).unwrap().timestamp();
+        assert_eq!(session_for(ny_date(aus)), None);
+        set_market(crate::market::Market::Us);
+        assert_eq!(bare("NASDAQ:TSLA"), "TSLA");
+        let ny = chrono_tz::America::New_York.with_ymd_and_hms(2026, 12, 16, 9, 30, 0).unwrap().timestamp();
+        assert_eq!(ny_mins(ny), OPEN);
     }
 }

@@ -42,6 +42,11 @@ pub struct Config {
     pub algo: AlgoCfg,
     #[serde(default)]
     pub daytrade: crate::daytrade::DayCfg,
+    /// ASX trading: the Day Trader and the algo trade ASX stocks only. Tickers typed without an
+    /// exchange (the algo's list, the Day Trader's watch list) mean their ASX listing, and the
+    /// Day Trader's mover scan looks at the ASX 300 on Sydney hours.
+    #[serde(default)]
+    pub asx_mode: bool,
     #[serde(default = "crate::feeds::default_sources")]
     pub news_sources: Vec<crate::feeds::Source>,
     /// "My stocks": tickers you typed in yourself. Scanned on the dashboard (profile
@@ -586,5 +591,68 @@ mod algo_pairs_tests {
         assert!(!a.allows("AAPL", "supertrend"));
         assert!(a.allows("ASX:BHP", "supertrend"));
         assert!(!a.allows("NYSE:BHP", "supertrend"));
+    }
+}
+
+
+impl Config {
+    /// The market the Day Trader and the algo trade: the ASX when ASX trading is ticked.
+    pub fn trade_market(&self) -> crate::market::Market {
+        if self.asx_mode { crate::market::Market::Asx } else { crate::market::Market::Us }
+    }
+
+    /// The stocks the algo trades: its own list, else My stocks, without duplicates.
+    /// With ASX trading on, only ASX stocks: in the algo's own list a ticker without an exchange
+    /// ("CBA") means its ASX listing and US-exchange tickers ("NASDAQ:AAPL") are left out; from
+    /// My stocks only the tickers already marked ASX ("ASX:BHP", "BHP.AX") are used.
+    pub fn algo_symbols(&self) -> Vec<String> {
+        use crate::market::{canon, qsym, Market};
+        let own = !self.algo.symbols.is_empty();
+        let v = if own { self.algo.symbols.clone() } else { self.my_stocks() };
+        let v: Vec<String> = if self.asx_mode {
+            v.into_iter()
+                .filter_map(|t| {
+                    if crate::futures::spec(&t).is_some() {
+                        return None;
+                    }
+                    let c = canon(&t);
+                    if Market::of(&c) == Market::Asx {
+                        Some(c)
+                    } else if own && !c.contains(':') && !c.trim().is_empty() {
+                        Some(format!("ASX:{}", c.trim()))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else {
+            v
+        };
+        let mut seen = std::collections::HashSet::new();
+        v.into_iter().filter(|t| seen.insert(qsym(t))).collect()
+    }
+}
+
+#[cfg(test)]
+mod asx_mode_tests {
+    use super::Config;
+
+    #[test]
+    fn asx_mode_maps_bare_tickers_and_drops_us() {
+        let mut c = Config::default();
+        c.algo.symbols = vec!["CBA".into(), "BHP.AX".into(), "ASX:NAB".into(), "NASDAQ:AAPL".into(), "cba".into()];
+        assert_eq!(c.algo_symbols(), vec!["CBA".to_string(), "BHP.AX".into(), "ASX:NAB".into(), "NASDAQ:AAPL".into()]);
+        c.asx_mode = true;
+        assert_eq!(c.algo_symbols(), vec!["ASX:CBA".to_string(), "BHP.AX".into(), "ASX:NAB".into()]);
+    }
+
+    #[test]
+    fn asx_mode_takes_only_asx_from_my_stocks() {
+        let mut c = Config::default();
+        c.watchlist = vec!["META".into(), "ASX:WES".into(), "CSL.AX".into()];
+        c.asx_mode = true;
+        let v = c.algo_symbols();
+        assert!(v.contains(&"ASX:WES".to_string()) && v.contains(&"CSL.AX".to_string()));
+        assert!(!v.iter().any(|t| t.contains("META")));
     }
 }

@@ -2099,9 +2099,8 @@ fn push_alerts(s: &S, cfg: &Config, list: Vec<Alert>) {
 
 /// Stocks the auto-trader watches: its own list, else My stocks.
 fn algo_symbols(c: &Config) -> Vec<String> {
-    let v = if c.algo.symbols.is_empty() { c.my_stocks() } else { c.algo.symbols.clone() };
-    let mut seen = HashSet::new();
-    v.into_iter().filter(|t| seen.insert(tvscan::market::qsym(t))).collect()
+    // ASX trading ticked: ASX stocks only (see Config::algo_symbols).
+    c.algo_symbols()
 }
 
 /// Where the auto-trader's orders go, for its mode and the broker set on the Trade tab.

@@ -145,6 +145,10 @@ impl App {
         let live = DayTrader::live_setups(dc, &st);
         self.day_confirm_window(ctx, cap, dc);
         egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+            self.ui_asx_toggle(ui);
+            if st.trades.iter().any(|t| t.open && (tvscan::market::Market::of(&t.symbol) == tvscan::market::Market::Asx) != c.asx_mode) {
+                ui.label(RichText::new("Open trades from the other market are managed first; the ASX setting takes effect once they are closed.").color(AMBER).small());
+            }
             ui.horizontal_wrapped(|ui| {
                 if st.running {
                     ui.label(RichText::new("● RUNNING").color(GREEN).strong());

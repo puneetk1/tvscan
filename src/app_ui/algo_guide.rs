@@ -248,7 +248,22 @@ impl App {
                     ui.label(RichText::new(info.name).strong()).on_hover_text(info.what);
                     chip(ui, info.tf.short(), if info.tf == tvscan::algo::Tf::Hourly { AMBER } else { BLUE });
                     ui.label(if stocks.is_empty() { "none".to_string() } else { stocks.join(", ") });
-                    ui.label(RichText::new(signals.to_string()).color(if signals > 0 { GREEN } else { ui.visuals().text_color() }));
+                    if signals > 0 {
+                        // Name the stocks with a signal, not just how many.
+                        let names: Vec<String> = rows
+                            .iter()
+                            .filter(|r| r.state.contains("SIGNAL"))
+                            .map(|r| if r.side.is_empty() { r.symbol.clone() } else { format!("{} ({})", r.symbol, r.side) })
+                            .collect();
+                        let tip: Vec<String> = rows
+                            .iter()
+                            .filter(|r| r.state.contains("SIGNAL"))
+                            .map(|r| format!("{} · {} · {}: {}", r.symbol, info.name, if r.call.is_empty() { &r.state } else { &r.call }, if r.next.is_empty() { &r.detail } else { &r.next }))
+                            .collect();
+                        ui.label(RichText::new(format!("{signals} · {}", names.join(", "))).color(GREEN).strong()).on_hover_text(tip.join("\n"));
+                    } else {
+                        ui.label(RichText::new("0").color(ui.visuals().text_color()));
+                    }
                     ui.label(held.to_string());
                     ui.add(egui::Label::new(RichText::new(closest).small().weak()).truncate());
                     ui.end_row();
