@@ -82,6 +82,9 @@ impl App {
             d.max_trades = e.max_trades.clamp(1, 20);
             d.max_losers_in_row = e.max_losers_in_row.clamp(1, 10);
             d.allow_short = e.allow_short;
+            d.after_hours = e.after_hours;
+            d.ah_min_move_pct = e.ah_min_move_pct.clamp(2.0, 20.0);
+            d.ah_risk_scale = e.ah_risk_scale.clamp(0.1, 1.0);
             live.clone()
         };
         self.edit.daytrade = c.daytrade.clone();
@@ -264,6 +267,18 @@ impl App {
                         ui.checkbox(&mut e.allow_short, "");
                         ui.label("");
                         ui.end_row();
+                        ui.label("Trade after hours too");
+                        ui.checkbox(&mut e.after_hours, "");
+                        ui.label(RichText::new(format!("earnings movers, 4:30 to {} New York (8:30am Sydney on); not backtest-proven", e.ah_flat_by)).weak());
+                        ui.end_row();
+                        ui.label("After hours: smallest move (%)");
+                        ui.add_enabled(e.after_hours, egui::DragValue::new(&mut e.ah_min_move_pct).range(2.0..=20.0).speed(0.5).suffix("%"));
+                        ui.label(RichText::new("move from the regular close after the earnings release").weak());
+                        ui.end_row();
+                        ui.label("After hours: share of risk");
+                        ui.add_enabled(e.after_hours, egui::DragValue::new(&mut e.ah_risk_scale).range(0.1..=1.0).speed(0.05));
+                        ui.label(RichText::new(format!("{} lost if the stop is hit · stop-limit orders, which can miss on a jump", money(amt * e.risk_pct / 100.0 * e.ah_risk_scale))).weak());
+                        ui.end_row();
                     });
                     let changed = e.capital != dc.capital
                         || e.risk_pct != dc.risk_pct
@@ -273,7 +288,10 @@ impl App {
                         || e.max_open != dc.max_open
                         || e.max_trades != dc.max_trades
                         || e.max_losers_in_row != dc.max_losers_in_row
-                        || e.allow_short != dc.allow_short;
+                        || e.allow_short != dc.allow_short
+                        || e.after_hours != dc.after_hours
+                        || e.ah_min_move_pct != dc.ah_min_move_pct
+                        || e.ah_risk_scale != dc.ah_risk_scale;
                     ui.horizontal(|ui| {
                         if ui.add_enabled(changed, egui::Button::new(RichText::new("Save money and risk").strong())).clicked() {
                             self.set_day_money(&e, ctx);

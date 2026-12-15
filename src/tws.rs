@@ -318,6 +318,40 @@ impl Tws {
     /// was sent; once the orders are submitted the ids come back even if IBKR's answer is a
     /// rejection or never arrives (then `status` is Err), so the caller can track them.
     pub async fn place_tracked(&self, account: &str, t: &Ticket) -> Result<Placed> {
+        self.place_inner(account, t, false).await
+    }
+
+    /// Like `place_tracked`, for after-hours trading: every order may fill outside regular
+    /// hours, and the stop is a stop-limit (a plain stop never triggers outside regular hours)
+    /// with its limit 1% past the stop (at least $0.05) so it can still fill on a jump.
+    pub async fn place_tracked_ah(&self, account: &str, t: &Ticket) -> Result<Placed> {
+        self.place_inner(account, t, true).await
+    }
+
+    /// A lone GTC stop-limit for a US stock that may trigger outside regular hours: protection
+    /// for shares held overnight when their bracket stop is gone. Returns the order id.
+    pub async fn place_stop_limit(&self, account: &str, symbol: &str, sell: bool, qty: f64, stop: f64, limit: f64) -> Result<i32> {
+        let sym = crate::scanner::bare(symbol);
+        let contract = Contract::stock(sym.as_str()).build();
+        let id = self.client.next_order_id();
+        let o = Order {
+            order_id: id,
+            action: if sell { Action::Sell } else { Action::Buy },
+            total_quantity: qty,
+            order_type: Some(OrderType::StopLimit),
+            aux_price: Some(stop),
+            limit_price: Some(limit),
+            tif: TimeInForce::GoodTillCanceled,
+            account: account.to_string(),
+            outside_rth: true,
+            transmit: true,
+            ..Default::default()
+        };
+        self.client.submit_orders([(id, &contract, &o)].into_iter()).await?;
+        Ok(id)
+    }
+
+    async fn place_inner(&self, account: &str, t: &Ticket, ah: bool) -> Result<Placed> {
         t.validate()?;
         // ASX stocks: SMART routing (IB Gateway rejects direct-routed orders by default, error
         // 10311), pinned to the ASX listing in AUD so IBKR never picks a US namesake.
@@ -344,7 +378,7 @@ impl Tws {
             tif,
             account: account.to_string(),
             transmit: !has_children,
-            outside_rth: t.outside_rth,
+            outside_rth: t.outside_rth || ah,
             ..Default::default()
         };
         let mut orders = vec![parent];
@@ -358,16 +392,21 @@ impl Tws {
             let stop = kind == OrderType::Stop;
             let id = self.client.next_order_id();
             if stop { stop_id = Some(id) } else { target_id = Some(id) }
+            // After hours the stop is a stop-limit, its limit 1% (at least $0.05) past the stop.
+            let past = (px * 0.01).max(0.05);
+            let stop_limit = if exit == Action::Sell { px - past } else { px + past };
+            let stop_limit = (stop_limit * 100.0).round() / 100.0;
             orders.push(Order {
                 order_id: id,
                 parent_id,
                 action: exit,
                 total_quantity: t.quantity,
-                order_type: Some(kind),
-                limit_price: if stop { None } else { Some(px) },
+                order_type: Some(if stop && ah { OrderType::StopLimit } else { kind }),
+                limit_price: if stop { if ah { Some(stop_limit) } else { None } } else { Some(px) },
                 aux_price: if stop { Some(px) } else { None },
                 tif: TimeInForce::GoodTillCanceled,
                 account: account.to_string(),
+                outside_rth: ah,
                 // The last child transmits the whole bracket.
                 transmit: k + 1 == n,
                 ..Default::default()

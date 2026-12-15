@@ -93,10 +93,20 @@ pub async fn fetch(http: &reqwest::Client, symbol: &str, tf: Timeframe) -> Resul
 
 /// Bars for any Yahoo interval/range, e.g. ("1d", "5y") for model training.
 pub async fn fetch_range(http: &reqwest::Client, symbol: &str, interval: &str, range: &str) -> Result<Vec<Bar>> {
+    fetch_range_opt(http, symbol, interval, range, false).await
+}
+
+/// Like `fetch_range`, with pre-market and after-hours bars included (US 4:00-9:30 and
+/// 16:00-20:00 New York). Yahoo reports no volume for those bars.
+pub async fn fetch_range_ext(http: &reqwest::Client, symbol: &str, interval: &str, range: &str) -> Result<Vec<Bar>> {
+    fetch_range_opt(http, symbol, interval, range, true).await
+}
+
+async fn fetch_range_opt(http: &reqwest::Client, symbol: &str, interval: &str, range: &str, prepost: bool) -> Result<Vec<Bar>> {
     let url = format!("https://query1.finance.yahoo.com/v8/finance/chart/{}", yahoo_symbol(symbol));
     let v: Value = http
         .get(&url)
-        .query(&[("interval", interval), ("range", range), ("includePrePost", "false")])
+        .query(&[("interval", interval), ("range", range), ("includePrePost", if prepost { "true" } else { "false" })])
         .send()
         .await
         .context("price history request failed")?
@@ -121,7 +131,7 @@ pub async fn fetch_range(http: &reqwest::Client, symbol: &str, interval: &str, r
     if out.len() < 5 {
         bail!("not enough price history for {symbol} ({} bars)", out.len());
     }
-    let (sym, tf, bars) = (yahoo_symbol(symbol), interval.to_string(), out.clone());
+    let (sym, tf, bars) = (yahoo_symbol(symbol), if prepost { format!("{interval}_ext") } else { interval.to_string() }, out.clone());
     // Archive off the async thread; a slow disk never delays a scan.
     let _ = tokio::task::spawn_blocking(move || crate::store::save_bars(&sym, &tf, &bars));
     Ok(out)

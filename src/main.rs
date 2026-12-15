@@ -125,6 +125,9 @@ enum Cmd {
         time_stop: Option<i64>,
         #[arg(long)]
         min_stop_atr: Option<f64>,
+        /// After hours only, on the S&P 500 and Nasdaq 100 (earnings reactions are rare)
+        #[arg(long)]
+        ah_only: bool,
     },
     /// Today's targets: intraday BUY / SHORT / WATCH signals from news, earnings, analysts,
     /// regulators and debt news, spread across sectors
@@ -457,12 +460,41 @@ async fn run() -> Result<()> {
         Cmd::Analyze { symbol, skill, ask, dry_run } => analyze(&cfg, &symbol, skill, ask, dry_run).await?,
         Cmd::Signal { symbol, tf, pine, json } => signal_cmd(&cfg, &symbol, &tf, pine, json).await?,
         Cmd::Movers { limit, ai, json } => movers_cmd(&cfg, limit, ai, json).await?,
-        Cmd::DaytradeBacktest { symbols, target_r, time_stop, min_stop_atr } => {
+        Cmd::DaytradeBacktest { symbols, target_r, time_stop, min_stop_atr, ah_only } => {
             let mut dc = cfg.daytrade.clone();
             if let Some(v) = target_r { dc.target_r = v; }
             if let Some(v) = time_stop { dc.time_stop_min = v; }
             if let Some(v) = min_stop_atr { dc.min_stop_atr = v; }
-            daytrade_backtest_cmd(&dc, symbols).await?
+            if ah_only {
+                let sc = tvscan::scanner::Scanner::new()?;
+                let syms = tvscan::daytrade::ah_universe(&sc).await?;
+                println!("{} stocks", syms.len());
+                let mut ext = vec![];
+                for s in &syms {
+                    if let Ok(b) = tvscan::bars::fetch_range_ext(sc.http(), s, "5m", "60d").await {
+                        ext.push((s.clone(), b));
+                    }
+                }
+                let (mut ev, mut cont, mut fade) = (0, 0, 0);
+                for (_, x) in &ext {
+                    for d in tvscan::daytrade::ah_days(x) {
+                        let p: Vec<&tvscan::bars::Bar> = d.bars.iter().filter(|b| (970..985).contains(&tvscan::daytrade::ny_mins(b.t))).collect();
+                        if p.len() < 3 { continue; }
+                        let mv = p[0].o / d.reg_close - 1.0;
+                        if mv.abs() < dc.ah_min_move_pct / 100.0 { continue; }
+                        ev += 1;
+                        let at = |m: u32| d.bars.iter().find(|b| tvscan::daytrade::ny_mins(b.t) >= m).map(|b| b.c);
+                        if let (Some(a), Some(z)) = (at(16 * 60 + 25), at(18 * 60 + 30)) {
+                            if (z - a) * mv.signum() > 0.0 { cont += 1 } else { fade += 1 }
+                        }
+                    }
+                }
+                println!("after-hours moves of {}%+: {ev}; from 16:25 to 18:30 they continued {cont} times, faded {fade}", dc.ah_min_move_pct);
+                let b = tvscan::daytrade::backtest_ah(&ext, &dc);
+                println!("{} with bars · {:<12} {} trades ({} long, {} short) win {:.0}% {:+.3}R/trade PF {:.2} total {:+.1}R maxDD {:.1}R {}", ext.len(), b.setup, b.trades, b.longs, b.shorts, if b.trades > 0 { 100.0 * b.wins as f64 / b.trades as f64 } else { 0.0 }, b.exp_r, b.profit_factor, b.total_r, b.max_dd_r, if b.passed { "PASS" } else { "off" });
+            } else {
+                daytrade_backtest_cmd(&dc, symbols).await?
+            }
         }
         Cmd::Targets { apply, session, json } => targets_cmd(cfg, apply, session, json).await?,
         Cmd::Train { symbols } => train_cmd(&cfg, symbols).await?,
@@ -1018,7 +1050,16 @@ async fn daytrade_backtest_cmd(dc: &tvscan::daytrade::DayCfg, symbols: Vec<Strin
         }
     }
     println!("{} symbols, 60 days of 5-minute bars, costs: 0.05% slippage per side + $0.0035/share", series.len());
-    for b in tvscan::daytrade::backtest(&series, dc) {
+    let mut ext = vec![];
+    for s in &syms {
+        if let Ok(b) = tvscan::bars::fetch_range_ext(&http, s, "5m", "60d").await {
+            ext.push((s.clone(), b));
+        }
+    }
+    let mut all = tvscan::daytrade::backtest(&series, dc);
+    all.push(tvscan::daytrade::backtest_ah(&ext, dc));
+    println!("after hours: {} symbols with extended-hours bars, 0.2% slippage per side", ext.len());
+    for b in all {
         println!(
             "{:<14} {:>4} trades ({:>3} long, {:>3} short)  win {:>5.1}%  {:+.3}R/trade  PF {:>5.2}  total {:+7.1}R  max DD {:>5.1}R  {}",
             b.setup, b.trades, b.longs, b.shorts, if b.trades > 0 { 100.0 * b.wins as f64 / b.trades as f64 } else { 0.0 },

@@ -90,6 +90,18 @@ pub struct DayCfg {
     pub watch: Vec<String>,
     /// Trade only your tickers (no mover scan).
     pub only_watch: bool,
+    /// Also trade after hours (16:00-20:00 New York): earnings reactions only, smaller size,
+    /// stop-limit orders that work outside regular hours.
+    pub after_hours: bool,
+    /// Smallest after-hours move from the regular close (%) to look at a stock.
+    pub ah_min_move_pct: f64,
+    /// After-hours entry window and flat-by time (New York).
+    pub ah_first_entry: String,
+    pub ah_last_entry: String,
+    pub ah_flat_by: String,
+    /// After-hours risk as a share of the normal risk per trade (0.5 = half).
+    pub ah_risk_scale: f64,
+    pub ah_target_r: f64,
 }
 
 impl Default for DayCfg {
@@ -123,6 +135,13 @@ impl Default for DayCfg {
             backtest_symbols: vec![],
             watch: vec![],
             only_watch: false,
+            after_hours: false,
+            ah_min_move_pct: 4.0,
+            ah_first_entry: "16:25".into(),
+            ah_last_entry: "17:15".into(),
+            ah_flat_by: "18:30".into(),
+            ah_risk_scale: 0.5,
+            ah_target_r: 2.0,
         }
     }
 }
@@ -161,6 +180,8 @@ pub enum Setup {
     GapGo,
     VwapPullback,
     GapFade,
+    /// After hours: the break of the first pause after an earnings release.
+    AhEarnings,
 }
 
 impl Setup {
@@ -171,6 +192,7 @@ impl Setup {
             Setup::GapGo => "gap_go",
             Setup::VwapPullback => "vwap_pullback",
             Setup::GapFade => "gap_fade",
+            Setup::AhEarnings => "ah_earnings",
         }
     }
     pub fn label(&self) -> &'static str {
@@ -179,14 +201,15 @@ impl Setup {
             Setup::GapGo => "Gap and go",
             Setup::VwapPullback => "VWAP pullback",
             Setup::GapFade => "Gap fade",
+            Setup::AhEarnings => "After-hours earnings drift",
         }
     }
     pub fn from_key(k: &str) -> Option<Setup> {
-        Setup::ALL.into_iter().find(|s| s.key() == k)
+        Setup::ALL.into_iter().chain([Setup::AhEarnings]).find(|s| s.key() == k)
     }
     /// Trend setups need 4 of 4 on the four-signal check; the gap fade trades against the move.
     pub fn trend(&self) -> bool {
-        !matches!(self, Setup::GapFade)
+        !matches!(self, Setup::GapFade | Setup::AhEarnings)
     }
 }
 
@@ -441,6 +464,7 @@ pub fn check(p: &Prep, b: &[Bar], i: usize, setup: Setup, ctx: &Ctx) -> Option<S
                 None
             }
         }
+        Setup::AhEarnings => return None,
         Setup::GapFade => {
             if ctx.has_news == Some(true) || end < 10 * 60 {
                 return None;
@@ -643,6 +667,186 @@ pub const BACKTEST_BASKET: &[&str] = &[
     "LCID", "NIO", "XPEV", "PLUG", "CHWY", "ROKU", "SNAP", "PINS", "RDDT", "DUOL",
 ];
 
+// ───────────────────────────── after hours ─────────────────────────────
+
+/// After-hours window (US 16:00-20:00 New York), minutes after midnight.
+pub const AH_OPEN: u32 = 16 * 60;
+pub const AH_CLOSE: u32 = 20 * 60;
+/// Slippage per side used for after-hours trades in the backtest (thinner markets).
+const AH_SLIP: f64 = 0.002;
+
+/// One New York day's after-hours bars and the regular-session close before them.
+pub struct AhDay {
+    pub date: NaiveDate,
+    pub reg_close: f64,
+    pub bars: Vec<Bar>,
+}
+
+/// Trim wicks more than 2% beyond the bar's body: after-hours data carries stray prints (often
+/// at the regular close) that never traded in size.
+pub fn clean_wicks(b: &Bar) -> Bar {
+    let (top, bot) = (b.o.max(b.c), b.o.min(b.c));
+    Bar { h: b.h.min(top * 1.02), l: b.l.max(bot * 0.98), ..*b }
+}
+
+/// Split extended-hours 5-minute bars into days with their regular close and after-hours bars.
+pub fn ah_days(ext: &[Bar]) -> Vec<AhDay> {
+    let mut out: Vec<AhDay> = vec![];
+    let mut reg_close: HashMap<NaiveDate, f64> = HashMap::new();
+    for b in ext {
+        let m = ny_mins(b.t);
+        if (OPEN..CLOSE).contains(&m) {
+            reg_close.insert(ny_date(b.t), b.c);
+        }
+    }
+    for b in ext {
+        let m = ny_mins(b.t);
+        if !(AH_OPEN..AH_CLOSE).contains(&m) {
+            continue;
+        }
+        let d = ny_date(b.t);
+        let Some(rc) = reg_close.get(&d).copied() else { continue };
+        let b = clean_wicks(b);
+        match out.last_mut() {
+            Some(x) if x.date == d => x.bars.push(b),
+            _ => out.push(AhDay { date: d, reg_close: rc, bars: vec![b] }),
+        }
+    }
+    out
+}
+
+/// After-hours earnings drift on closed bar i of one day's after-hours bars: the stock moved at
+/// least `ah_min_move_pct` from the regular close on the release, paused (the 16:10-16:25
+/// bars), and the first bar after the pause still holds the move (closes on the move's side of
+/// the pause midpoint). Stop on the other side of the pause (at least 0.6% away), target
+/// `ah_target_r` R, out by `ah_flat_by`.
+pub fn ah_check(day: &AhDay, i: usize, c: &DayCfg) -> Option<Sig> {
+    let b = &day.bars;
+    if i >= b.len() {
+        return None;
+    }
+    let first = hhmm(&c.ah_first_entry, 16 * 60 + 25).max(16 * 60 + 25);
+    let last = hhmm(&c.ah_last_entry, 17 * 60 + 15);
+    let end = ny_mins(b[i].t + BAR);
+    if end <= first || end > last {
+        return None;
+    }
+    let pause: Vec<usize> = (0..b.len()).filter(|&j| (16 * 60 + 10..16 * 60 + 25).contains(&ny_mins(b[j].t))).collect();
+    if pause.len() < 3 || i <= *pause.last().unwrap() {
+        return None;
+    }
+    let hi = pause.iter().map(|&j| b[j].h).fold(f64::MIN, f64::max);
+    let lo = pause.iter().map(|&j| b[j].l).fold(f64::MAX, f64::min);
+    let px0 = b[pause[0]].o;
+    let mv = (px0 / day.reg_close - 1.0) * 100.0;
+    if mv.abs() < c.ah_min_move_pct || hi <= lo || (hi - lo) > 0.04 * px0 {
+        return None;
+    }
+    let long = mv > 0.0;
+    if !long && !c.allow_short {
+        return None;
+    }
+    // Enter on the first bar after the pause if the stock still holds its move: it closes on
+    // the move's side of the pause midpoint and still at least the minimum move from the close.
+    let after = pause.last().unwrap() + 1;
+    if i != after {
+        return None;
+    }
+    let x = &b[i];
+    let mid = (hi + lo) / 2.0;
+    let still = (x.c / day.reg_close - 1.0) * 100.0;
+    if (long && x.c <= mid) || (!long && x.c >= mid) || still.abs() < c.ah_min_move_pct || still.signum() != mv.signum() {
+        return None;
+    }
+    let entry = x.c;
+    let min_r = 0.006 * entry;
+    let mut stop = if long { lo } else { hi };
+    if (entry - stop).abs() < min_r {
+        stop = if long { entry - min_r } else { entry + min_r };
+    }
+    let r = (entry - stop).abs();
+    if r > 0.04 * entry {
+        return None;
+    }
+    let target = if long { entry + c.ah_target_r * r } else { entry - c.ah_target_r * r };
+    Some(Sig {
+        setup: Setup::AhEarnings,
+        long,
+        entry,
+        stop,
+        target,
+        bar_t: x.t,
+        four: 0,
+        why: format!("{} {:.1}% after hours on the release and holding it after the {lo:.2}-{hi:.2} pause", if long { "up" } else { "down" }, mv.abs()),
+    })
+}
+
+/// Simulate an after-hours trade: entry at the next bar's open, stop first when a bar hits
+/// both, out at the bar reaching `ah_flat_by`. Result in R after 0.2% slippage a side.
+pub fn ah_simulate(day: &AhDay, i: usize, sig: &Sig, flat_by: u32) -> Option<f64> {
+    let b = &day.bars;
+    let j0 = i + 1;
+    if j0 >= b.len() {
+        return None;
+    }
+    let dir = if sig.long { 1.0 } else { -1.0 };
+    let fill = b[j0].o * (1.0 + dir * AH_SLIP);
+    let r = (fill - sig.stop) * dir;
+    if r <= 0.0 {
+        return None;
+    }
+    for j in j0..b.len() {
+        let x = &b[j];
+        let hit_stop = if sig.long { x.l <= sig.stop } else { x.h >= sig.stop };
+        let hit_tgt = if sig.long { x.h >= sig.target } else { x.l <= sig.target };
+        let exit = if hit_stop {
+            Some(if sig.long { x.o.min(sig.stop) } else { x.o.max(sig.stop) })
+        } else if hit_tgt {
+            Some(sig.target)
+        } else if ny_mins(x.t + BAR) >= flat_by || j + 1 == b.len() {
+            Some(x.c)
+        } else {
+            None
+        };
+        if let Some(e) = exit {
+            let e = e * (1.0 - dir * AH_SLIP);
+            return Some(((e - fill) * dir - 2.0 * COMM) / r);
+        }
+    }
+    None
+}
+
+/// Stocks the after-hours backtest runs on: the S&P 500 and Nasdaq 100 (earnings reactions
+/// are rare per stock, so the test needs many stocks).
+pub async fn ah_universe(sc: &Scanner) -> Result<Vec<String>> {
+    let p = crate::config::Profile { universe: vec!["sp500".into(), "ndx100".into()], market: Some("us".into()), min_avg_volume: Some(1_000_000.0), limit: Some(1000), ..Default::default() };
+    let (_, rows) = sc.scan(&p).await?;
+    let mut v: Vec<String> = rows.into_iter().map(|r| bare(&r.symbol)).collect();
+    v.sort();
+    v.dedup();
+    Ok(v)
+}
+
+/// Backtest the after-hours setup over extended-hours 5-minute bars, one trade a day per stock.
+pub fn backtest_ah(series: &[(String, Vec<Bar>)], cfg: &DayCfg) -> BtStats {
+    let flat = hhmm(&cfg.ah_flat_by, 18 * 60 + 30);
+    let (mut rs, mut longs, mut shorts) = (vec![], 0, 0);
+    for (_, ext) in series {
+        for day in ah_days(ext) {
+            for i in 0..day.bars.len() {
+                if let Some(sig) = ah_check(&day, i, cfg) {
+                    if let Some(r) = ah_simulate(&day, i, &sig, flat) {
+                        rs.push(r);
+                        if sig.long { longs += 1 } else { shorts += 1 }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    stats(Setup::AhEarnings.key(), &rs, longs, shorts, cfg.min_backtest_trades)
+}
+
 // ───────────────────────────── sizing and limits ─────────────────────────────
 
 /// Whole shares for a trade, or why not: risk per trade, then the position cap.
@@ -717,6 +921,12 @@ pub struct DayTrade {
     pub target_id: i32,
     #[serde(default)]
     pub close_ids: Vec<i32>,
+    /// Taken after hours: stop-limit legs, closes by limit orders that work outside regular hours.
+    #[serde(default)]
+    pub ah: bool,
+    /// The protective stop-limit placed when its stop was gone outside trading hours (also in close_ids).
+    #[serde(default)]
+    pub protect_id: i32,
     #[serde(default)]
     pub client_id: i32,
     pub symbol: String,
@@ -808,6 +1018,9 @@ pub struct LogLine {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DayState {
+    /// New York day the after-hours note was logged.
+    #[serde(default)]
+    pub ah_noted: String,
     /// Started from the app (trades) or stopped (scans and previews only).
     pub running: bool,
     /// New York date the trades and limits below belong to.
@@ -940,6 +1153,18 @@ pub fn in_session(t: i64) -> bool {
     session_for(ny_date(t)).is_some_and(|(o, c)| (o..c).contains(&ny_mins(t)))
 }
 
+/// The after-hours window (4:00 to 8:00pm New York) on a full trading day. Early-close days
+/// have no after-hours window here.
+pub fn ah_window(t: i64) -> bool {
+    session_for(ny_date(t)).is_some_and(|(_, c)| c == CLOSE) && (AH_OPEN..AH_CLOSE).contains(&ny_mins(t))
+}
+
+/// The limit price of an after-hours stop-limit: 1% (at least $0.05) past the stop.
+pub fn ah_stop_limit(stop: f64, long: bool) -> f64 {
+    let past = (stop * 0.01).max(0.05);
+    ((if long { stop - past } else { stop + past }) * 100.0).round() / 100.0
+}
+
 // ───────────────────────────── the trader ─────────────────────────────
 
 /// IB Gateway connection and account the trader sends orders to.
@@ -956,6 +1181,8 @@ pub struct DayTrader {
     news: HashMap<String, (i64, bool, f64, String)>,
     rows: Vec<Row>,
     last_reconcile: i64,
+    /// Extended-hours 5-minute bars per stock (fetched, bars), for the after-hours window.
+    ext: HashMap<String, (i64, Vec<Bar>)>,
 }
 
 pub fn capital(cfg: &crate::config::Config) -> f64 {
@@ -1004,6 +1231,9 @@ pub enum Step {
     Done(String),
     /// Do this, but only if the next pass agrees (a fill IBKR reports late is never missed).
     Confirm(Box<Step>),
+    /// Outside the hours it can trade, shares are held with no stop working: place a GTC
+    /// stop-limit for this many shares that works outside regular hours.
+    Protect(f64),
 }
 
 /// IBKR's view of one trade.
@@ -1018,6 +1248,8 @@ pub struct View {
     pub closes_working: Vec<i32>,
     /// Net position in the stock at IBKR (signed).
     pub net: f64,
+    /// After hours: the price is past the stop-limit's limit, so the stop may never fill.
+    pub through_stop: bool,
 }
 
 /// The decision for one trade. Pure, so every case is tested.
@@ -1033,6 +1265,19 @@ pub fn decide(t: &DayTrade, v: &View, now: i64, entry_timeout: i64, session: boo
         }
         if held <= 0.0 && !v.parent_working && !v.stop_working && !v.target_working && v.closes_working.is_empty() {
             return Step::Confirm(Box::new(Step::Done(t.reason.clone())));
+        }
+        // An after-hours trade whose stop was cancelled for a close that did not fill in time:
+        // put a stop back so it is not held overnight unprotected.
+        if t.ah && closable >= 1.0 && !v.stop_working {
+            // Closes still working would hold the shares unprotected: cancel them first.
+            let others: Vec<i32> = v.closes_working.iter().copied().filter(|id| *id != t.protect_id).collect();
+            if !others.is_empty() {
+                return if now - t.last_cancel >= 5 { Step::Cancel(others) } else { Step::Wait };
+            }
+            if t.protect_id > 0 && v.closes_working.contains(&t.protect_id) {
+                return Step::Wait;
+            }
+            return if now - t.last_close >= 30 { Step::Confirm(Box::new(Step::Protect(closable))) } else { Step::Wait };
         }
         return Step::Wait;
     }
@@ -1084,6 +1329,9 @@ pub fn decide(t: &DayTrade, v: &View, now: i64, entry_timeout: i64, session: boo
         }
         return Step::Confirm(Box::new(Step::Done(String::new())));
     }
+    if t.ah && v.through_stop {
+        return Step::Confirm(Box::new(Step::BeginClose("price went past the stop-limit's limit: backup stop".into())));
+    }
     if !v.stop_working {
         return Step::Confirm(Box::new(Step::BeginClose("its stop order is no longer working at IBKR".into())));
     }
@@ -1108,6 +1356,18 @@ impl DayTrader {
         // Drop the bar still forming.
         let b: Vec<Bar> = session_bars(&raw).into_iter().filter(|x| x.t + BAR <= now).collect();
         self.bars.insert(sym.to_string(), (now, b.clone()));
+        Ok(b)
+    }
+
+    /// Extended-hours 5-minute bars, the bar still forming included (callers drop it for signals).
+    async fn ext_bars(&mut self, http: &reqwest::Client, sym: &str, now: i64) -> Result<Vec<Bar>> {
+        if let Some((t, b)) = self.ext.get(sym) {
+            if now - t < 20 {
+                return Ok(b.clone());
+            }
+        }
+        let b = crate::bars::fetch_range_ext(http, sym, "5m", "5d").await?;
+        self.ext.insert(sym.to_string(), (now, b.clone()));
         Ok(b)
     }
 
@@ -1193,6 +1453,8 @@ impl DayTrader {
         let first = hhmm(&dc.first_entry, 585);
         let last = hhmm(&dc.last_entry, 915).min(close_m.saturating_sub(45));
         let flat = hhmm(&dc.flat_by, 950).min(close_m.saturating_sub(10));
+        let ah_win = ah_window(now);
+        let ah_flat = hhmm(&dc.ah_flat_by, 18 * 60 + 30).min(AH_CLOSE - 10);
 
         self.refresh_backtest(&http, dc, st, now).await;
 
@@ -1211,24 +1473,36 @@ impl DayTrader {
             if session && m >= flat {
                 st.begin_close_all(now, "flat by the close");
             }
+            if ah_win && m >= ah_flat {
+                for k in 0..st.trades.len() {
+                    if st.trades[k].ah {
+                        st.begin_close(k, now, "after-hours flat-by time");
+                    }
+                }
+            }
             if now - self.last_reconcile >= 10 || st.trades.iter().any(|t| t.closing) {
                 self.last_reconcile = now;
-                if let Err(e) = self.reconcile(b, dc, st, now, session).await {
-                    st.status = format!("Could not read IBKR, will retry: {e:#}");
-                    st.save();
-                    return;
-                }
-                let g = gate(dc, cap, st.realised(), st.open_pnl(), st.losers_in_row);
-                if session && g == Gate::LossLimit && st.trades.iter().any(|t| t.open && !t.closing) {
+                let fresh = match self.reconcile(b, sc, dc, st, now, session, ah_win).await {
+                    Ok(f) => f,
+                    Err(e) => {
+                        st.status = format!("Could not read IBKR, will retry: {e:#}");
+                        st.save();
+                        return;
+                    }
+                };
+                // Without a fresh price for every open trade, open P&L is left out of the limits.
+                let open_pnl = if fresh { st.open_pnl() } else { 0.0 };
+                let g = gate(dc, cap, st.realised(), open_pnl, st.losers_in_row);
+                if (session || ah_win) && g == Gate::LossLimit && st.trades.iter().any(|t| t.open && !t.closing) {
                     let why = format!("daily loss limit ({:.1}% of ${cap:.0}) hit", dc.daily_loss_pct);
                     st.begin_close_all(now, &why);
                     st.halted = format!("{why}: flattened and stopped for the day");
                     st.note(now, format!("Halted: {}", st.halted));
-                } else if session && g != Gate::Open && st.halted.is_empty() {
+                } else if (session || ah_win) && g != Gate::Open && st.halted.is_empty() {
                     st.halted = match g {
                         Gate::TargetReached => format!("daily profit lock reached ({:+.2}): no new trades today", st.realised()),
                         Gate::LosingStreak => format!("{} losing trades in a row: no new trades today", st.losers_in_row),
-                        _ => format!("daily loss limit hit ({:+.2}): stopped for the day", st.realised() + st.open_pnl()),
+                        _ => format!("daily loss limit hit ({:+.2}): stopped for the day", st.realised() + open_pnl),
                     };
                     st.note(now, format!("Halted: {}", st.halted));
                 }
@@ -1242,6 +1516,11 @@ impl DayTrader {
             }
         }
 
+        if ah_win {
+            self.tick_ah(sc, dc, broker.as_ref(), st, now, cap).await;
+            st.save();
+            return;
+        }
         if !session {
             let pending = st.trades.iter().filter(|t| t.open).count();
             st.status = if pending > 0 {
@@ -1249,7 +1528,7 @@ impl DayTrader {
             } else if sess.is_some() && m < OPEN {
                 "Waiting for the US open (9:30am New York)".into()
             } else {
-                "US market closed: the Day Trader trades the regular session only".into()
+                if dc.after_hours { "US market closed: the Day Trader trades the regular session and after hours to 8pm New York".into() } else { "US market closed: the Day Trader trades the regular session only".into() }
             };
             st.save();
             return;
@@ -1396,6 +1675,178 @@ impl DayTrader {
         st.save();
     }
 
+    /// The after-hours window (4:00 to 8:00pm New York): scan for stocks moving on news after
+    /// the close, take the after-hours earnings drift, manage open trades.
+    async fn tick_ah(&mut self, sc: &Scanner, dc: &DayCfg, broker: Option<&Broker<'_>>, st: &mut DayState, now: i64, cap: f64) {
+        let http = sc.http().clone();
+        let m = ny_mins(now);
+        let first = hhmm(&dc.ah_first_entry, 16 * 60 + 25).max(16 * 60 + 25);
+        let last = hhmm(&dc.ah_last_entry, 17 * 60 + 15).min(AH_CLOSE - 60);
+        let open = st.open_count();
+        if !dc.after_hours {
+            st.candidates.clear();
+            st.status = if open > 0 {
+                format!("After hours: managing {open} open trade(s); after-hours entries are off in the settings")
+            } else {
+                "After hours: after-hours trading is off in the settings".into()
+            };
+            return;
+        }
+
+        let today_s = ny_date(now).to_string();
+        if st.ah_noted != today_s {
+            st.ah_noted = today_s;
+            st.note(now, format!("After hours: watching earnings movers ({:.0}%+ from the close). This setup has not passed the backtest; it trades at {:.0}% of normal risk with stop-limit orders because after-hours trading is switched on.", dc.ah_min_move_pct, dc.ah_risk_scale * 100.0));
+        }
+
+        // Your tickers, then stocks moving after hours, every minute until the last entry time.
+        if m <= last && now - st.last_scan >= 60 {
+            st.last_scan = now;
+            let watch: Vec<String> = dc.watch.iter().map(|w| bare(w).to_ascii_uppercase()).filter(|w| !w.is_empty()).collect();
+            let mut rows: Vec<Row> = vec![];
+            if !watch.is_empty() {
+                match sc.quotes(&watch).await {
+                    Ok(q) => rows.extend(q),
+                    Err(e) => st.note(now, format!("Could not read your tickers: {e:#}")),
+                }
+            }
+            if !dc.only_watch {
+                let mut found: Vec<Row> = vec![];
+                for desc in [true, false] {
+                    let p = crate::config::Profile {
+                        description: "Day Trader after-hours movers".into(),
+                        universe: vec!["all".into()],
+                        market: Some("us".into()),
+                        min_price: Some(dc.min_price),
+                        min_avg_volume: Some(dc.min_avg_volume),
+                        sort_by: Some("postmarket_change".into()),
+                        sort_desc: Some(desc),
+                        limit: Some(30),
+                        ..Default::default()
+                    };
+                    match sc.scan(&p).await {
+                        Ok((_, f)) => found.extend(f),
+                        Err(e) => st.note(now, format!("After-hours mover scan failed: {e:#}")),
+                    }
+                }
+                let pm = |r: &Row| r.postmarket_change_pct.unwrap_or(0.0).abs();
+                found.retain(|r| pm(r) >= dc.ah_min_move_pct && !watch.contains(&bare(&r.symbol)));
+                found.sort_by(|a, b| pm(b).total_cmp(&pm(a)));
+                found.dedup_by(|a, b| a.symbol == b.symbol);
+                rows.extend(found);
+            }
+            self.rows = rows;
+        }
+
+        let held_elsewhere: Option<HashSet<String>> = match broker {
+            Some(b) => b.tws.positions(b.account).await.ok().map(|v| {
+                v.into_iter().map(|p| bare(&p.symbol)).filter(|s| !st.trades.iter().any(|t| t.open && bare(&t.symbol) == *s)).collect()
+            }),
+            None => None,
+        };
+        let traded: HashSet<String> = st.trades.iter().map(|t| bare(&t.symbol)).collect();
+        let today = ny_date(now);
+        let mut cands = vec![];
+        let mut picks: Vec<(String, Sig, f64)> = vec![];
+        let rows: Vec<Row> = self.rows.iter().take(dc.max_candidates + dc.watch.len()).cloned().collect();
+        for r in rows {
+            let sym = bare(&r.symbol);
+            let mut c = Cand {
+                symbol: sym.clone(),
+                price: r.close.unwrap_or(0.0),
+                change_pct: r.postmarket_change_pct.unwrap_or(0.0),
+                rel_volume: r.rel_volume.unwrap_or(0.0),
+                ..Default::default()
+            };
+            let (_, tone, top) = self.news(&http, &r.ticker, &sym, now).await;
+            c.news = top;
+            c.tone = tone;
+            if held_elsewhere.as_ref().is_some_and(|h| h.contains(&sym)) {
+                c.note = "you hold it: skipped".into();
+                cands.push(c);
+                continue;
+            }
+            if traded.contains(&sym) {
+                c.note = "already traded today".into();
+                cands.push(c);
+                continue;
+            }
+            let ext = match self.ext_bars(&http, &sym, now).await {
+                Ok(b) => b,
+                Err(e) => {
+                    c.note = format!("no after-hours chart: {e:#}");
+                    cands.push(c);
+                    continue;
+                }
+            };
+            // Closed bars only for the signal.
+            let closed: Vec<Bar> = ext.iter().filter(|x| x.t + BAR <= now).copied().collect();
+            let Some(day) = ah_days(&closed).into_iter().find(|d| d.date == today) else {
+                c.note = "no after-hours bars yet".into();
+                cands.push(c);
+                continue;
+            };
+            let i = day.bars.len() - 1;
+            c.price = ext.last().map(|x| x.c).unwrap_or(day.bars[i].c);
+            c.change_pct = (c.price / day.reg_close - 1.0) * 100.0;
+            if now - (day.bars[i].t + BAR) > 6 * 60 {
+                c.note = "after-hours chart data is stale".into();
+                cands.push(c);
+                continue;
+            }
+            match ah_check(&day, i, dc) {
+                Some(sig) if (sig.long && tone <= -0.3) || (!sig.long && tone >= 0.3) => {
+                    c.note = format!("after-hours {} blocked by the news tone ({tone:+.2})", if sig.long { "long" } else { "short" });
+                }
+                Some(sig) => {
+                    c.signal = format!("{} {} @ {:.2}, stop-limit {:.2}/{:.2}, target {:.2}", sig.setup.label(), if sig.long { "LONG" } else { "SHORT" }, sig.entry, sig.stop, ah_stop_limit(sig.stop, sig.long), sig.target);
+                    picks.push((sym.clone(), sig, c.price));
+                }
+                None => {
+                    c.note = if m < first {
+                        "watching: after-hours entries from 4:30pm New York".into()
+                    } else if c.change_pct.abs() < dc.ah_min_move_pct {
+                        format!("moved {:+.1}% after hours: under the {:.0}% minimum", c.change_pct, dc.ah_min_move_pct)
+                    } else {
+                        "no after-hours setup on the last bar".into()
+                    };
+                }
+            }
+            cands.push(c);
+        }
+        st.candidates = cands;
+
+        let can_enter = st.running && self.block.is_empty() && st.halted.is_empty() && held_elsewhere.is_some() && (first..=last).contains(&m) && open < dc.max_open && st.trades.len() < dc.max_trades;
+        st.status = if !st.running {
+            "After hours, stopped: previewing only. Press Start to let it trade.".into()
+        } else if !self.block.is_empty() {
+            format!("After hours, no new trades: {}", self.block)
+        } else if !st.halted.is_empty() {
+            format!("After hours, no new trades: {}", st.halted)
+        } else if broker.is_none() {
+            "After hours: not connected to IB Gateway, can't trade".into()
+        } else if held_elsewhere.is_none() {
+            "After hours: could not read your positions from IBKR, no new trades until it can".into()
+        } else if m < first {
+            "After hours: watching earnings movers, entries from 4:30pm New York".into()
+        } else if m > last {
+            format!("After hours: no new entries this late, managing {open} open trade(s); out by {}", dc.ah_flat_by)
+        } else {
+            format!("Trading after hours (half size, stop-limits): {open} open, {} today", st.trades.len())
+        };
+        if let (true, Some(b)) = (can_enter, broker) {
+            let mut slots = dc.max_open - open;
+            for (sym, sig, px) in picks {
+                if slots == 0 || st.trades.len() >= dc.max_trades {
+                    break;
+                }
+                if self.enter(b, dc, cap, st, &sym, &sig, px, now).await {
+                    slots -= 1;
+                }
+            }
+        }
+    }
+
     async fn enter(&mut self, b: &Broker<'_>, dc: &DayCfg, cap: f64, st: &mut DayState, sym: &str, sig: &Sig, px: f64, now: i64) -> bool {
         let r = sig.risk();
         let last = if px > 0.0 { px } else { sig.entry };
@@ -1406,10 +1857,16 @@ impl DayTrader {
             return false;
         }
         let round = |x: f64| (x * 100.0).round() / 100.0;
-        // Marketable limit a little through the trigger, never more than 0.1R.
-        let through = (sig.entry * 0.0015).min(0.1 * r).max(0.01);
+        let ah = sig.setup == Setup::AhEarnings;
+        // Marketable limit a little through the trigger, never more than 0.1R (after hours
+        // spreads are wider: up to 0.2%).
+        let through = (sig.entry * if ah { 0.002 } else { 0.0015 }).min(0.1 * r).max(0.01);
         let limit = round(if sig.long { sig.entry + through } else { sig.entry - through });
-        let qty = match size(cap, dc.risk_pct, dc.max_position_pct, limit, sig.stop) {
+        // After hours: smaller risk and a smaller position cap.
+        let scale = if ah { dc.ah_risk_scale.clamp(0.1, 1.0) } else { 1.0 };
+        // After hours a stop-limit can fill as far as its limit, so size on that.
+        let worst = if ah { ah_stop_limit(round(sig.stop), sig.long) } else { sig.stop };
+        let qty = match size(cap, dc.risk_pct * scale, dc.max_position_pct * scale, limit, worst) {
             Ok(q) => q,
             Err(e) => {
                 st.note(now, format!("{sym}: {} skipped: {e}", sig.setup.label()));
@@ -1425,15 +1882,17 @@ impl DayTrader {
             stop_loss: Some(round(sig.stop)),
             take_profit: Some(round(sig.target)),
             tif: "DAY".into(),
-            outside_rth: false,
+            outside_rth: ah,
         };
-        match b.tws.place_tracked(b.account, &t).await {
+        let sent = if ah { b.tws.place_tracked_ah(b.account, &t).await } else { b.tws.place_tracked(b.account, &t).await };
+        match sent {
             Ok(p) => {
                 let status = match &p.status {
                     Ok(s) => s.clone(),
                     Err(e) => format!("{e} (tracked by order id)"),
                 };
-                st.note(now, format!("{sym}: {} {} {qty} @ {limit:.2} (stop {:.2}, target {:.2}, risk ${:.0}): {}. Order {} {status}", sig.setup.label(), if sig.long { "BUY" } else { "SHORT" }, sig.stop, sig.target, qty * (limit - sig.stop).abs(), sig.why, p.parent));
+                let stop_txt = if ah { format!("stop-limit {:.2}/{:.2}", sig.stop, ah_stop_limit(round(sig.stop), sig.long)) } else { format!("stop {:.2}", sig.stop) };
+                st.note(now, format!("{sym}: {}{} {} {qty} @ {limit:.2} ({stop_txt}, target {:.2}, risk ${:.0}): {}. Order {} {status}", if ah { "AFTER HOURS " } else { "" }, sig.setup.label(), if sig.long { "BUY" } else { "SHORT" }, sig.target, qty * (limit - worst).abs(), sig.why, p.parent));
                 // Even a rejected order is tracked by id: the next passes settle it from IBKR's records.
                 st.trades.push(DayTrade {
                     id: p.parent.to_string(),
@@ -1452,6 +1911,7 @@ impl DayTrader {
                     open: true,
                     mark: last,
                     why: sig.why.clone(),
+                    ah,
                     ..Default::default()
                 });
                 p.status.is_ok()
@@ -1468,17 +1928,40 @@ impl DayTrader {
     /// Match each open trade to IBKR by its own order ids: its fills, its working orders, and
     /// the net position as a cross-check. Any read that fails stops the pass (Err) and nothing
     /// is decided on partial data.
-    async fn reconcile(&mut self, b: &Broker<'_>, dc: &DayCfg, st: &mut DayState, now: i64, session: bool) -> Result<()> {
+    /// Ok(false) when an open trade had no fresh price (its P&L is not used for the limits).
+    async fn reconcile(&mut self, b: &Broker<'_>, sc: &Scanner, dc: &DayCfg, st: &mut DayState, now: i64, session: bool, ah_win: bool) -> Result<bool> {
         if !st.trades.iter().any(|t| t.open) {
-            return Ok(());
+            return Ok(true);
         }
         let orders = b.tws.my_orders().await?;
         let pos: Vec<Position> = b.tws.positions(b.account).await?;
         let syms: Vec<String> = st.trades.iter().filter(|t| t.open).map(|t| t.symbol.clone()).collect();
-        let marks: HashMap<String, f64> = match Scanner::new() {
-            Ok(sc) => sc.quotes(&syms).await.unwrap_or_default().into_iter().filter_map(|r| r.close.map(|c| (bare(&r.symbol), c))).collect(),
-            Err(_) => HashMap::new(),
-        };
+        // Regular session: the quote. Outside it the quote's close is the regular close, so the
+        // mark comes from extended-hours bars, and only if they are fresh; otherwise no mark.
+        // `through` holds the stocks whose last closed bar AND the bar now forming are both past
+        // the trade's stop-limit limit (two different bars, stray prints trimmed).
+        let mut marks: HashMap<String, f64> = HashMap::new();
+        let mut through: HashSet<String> = HashSet::new();
+        if session {
+            marks = sc.quotes(&syms).await.unwrap_or_default().into_iter().filter_map(|r| r.close.map(|c| (bare(&r.symbol), c))).collect();
+        } else {
+            let http = sc.http().clone();
+            for t in st.trades.iter().filter(|t| t.open) {
+                let s = bare(&t.symbol);
+                let Ok(b) = self.ext_bars(&http, &s, now).await else { continue };
+                let n = b.len();
+                if n < 2 || now - b[n - 1].t > 10 * 60 {
+                    continue;
+                }
+                let (prev, cur) = (clean_wicks(&b[n - 2]), clean_wicks(&b[n - 1]));
+                marks.insert(s.clone(), cur.c);
+                let lim = ah_stop_limit(t.stop, t.long);
+                if prev.t + BAR <= now && (prev.c - lim) * t.dir() < 0.0 && (cur.c - lim) * t.dir() < 0.0 {
+                    through.insert(s);
+                }
+            }
+        }
+        let mut fresh = true;
         let working = |id: i32| id > 0 && orders.get(&id).is_some_and(|o| o.working);
         for k in 0..st.trades.len() {
             if !st.trades[k].open {
@@ -1495,7 +1978,15 @@ impl DayTrader {
                 (exit_q, exit_px) = (t.seen_exit, t.seen_exit_px);
             }
             let net = pos.iter().find(|p| bare(&p.symbol) == bare(&t.symbol)).map(|p| p.quantity).unwrap_or(0.0);
+            if t.filled && !marks.contains_key(&bare(&t.symbol)) {
+                fresh = false;
+            }
+            // Orders can go out in the regular session, and after hours for an after-hours trade
+            // until 10 minutes before 8pm (a close started later might not finish, leaving the
+            // shares without their stop overnight).
+            let can_send = session || (t.ah && ah_win && ny_mins(now) < AH_CLOSE - 10);
             let v = View {
+                through_stop: t.ah && through.contains(&bare(&t.symbol)),
                 entry_q,
                 exit_q,
                 parent_working: working(t.parent_id),
@@ -1522,7 +2013,7 @@ impl DayTrader {
             if entry_q > 0.0 && !t.filled {
                 st.note(now, format!("{}: entry filled {entry_q} @ {entry_px:.2}", t.symbol));
             }
-            let step = match decide(&st.trades[k], &v, now, dc.entry_timeout_secs, session) {
+            let step = match decide(&st.trades[k], &v, now, dc.entry_timeout_secs, can_send) {
                 Step::Confirm(inner) => {
                     let key = format!("{inner:?}");
                     if st.trades[k].pending == key {
@@ -1541,9 +2032,10 @@ impl DayTrader {
             match step {
                 Step::Wait => {
                     let tr = &st.trades[k];
-                    if tr.closing && !session && tr.held >= 1.0 && !tr.warned {
+                    if tr.closing && !can_send && tr.held >= 1.0 && !tr.warned {
                         st.trades[k].warned = true;
-                        st.note(now, format!("{}: CLOSE PENDING: {} shares still held and the regular session is over. No sell is sent until the open; its stop and target stay at IBKR meanwhile. Check IBKR.", t.symbol, t.held));
+                        let prot = if v.stop_working { "its stop stays at IBKR meanwhile" } else if t.ah { "a GTC stop-limit is placed to protect it" } else { "ITS STOP IS NOT WORKING" };
+                        st.note(now, format!("{}: CLOSE PENDING: {} shares still held and trading hours are over. No close is sent until the open; {prot}. Check IBKR.", t.symbol, t.held));
                     }
                 }
                 Step::Cancel(ids) => {
@@ -1555,7 +2047,7 @@ impl DayTrader {
                     }
                 }
                 Step::Close(q) => {
-                    let id = self.send_close(b, st, k, q, now).await;
+                    let id = self.send_close(b, st, k, q, now, session).await;
                     if let Some(id) = id {
                         let tr = &mut st.trades[k];
                         tr.close_ids.push(id);
@@ -1564,6 +2056,23 @@ impl DayTrader {
                     }
                 }
                 Step::BeginClose(why) => st.begin_close(k, now, &why),
+                Step::Protect(q) => {
+                    // Stop at the trade's stop, or 2% from the last price if that is already past it.
+                    let mark = if st.trades[k].mark > 0.0 { st.trades[k].mark } else { t.entry };
+                    let stop = if t.long { t.stop.min(mark * 0.98) } else { t.stop.max(mark * 1.02) };
+                    let stop = (stop * 100.0).round() / 100.0;
+                    let lim = ah_stop_limit(stop, t.long);
+                    match b.tws.place_stop_limit(b.account, &t.symbol, t.long, q, stop, lim).await {
+                        Ok(id) => {
+                            let tr = &mut st.trades[k];
+                            tr.close_ids.push(id);
+                            tr.protect_id = id;
+                            tr.last_close = now;
+                            st.note(now, format!("{}: protection placed: GTC stop-limit {q} at {stop:.2}/{lim:.2}, works outside regular hours (order {id}). The trade is closed at the open.", t.symbol));
+                        }
+                        Err(e) => st.note(now, format!("{}: PROTECTIVE STOP NOT SENT, will retry: {e:#}. Check IBKR.", t.symbol)),
+                    }
+                }
                 Step::Confirm(_) => {}
                 Step::Done(why) => {
                     let tr = &mut st.trades[k];
@@ -1599,18 +2108,24 @@ impl DayTrader {
                 }
             }
         }
-        Ok(())
+        Ok(fresh)
     }
 
-    /// Send a close for `qty` shares: a limit 0.3% through the last price, then 1%, then a
-    /// market order. Regular session only (the caller checks). Returns the order id.
-    async fn send_close(&self, b: &Broker<'_>, st: &mut DayState, k: usize, qty: f64, now: i64) -> Option<i32> {
+    /// Send a close for `qty` shares. Regular session: a limit 0.3% through the last price,
+    /// then 1%, then a market order. After hours (no market orders there): limits 0.5%, 1%,
+    /// 2%, then 3% through, allowed to fill outside regular hours. Returns the order id.
+    async fn send_close(&self, b: &Broker<'_>, st: &mut DayState, k: usize, qty: f64, now: i64, regular: bool) -> Option<i32> {
         let t = st.trades[k].clone();
         let px = if t.mark > 0.0 { t.mark } else { t.entry };
-        let (kind, limit) = match t.close_attempts {
-            0 => (OrderType::Limit, Some(px * if t.long { 0.997 } else { 1.003 })),
-            1 => (OrderType::Limit, Some(px * if t.long { 0.99 } else { 1.01 })),
-            _ => (OrderType::Market, None),
+        let thru = |p: f64| Some(px * if t.long { 1.0 - p } else { 1.0 + p });
+        let (kind, limit) = if regular {
+            match t.close_attempts {
+                0 => (OrderType::Limit, thru(0.003)),
+                1 => (OrderType::Limit, thru(0.01)),
+                _ => (OrderType::Market, None),
+            }
+        } else {
+            (OrderType::Limit, thru([0.005, 0.01, 0.02, 0.03][t.close_attempts.min(3) as usize]))
         };
         let ticket = Ticket {
             symbol: t.symbol.clone(),
@@ -1621,7 +2136,7 @@ impl DayTrader {
             stop_loss: None,
             take_profit: None,
             tif: "DAY".into(),
-            outside_rth: false,
+            outside_rth: !regular,
         };
         match b.tws.place_tracked(b.account, &ticket).await {
             Ok(p) => {
@@ -1928,5 +2443,84 @@ mod tests {
         let t = NY.with_ymd_and_hms(2026, 12, 24, 13, 30, 0).unwrap().timestamp();
         assert!(!in_session(t));
         assert_eq!(session_for(NaiveDate::from_ymd_opt(2028, 1, 4).unwrap()), None);
+    }
+
+    fn ah_day(closes: &[(u32, f64, f64, f64, f64)]) -> AhDay {
+        let base = NY.with_ymd_and_hms(2026, 12, 14, 0, 0, 0).unwrap().timestamp();
+        let bars = closes.iter().map(|&(m, o, h, l, c)| bar(base + m as i64 * 60, o, h, l, c, 0.0)).collect();
+        AhDay { date: NaiveDate::from_ymd_opt(2026, 12, 14).unwrap(), reg_close: 100.0, bars }
+    }
+
+    #[test]
+    fn ah_drift_enters_once_after_the_pause() {
+        let c = DayCfg::default();
+        let d = ah_day(&[
+            (960, 100.0, 107.0, 100.0, 106.0),
+            (965, 106.0, 106.8, 105.6, 106.2),
+            (970, 106.0, 106.5, 105.5, 106.1),
+            (975, 106.1, 106.4, 105.6, 105.9),
+            (980, 105.9, 106.3, 105.7, 106.0),
+            (985, 106.0, 106.5, 105.9, 106.3),
+            (990, 106.3, 106.9, 106.2, 106.8),
+        ]);
+        let s = ah_check(&d, 5, &c).expect("signal on the first bar after the pause");
+        assert!(s.long);
+        assert_eq!(s.stop, 105.5);
+        assert!((s.target - (106.3 + 2.0 * 0.8)).abs() < 1e-9);
+        // Only the first bar after the pause.
+        assert!(ah_check(&d, 6, &c).is_none());
+        assert!(ah_check(&d, 4, &c).is_none());
+        // A stock that gave back its move below the pause midpoint is skipped.
+        let mut faded = d;
+        faded.bars[5].c = 105.8;
+        assert!(ah_check(&faded, 5, &c).is_none());
+        // No shorts when shorting is off.
+        let down = ah_day(&[(960, 100.0, 100.0, 93.0, 94.0), (965, 94.0, 94.5, 93.5, 94.0), (970, 94.0, 94.5, 93.5, 94.1), (975, 94.1, 94.4, 93.6, 93.9), (980, 93.9, 94.3, 93.7, 94.0), (985, 94.0, 94.1, 93.4, 93.6)]);
+        assert!(!ah_check(&down, 5, &c).unwrap().long);
+        assert!(ah_check(&down, 5, &DayCfg { allow_short: false, ..c }).is_none());
+    }
+
+    #[test]
+    fn ah_window_and_stop_limit() {
+        let at = |d: u32, h: u32, m: u32| NY.with_ymd_and_hms(2026, 12, d, h, m, 0).unwrap().timestamp();
+        assert!(ah_window(at(14, 16, 30)));
+        assert!(ah_window(at(14, 19, 59)));
+        assert!(!ah_window(at(14, 20, 0)));
+        assert!(!ah_window(at(14, 15, 59)));
+        // Weekend and early-close days have none.
+        assert!(!ah_window(at(12, 17, 0)));
+        assert!(!ah_window(at(24, 16, 30)));
+        assert_eq!(ah_stop_limit(100.0, true), 99.0);
+        assert_eq!(ah_stop_limit(100.0, false), 101.0);
+        assert_eq!(ah_stop_limit(3.0, true), 2.95);
+    }
+
+    #[test]
+    fn ah_backup_stop_closes_when_price_is_past_the_limit() {
+        let t = DayTrade { ah: true, ..trade() };
+        let v = View { entry_q: 100.0, stop_working: true, target_working: true, net: 100.0, through_stop: true, ..Default::default() };
+        assert!(matches!(confirmed(decide(&t, &v, 5_000, 120, true)), Step::BeginClose(_)));
+        // Not for a regular-session trade, and not while the price is above the limit.
+        assert_eq!(decide(&trade(), &v, 5_000, 120, true), Step::Wait);
+        assert_eq!(decide(&t, &View { through_stop: false, ..v.clone() }, 5_000, 120, true), Step::Wait);
+        // Outside the hours it can trade, a closing trade keeps its stop and target.
+        let closing = DayTrade { closing: true, ..t };
+        assert_eq!(decide(&closing, &View { through_stop: false, ..v }, 5_000, 120, false), Step::Wait);
+    }
+
+    #[test]
+    fn ah_trade_gets_a_stop_back_outside_trading_hours() {
+        let t = DayTrade { ah: true, closing: true, close_ids: vec![20], last_close: 1_000, ..trade() };
+        // A close still working, no stop: cancel the close first.
+        let v = View { entry_q: 100.0, net: 100.0, closes_working: vec![20], ..Default::default() };
+        assert_eq!(decide(&t, &v, 2_000, 120, false), Step::Cancel(vec![20]));
+        // Nothing working: protect the shares.
+        let v = View { closes_working: vec![], ..v };
+        assert_eq!(confirmed(decide(&t, &v, 2_000, 120, false)), Step::Protect(100.0));
+        // Once the protective stop works, wait.
+        let t = DayTrade { protect_id: 21, close_ids: vec![20, 21], ..t };
+        assert_eq!(decide(&t, &View { closes_working: vec![21], ..v.clone() }, 2_000, 120, false), Step::Wait);
+        // With its bracket stop still working, nothing is placed.
+        assert_eq!(decide(&t, &View { stop_working: true, ..v }, 2_000, 120, false), Step::Wait);
     }
 }
