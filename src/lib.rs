@@ -34,6 +34,7 @@ pub mod platform;
 pub mod saxo;
 pub mod sectors;
 pub mod tws;
+pub mod tvfeed;
 pub mod sentiment;
 pub mod signals;
 pub mod store;

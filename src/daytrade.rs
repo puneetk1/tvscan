@@ -1426,7 +1426,8 @@ impl DayTrader {
 
     async fn bars(&mut self, http: &reqwest::Client, tws: Option<&Tws>, sym: &str, now: i64) -> Result<Vec<Bar>> {
         if asx() {
-            return self.ibkr_bars(tws, sym, now).await;
+            let _ = tws;
+            return self.tv_bars(http, sym, now).await;
         }
         if let Some((t, b)) = self.bars.get(sym) {
             if now - t < 25 {
@@ -1440,46 +1441,23 @@ impl DayTrader {
         Ok(b)
     }
 
-    /// ASX 5-minute bars from IB Gateway: Yahoo's and TradingView's ASX bars run 20 minutes late,
-    /// too late to trade. IBKR allows about 60 bar requests per 10 minutes, so each stock is
-    /// asked again only once a new bar should have closed (and at most once a minute while
-    /// IBKR has not sent it yet).
-    async fn ibkr_bars(&mut self, tws: Option<&Tws>, sym: &str, now: i64) -> Result<Vec<Bar>> {
-        let newest_closed = (now / BAR) * BAR - BAR; // start of the bar that closed last
-        if let Some((t, b)) = self.bars.get(sym) {
-            let have = b.last().map(|x| x.t).unwrap_or(0);
-            if have >= newest_closed || now - t < 60 {
-                return Ok(b.clone());
+    /// ASX 5-minute bars: older bars from Yahoo (20 minutes late) with the live bars the
+    /// TradingView alert webhook pushed laid over them (`crate::tvfeed`).
+    async fn tv_bars(&mut self, http: &reqwest::Client, sym: &str, now: i64) -> Result<Vec<Bar>> {
+        let hist = match self.bars.get(sym) {
+            Some((t, b)) if now - t < 300 => b.clone(),
+            _ => {
+                let raw = crate::bars::fetch_range(http, sym, "5m", "5d").await?;
+                self.bars.insert(sym.to_string(), (now, raw.clone()));
+                raw
             }
+        };
+        let live = crate::tvfeed::bars(sym);
+        if live.is_empty() {
+            anyhow::bail!("no TradingView bars for {sym}: add it to the TradingView feed script");
         }
-        let tws = tws.ok_or_else(|| anyhow::anyhow!("ASX bars come from IB Gateway, which is not connected"))?;
-        let raw = tws.bars_5m(sym, 5).await?;
-        let b: Vec<Bar> = session_bars(&raw).into_iter().filter(|x| x.t + BAR <= now).collect();
-        self.bars.insert(sym.to_string(), (now, b.clone()));
-        Ok(b)
-    }
-
-    /// Fetches IBKR bars for every stock in `syms` that `ibkr_bars` would ask for again, all at once.
-    /// A stock IBKR answers with an error is not asked again for a minute.
-    async fn prefetch_ibkr(&mut self, tws: Option<&Tws>, syms: &[String], now: i64) {
-        let Some(tws) = tws else { return };
-        let newest_closed = (now / BAR) * BAR - BAR;
-        let due: Vec<String> = syms
-            .iter()
-            .filter(|s| match self.bars.get(s.as_str()) {
-                Some((t, b)) => b.last().map(|x| x.t).unwrap_or(0) < newest_closed && now - t >= 60,
-                None => true,
-            })
-            .cloned()
-            .collect();
-        let got = futures::future::join_all(due.iter().map(|s| tws.bars_5m(s, 5))).await;
-        for (s, r) in due.into_iter().zip(got) {
-            let b: Vec<Bar> = match r {
-                Ok(raw) => session_bars(&raw).into_iter().filter(|x| x.t + BAR <= now).collect(),
-                Err(_) => vec![],
-            };
-            self.bars.insert(s, (now, b));
-        }
+        let all = crate::tvfeed::merge(&hist, &live);
+        Ok(session_bars(&all).into_iter().filter(|x| x.t + BAR <= now).collect())
     }
 
     /// Extended-hours 5-minute bars, the bar still forming included (callers drop it for signals).
@@ -1712,12 +1690,27 @@ impl DayTrader {
         let mut picks: Vec<(String, Sig, f64)> = vec![];
         let n_watch = dc.watch.len();
         let rows: Vec<Row> = self.rows.iter().take(dc.max_candidates + n_watch).cloned().collect();
-        if asx() {
-            // IBKR takes about 30 s to answer a bar request, however many run at once: ask for
-            // every stock that needs a new bar together, not one after another.
-            let syms: Vec<String> = rows.iter().map(|r| bare(&r.symbol)).collect();
-            self.prefetch_ibkr(broker.as_ref().map(|b| b.tws), &syms, now).await;
-        }
+        let rows: Vec<Row> = if asx() {
+            // Only stocks the TradingView feed sends live bars for can be traded.
+            crate::tvfeed::reload();
+            let fresh: HashSet<String> = crate::tvfeed::fresh_symbols(now - 30 * 60).into_iter().collect();
+            if fresh.is_empty() {
+                st.note_once(now, "No live ASX bars from the TradingView feed in the last 30 minutes: check the TradingView alert (\"tvscan ASX feed\") is running.");
+            }
+            let mut keep: Vec<Row> = rows.into_iter().filter(|r| fresh.contains(&bare(&r.symbol))).collect();
+            // Feed stocks the movers scan did not list are watched as well.
+            let mut extra: Vec<&String> = fresh.iter().filter(|f| !keep.iter().any(|r| bare(&r.symbol) == **f)).collect();
+            extra.sort();
+            for f in extra {
+                if keep.len() >= dc.max_candidates + n_watch {
+                    break;
+                }
+                keep.push(Row { symbol: f.clone(), ticker: format!("ASX:{}", f.trim_end_matches(".AX")), ..Default::default() });
+            }
+            keep
+        } else {
+            rows
+        };
         for r in rows {
             let sym = bare(&r.symbol);
             let mut c = Cand {
@@ -1759,8 +1752,7 @@ impl DayTrader {
             if now - (b[i].t + BAR) > 6 * 60 {
                 let late = (now - (b[i].t + BAR)) / 60;
                 c.note = if asx() && (12..=30).contains(&late) && in_session(now) {
-                    // IBKR sends 20-minute delayed ASX bars to accounts without ASX real-time data.
-                    format!("ASX prices are {late} min late: add ASX real-time market data in IBKR (Settings > Market Data Subscriptions) to trade")
+                    format!("ASX prices are {late} min late: no live bar from the TradingView feed for this stock")
                 } else {
                     "chart data is stale".into()
                 };

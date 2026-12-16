@@ -56,7 +56,7 @@ const COLS: &[&str] = &[
     "postmarket_change",          // 28
 ];
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Row {
     pub ticker: String, // EXCHANGE:SYMBOL
     pub symbol: String,
