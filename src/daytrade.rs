@@ -1459,6 +1459,29 @@ impl DayTrader {
         Ok(b)
     }
 
+    /// Fetches IBKR bars for every stock in `syms` that `ibkr_bars` would ask for again, all at once.
+    /// A stock IBKR answers with an error is not asked again for a minute.
+    async fn prefetch_ibkr(&mut self, tws: Option<&Tws>, syms: &[String], now: i64) {
+        let Some(tws) = tws else { return };
+        let newest_closed = (now / BAR) * BAR - BAR;
+        let due: Vec<String> = syms
+            .iter()
+            .filter(|s| match self.bars.get(s.as_str()) {
+                Some((t, b)) => b.last().map(|x| x.t).unwrap_or(0) < newest_closed && now - t >= 60,
+                None => true,
+            })
+            .cloned()
+            .collect();
+        let got = futures::future::join_all(due.iter().map(|s| tws.bars_5m(s, 5))).await;
+        for (s, r) in due.into_iter().zip(got) {
+            let b: Vec<Bar> = match r {
+                Ok(raw) => session_bars(&raw).into_iter().filter(|x| x.t + BAR <= now).collect(),
+                Err(_) => vec![],
+            };
+            self.bars.insert(s, (now, b));
+        }
+    }
+
     /// Extended-hours 5-minute bars, the bar still forming included (callers drop it for signals).
     async fn ext_bars(&mut self, http: &reqwest::Client, sym: &str, now: i64) -> Result<Vec<Bar>> {
         if let Some((t, b)) = self.ext.get(sym) {
@@ -1689,6 +1712,12 @@ impl DayTrader {
         let mut picks: Vec<(String, Sig, f64)> = vec![];
         let n_watch = dc.watch.len();
         let rows: Vec<Row> = self.rows.iter().take(dc.max_candidates + n_watch).cloned().collect();
+        if asx() {
+            // IBKR takes about 30 s to answer a bar request, however many run at once: ask for
+            // every stock that needs a new bar together, not one after another.
+            let syms: Vec<String> = rows.iter().map(|r| bare(&r.symbol)).collect();
+            self.prefetch_ibkr(broker.as_ref().map(|b| b.tws), &syms, now).await;
+        }
         for r in rows {
             let sym = bare(&r.symbol);
             let mut c = Cand {

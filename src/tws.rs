@@ -542,23 +542,19 @@ mod tests {
 
 #[cfg(test)]
 mod live_bars {
-    /// Asks the running IB Gateway for ASX 5-minute bars (client id 91, read only):
-    /// `cargo test --lib live_bars -- --ignored --nocapture`.
+    /// `cargo test --lib live_bars -- --ignored --nocapture` (client id 91, read only).
     #[tokio::test]
     #[ignore]
     async fn asx_bars_from_ib_gateway() {
         let mut cfg = crate::config::Config::load(None).map(|(c, _)| c).unwrap_or_default().ibkr;
         cfg.tws_client_id = 91;
         let tws = super::Tws::connect(&cfg).await.expect("connect");
-        for sym in ["CBA.AX", "BHP.AX"] {
-            match tws.bars_5m(sym, 2).await {
-                Ok(b) => {
-                    let last = b.last().unwrap();
-                    let age = (chrono::Utc::now().timestamp() - last.t) / 60;
-                    println!("{sym}: {} bars, last starts {} min ago: o {} h {} l {} c {} v {}", b.len(), age, last.o, last.h, last.l, last.c, last.v);
-                }
-                Err(e) => println!("{sym}: ERROR {e:#}"),
-            }
+        let t0 = std::time::Instant::now();
+        let syms = ["CBA.AX", "BHP.AX", "NAB.AX", "CSL.AX", "MQG.AX"];
+        let rs = futures::future::join_all(syms.iter().map(|s| tws.bars_5m(s, 1))).await;
+        println!("5 in parallel, 1 day: {:?}", t0.elapsed());
+        for (s, r) in syms.iter().zip(rs) {
+            match r { Ok(b) => println!("{s}: {} bars, last starts {} min ago", b.len(), (chrono::Utc::now().timestamp() - b.last().unwrap().t) / 60), Err(e) => println!("{s}: ERROR {e:#}") }
         }
     }
 }
