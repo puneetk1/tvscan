@@ -1,4 +1,4 @@
-//! AI Agent tab: pick a market (NASDAQ 100, S&P 500, ASX 200, ASX 300) or type any ticker, choose
+//! AI Agent tab: pick a market (NASDAQ 100, S&P 500, ASX 200, ASX 300) or search any US or ASX stock, choose
 //! a stock, and the agent reads it (price, EMAs, RSI, MACD, ADX, chop, Bollinger, ATR, volume,
 //! news, analysts) into a signal and a trade plan. Ask the AI anything about that stock, and let
 //! the agent keep watching it. It never places orders.
@@ -30,11 +30,23 @@ pub(crate) struct PickState {
     pub chat: Vec<ChatTurn>,
 }
 
+/// TradingView symbol search for what's in the search box: every US and ASX stock, not just
+/// the market list on screen.
+#[derive(Default)]
+pub(crate) struct SearchState {
+    pub query: String,
+    pub hits: Vec<tvscan::scanner::SymbolHit>,
+    pub loading: bool,
+    pub error: String,
+}
+
 #[derive(Default)]
 pub(crate) struct AgentDesk {
     pub market: usize,
     pub filter: String,
-    pub typed: String,
+    /// When the search box last changed, so the online search waits until typing pauses.
+    pub filter_edited: Option<std::time::Instant>,
+    pub search: Arc<Mutex<SearchState>>,
     pub input: String,
     pub list: Arc<Mutex<ListState>>,
     pub pick: Arc<Mutex<PickState>>,
@@ -74,6 +86,44 @@ impl App {
                     l.rows.clear();
                     l.error = format!("{e:#}");
                 }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    /// Search all US and ASX stocks for the box's text once typing pauses for 350 ms.
+    fn agent_search(&mut self, ctx: &egui::Context) {
+        let q = self.agent_desk.filter.trim().to_string();
+        let Some(t) = self.agent_desk.filter_edited else { return };
+        if t.elapsed() < std::time::Duration::from_millis(350) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(360) - t.elapsed());
+            return;
+        }
+        self.agent_desk.filter_edited = None;
+        {
+            let mut s = self.agent_desk.search.lock().unwrap();
+            if s.query == q {
+                return;
+            }
+            s.query = q.clone();
+            s.hits.clear();
+            s.error.clear();
+            s.loading = !q.is_empty();
+        }
+        if q.is_empty() {
+            return;
+        }
+        let (sc, search, ctx) = (self.sc.clone(), self.agent_desk.search.clone(), ctx.clone());
+        self.spawn(async move {
+            let r = sc.search(&q).await;
+            let mut s = search.lock().unwrap();
+            if s.query != q {
+                return;
+            }
+            s.loading = false;
+            match r {
+                Ok(h) => s.hits = h.into_iter().take(25).collect(),
+                Err(e) => s.error = format!("{e:#}"),
             }
             ctx.request_repaint();
         });
@@ -233,13 +283,16 @@ impl App {
                 if need {
                     self.agent_load_list(ctx);
                 }
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.agent_desk.filter).hint_text("filter the list").desired_width(150.0));
-                    let r = ui.add(egui::TextEdit::singleline(&mut self.agent_desk.typed).hint_text("any ticker, e.g. ASX:BHP").desired_width(120.0));
-                    if (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) && !self.agent_desk.typed.trim().is_empty() {
-                        pick = Some(self.agent_desk.typed.trim().to_string());
-                    }
-                });
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut self.agent_desk.filter)
+                        .hint_text("search any stock: ticker or name (AAPL, Anthropic, ASX:BHP)")
+                        .desired_width(320.0),
+                );
+                if r.changed() {
+                    self.agent_desk.filter_edited = Some(std::time::Instant::now());
+                }
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !self.agent_desk.filter.trim().is_empty();
+                self.agent_search(ctx);
                 let l = self.agent_desk.list.lock().unwrap();
                 if l.loading {
                     ui.horizontal(|ui| {
@@ -252,8 +305,49 @@ impl App {
                 let f = self.agent_desk.filter.trim().to_ascii_uppercase();
                 let cur = self.agent_desk.pick.lock().unwrap().ticker.clone();
                 let rows: Vec<&Row> = l.rows.iter().filter(|r| f.is_empty() || r.symbol.to_ascii_uppercase().contains(&f) || r.name.to_ascii_uppercase().contains(&f)).collect();
-                ui.label(RichText::new(format!("{} stocks, largest first · click one", rows.len())).weak().small());
+                let search = self.agent_desk.search.lock().unwrap();
+                let searching = !f.is_empty() && search.query.eq_ignore_ascii_case(self.agent_desk.filter.trim());
+                let others: Vec<&tvscan::scanner::SymbolHit> =
+                    if searching { search.hits.iter().filter(|h| !l.rows.iter().any(|r| r.ticker == h.ticker)).collect() } else { vec![] };
+                if enter {
+                    // Enter: an exact ticker in the list, else the top match, else look up the text as typed.
+                    let typed = self.agent_desk.filter.trim().to_string();
+                    let exact = l.rows.iter().find(|r| r.symbol.eq_ignore_ascii_case(&typed)).map(|r| r.ticker.clone());
+                    let hit = search.hits.iter().find(|h| h.symbol.eq_ignore_ascii_case(&typed)).map(|h| h.ticker.clone());
+                    pick = Some(exact.or(hit).unwrap_or(typed));
+                }
+                if f.is_empty() {
+                    ui.label(RichText::new(format!("{} stocks, largest first · click one", rows.len())).weak().small());
+                } else {
+                    ui.label(RichText::new(format!("{} in {} · press Enter to open what you typed", rows.len(), MARKETS[self.agent_desk.market].0)).weak().small());
+                }
                 egui::ScrollArea::vertical().id_salt("agent_list").auto_shrink([false, false]).max_height(ui.available_height()).show(ui, |ui| {
+                    if !f.is_empty() {
+                        ui.label(RichText::new("All US and ASX stocks").strong().small());
+                        if search.loading || (!searching && self.agent_desk.filter_edited.is_some()) {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(RichText::new("Searching…").weak().small());
+                            });
+                        } else if !search.error.is_empty() {
+                            ui.label(RichText::new(format!("Search failed: {} (press Enter to look it up anyway)", search.error)).color(RED).small());
+                        } else if searching && others.is_empty() {
+                            ui.label(RichText::new("No other matches").weak().small());
+                        }
+                        egui::Grid::new("agent_search_grid").striped(true).num_columns(3).spacing([8.0, 3.0]).show(ui, |ui| {
+                            for h in &others {
+                                let sel = cur == h.ticker;
+                                if ui.selectable_label(sel, RichText::new(&h.symbol).strong()).on_hover_text(&h.ticker).clicked() {
+                                    pick = Some(h.ticker.clone());
+                                }
+                                ui.label(RichText::new(h.name.chars().take(22).collect::<String>()).small().weak());
+                                ui.label(RichText::new(h.ticker.split(':').next().unwrap_or("")).small().weak());
+                                ui.end_row();
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(format!("In {}", MARKETS[self.agent_desk.market].0)).strong().small());
+                    }
                     egui::Grid::new("agent_list_grid").striped(true).num_columns(4).spacing([8.0, 3.0]).show(ui, |ui| {
                         for r in rows {
                             let sel = cur == r.ticker;
