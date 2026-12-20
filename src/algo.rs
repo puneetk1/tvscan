@@ -698,14 +698,15 @@ const R_TARGETS: &[(&str, f64)] = &[("orb_1h", 2.0), ("gap_go", 2.0)];
 
 /// The target of an R-multiple strategy re-measured from the entry actually got; other
 /// strategies' targets (price levels such as a Bollinger mid band) are kept.
+/// Never a target on the wrong side of the fill (at or below it for a long, at or above for a
+/// short): None then, and the live path skips the entry.
 pub fn target_from_fill(key: &str, long: bool, fill: f64, stop: f64, target: Option<f64>) -> Option<f64> {
-    match R_TARGETS.iter().find(|(k, _)| *k == key) {
-        Some((_, m)) if target.is_some() => {
-            let r = (fill - stop).abs();
-            Some(if long { fill + m * r } else { fill - m * r })
-        }
+    let r = (fill - stop) * if long { 1.0 } else { -1.0 };
+    let t = match R_TARGETS.iter().find(|(k, _)| *k == key) {
+        Some((_, m)) if target.is_some() && r > 0.0 => Some(if long { fill + m * r } else { fill - m * r }),
         _ => target,
-    }
+    };
+    t.filter(|t| t.is_finite() && if long { *t > fill } else { *t < fill })
 }
 
 /// What kind of entry a strategy makes, for the time-of-day and regime rules.
@@ -772,21 +773,24 @@ fn sim_symbol(key: &str, s: &Series, from: usize, cost: f64, sym: &str, fm: &Fil
                 _ => {}
             }
         }
-        // Stop and target inside the bar, the entry bar included (stop first when both are
-        // touched). Stops fill with slippage.
+        // Stop and target inside the bar (stop first when both are touched). The stop counts on
+        // the entry bar too, on its high/low; the target on the entry bar only on a close
+        // through it (the bar's extreme may have printed before the fill), from the next bar on
+        // its high/low. Stops fill with slippage.
         if pos != 0 {
             in_pos_bars += 1;
+            let entry_bar = entry_t == b.t;
             let slip = fm.stop_slip(mk.tick(stop), atr5_of(s.tf, s.atr[i]));
             let hit = if pos > 0 {
                 if b.l <= stop {
                     Some((fm.stop_fill(true, stop, b.o, slip), "stop"))
                 } else {
-                    target.filter(|tg| b.h >= *tg).map(|tg| (b.o.max(tg), "target"))
+                    target.filter(|tg| if entry_bar { b.c >= *tg } else { b.h >= *tg }).map(|tg| (b.o.max(tg), "target"))
                 }
             } else if b.h >= stop {
                 Some((fm.stop_fill(false, stop, b.o, slip), "stop"))
             } else {
-                target.filter(|tg| b.l <= *tg).map(|tg| (b.o.min(tg), "target"))
+                target.filter(|tg| if entry_bar { b.c <= *tg } else { b.l <= *tg }).map(|tg| (b.o.min(tg), "target"))
             };
             if let Some((px, why)) = hit {
                 close(&mut trades, &mut eq, pos, entry, entry_t, px, b.t, why);
@@ -1366,6 +1370,39 @@ mod tests {
     }
 
     #[test]
+    fn sim_entry_bar_target_needs_a_close_through_it() {
+        use chrono::TimeZone;
+        // Five quiet hourly sessions, then an ORB long: the first hour is 100-101, the second
+        // closes 101.5 above it (stop 100), filled at the third bar's open 101.6 (2R from the
+        // fill = 104.8).
+        let ny = |d: u32, h: u32| chrono_tz::America::New_York.with_ymd_and_hms(2026, 12, d, h, 30, 0).unwrap().timestamp();
+        let run = |entry_close: f64| {
+            let mut raw = vec![];
+            for d in [7, 8, 9, 10, 11] {
+                for h in 9..16 {
+                    raw.push(Bar { t: ny(d, h), o: 100.0, h: 100.5, l: 99.5, c: 100.0, v: 1e6 });
+                }
+            }
+            raw.push(Bar { t: ny(14, 9), o: 100.5, h: 101.0, l: 100.0, c: 100.6, v: 1e6 });
+            raw.push(Bar { t: ny(14, 10), o: 100.6, h: 101.6, l: 100.5, c: 101.5, v: 1e6 });
+            raw.push(Bar { t: ny(14, 11), o: 101.6, h: 105.5, l: 101.2, c: entry_close, v: 1e6 });
+            for h in 12..16 {
+                raw.push(Bar { t: ny(14, h), o: 102.0, h: 102.3, l: 101.8, c: 102.0, v: 1e6 });
+            }
+            let s = Series::new(Tf::Hourly, Market::Us, &raw, ny(20, 12));
+            let (trades, _, _) = sim_symbol("orb_1h", &s, 0, 0.0, "X", &FillModel::frictionless());
+            trades
+        };
+        let t = run(102.0);
+        assert_eq!(t.len(), 1, "{t:?}");
+        assert_eq!(t[0].entry, 101.6);
+        assert_ne!(t[0].reason, "target", "a wick through the target on the entry bar does not fill it");
+        let t = run(105.0);
+        assert_eq!(t[0].reason, "target", "closing through it does");
+        assert!((t[0].exit - 104.8).abs() < 1e-9, "at the fill-based target: {}", t[0].exit);
+    }
+
+    #[test]
     fn r_targets_follow_the_fill_and_kinds() {
         // ORB signal at the close 101 with stop 100 (2R = 103); filled at 101.5 → 2R = 104.5.
         assert_eq!(target_from_fill("orb_1h", true, 101.5, 100.0, Some(103.0)), Some(104.5));
@@ -1373,6 +1410,11 @@ mod tests {
         // Level targets (Bollinger mid) are kept.
         assert_eq!(target_from_fill("bollinger", true, 101.5, 95.0, Some(105.0)), Some(105.0));
         assert_eq!(target_from_fill("orb_1h", true, 101.5, 100.0, None), None);
+        // Never on the wrong side of the fill.
+        assert_eq!(target_from_fill("bollinger", true, 106.0, 95.0, Some(105.0)), None, "a level already passed");
+        assert_eq!(target_from_fill("bollinger", false, 104.0, 110.0, Some(105.0)), None);
+        assert_eq!(target_from_fill("orb_1h", true, 99.0, 100.0, Some(103.0)), Some(103.0), "a fill past the stop keeps the signal's target");
+        assert_eq!(target_from_fill("orb_1h", true, 104.0, 100.0, Some(103.0)), Some(112.0));
         use crate::clock::StrategyKind as K;
         assert_eq!(kind("rsi2"), K::MeanReversion);
         assert_eq!(kind("bollinger"), K::MeanReversion);

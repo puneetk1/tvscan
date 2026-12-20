@@ -872,7 +872,7 @@ impl Pool {
             let mut done = t - e.created > 6 * 86_400;
             if !done {
                 let ysym = crate::bars::yahoo_symbol(&e.ticker);
-                let mut b = crate::store::load_bars(&ysym, "5m");
+                let mut b = crate::store::load_bars(&ysym, "5m", e.created - 3 * 86_400, i64::MAX);
                 if grade_intraday(&e, &b).is_none() {
                     if let Ok(f) = self.on_worker(bars::fetch_range(self.sc.http(), &e.ticker, "5m", "5d")).await {
                         b = f;

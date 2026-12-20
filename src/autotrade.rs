@@ -554,6 +554,11 @@ pub struct AlgoPos {
     /// What the LLM agents said at entry (catalyst gate, reviewer); empty = nothing.
     #[serde(default)]
     pub agent_note: String,
+    /// The entry score (src/score.rs) and the id its features and grade are stored under.
+    #[serde(default)]
+    pub score: Option<f64>,
+    #[serde(default)]
+    pub feat_id: String,
 }
 
 /// Refused closing orders before tvscan stops trying and asks you to close the position.
@@ -1017,6 +1022,16 @@ pub struct Engine {
     pub agents: crate::config::AgentsCfg,
     /// Reviewer time left in this pass (reset every pass).
     pub review: crate::agents::ReviewClock,
+    /// The entry score's settings (`[score]`), set by the caller before each pass.
+    pub score: crate::score::ScoreCfg,
+    /// Score time left in this pass (reset every pass).
+    pub score_clock: crate::score::ScoreClock,
+}
+
+/// The entry order's marketable limit: 0.2% through the price (0.3% outside regular hours).
+pub fn entry_limit(sym: &str, price: f64, long: bool, ext: bool) -> f64 {
+    let through = if ext { 0.003 } else { 0.002 };
+    round_px(sym, price * if long { 1.0 + through } else { 1.0 - through }, long)
 }
 
 /// The gates that can change while an entry waits on the agents, at `t`: the clock's
@@ -1277,6 +1292,8 @@ impl Engine {
                 }
             }
         }
+        // No exit price known: valued at the entry for the record, but not graded for the score.
+        let exit_known = exit > 0.0;
         if exit <= 0.0 {
             exit = p.entry;
         }
@@ -1313,6 +1330,9 @@ impl Engine {
             pnl.abs()
         ));
         st.positions.remove(k);
+        if exit_known {
+            crate::score::grade_px(&p.feat_id, p.entry, exit, chrono::Utc::now().timestamp());
+        }
         crate::store::record("algo_trade", Market::of(&trade.symbol).key(), &trade.symbol, &serde_json::to_value(&trade).unwrap_or_default());
         st.trades.push(trade.clone());
         let n = st.trades.len();
@@ -1612,6 +1632,7 @@ impl Engine {
     async fn tick_inner(&mut self, sc: &Scanner, cfg: &AlgoCfg, symbols: &[String], venue: &Venue, st: &mut AlgoState, now: i64) -> Vec<Event> {
         let mut ev = vec![];
         self.review = crate::agents::ReviewClock::new(&self.agents);
+        self.score_clock = crate::score::ScoreClock::new(&self.score);
         let day = today();
         st.last_tick = chrono::Local::now().format("%H:%M:%S").to_string();
         st.heartbeat = now;
@@ -2092,9 +2113,43 @@ impl Engine {
                         continue;
                     }
                 }
-                // R-multiple targets are measured from the price the entry goes in at, not the
-                // signal bar's close.
-                let target = algo::target_from_fill(key, long, price, stop, target);
+                // The live bid/ask from IB Gateway (cached 5 s), for the risk gate's spread
+                // check, the score and the fill estimate. Without a live quote the spread check
+                // stays off for the symbol, said once a day.
+                let live = match venue {
+                    Venue::Tws(tw, _) => {
+                        let q = tw.quote(sym).await;
+                        let live = q.and_then(|q| q.live());
+                        if live.is_none() && !futures::is_future(sym) && crate::risk::no_quote_note_once(sym, &crate::risk::session_day(mk, now)) {
+                            let why = if q.is_some_and(|q| q.delayed) { "IBKR sends only delayed data for it" } else { "IBKR sent no live bid/ask" };
+                            st.note(format!("{sym}: {why}: the spread check is off for it today."));
+                        }
+                        live
+                    }
+                    _ => None,
+                };
+                // The live quote already at or through the stop: no entry.
+                if let Some((bid, ask)) = live {
+                    if crate::risk::quote_through_stop(long, bid, ask, stop) {
+                        st.note(format!("{sym}: {} signal skipped: the live {} {} is already at or past the stop {}.", info.name, if long { "ask" } else { "bid" }, crate::quant::fmt_px(if long { ask } else { bid }), crate::quant::fmt_px(stop)));
+                        continue;
+                    }
+                }
+                // R-multiple targets are measured from the price the entry should go in at (the
+                // ask for a buy, the bid for a short, never past the order's limit; else the last
+                // price), not the signal bar's close.
+                let limit_est = entry_limit(sym, price, long, ph.extended());
+                let fill_est = match (live, long) {
+                    (Some((_, ask)), true) => ask.min(limit_est),
+                    (Some((bid, _)), false) => bid.max(limit_est),
+                    (None, _) => price,
+                };
+                let planned_target = target;
+                let target = algo::target_from_fill(key, long, fill_est, stop, target);
+                if planned_target.is_some() && target.is_none() {
+                    st.note(format!("{sym}: {} signal skipped: the expected fill {} is already past the target.", info.name, crate::quant::fmt_px(fill_est)));
+                    continue;
+                }
                 // Size: an equal slice of capital, cut so the loss at the stop fits risk_pct.
                 if futures::is_future(sym) && !venue.futures() {
                     st.note(format!("{sym}: {} signal skipped: {} can't trade futures in tvscan (use IBKR).", info.name, venue.name()));
@@ -2120,7 +2175,7 @@ impl Engine {
                 let mut qty = qty;
                 if !matches!(venue, Venue::Sim) {
                     let snap = self.account.last.clone();
-                    let mut p = crate::risk::Proposal { source: crate::risk::Source::Algo, symbol: sym.clone(), long, qty, entry: price, stop, mult: futures::mult(sym), intraday: info.tf == Tf::Hourly, bid: None, ask: None };
+                    let mut p = crate::risk::Proposal { source: crate::risk::Source::Algo, symbol: sym.clone(), long, qty, entry: price, stop, mult: futures::mult(sym), intraday: info.tf == Tf::Hourly, bid: live.map(|x| x.0), ask: live.map(|x| x.1) };
                     if let Some(fit) = crate::risk::fit_qty(&self.risk, snap.as_ref(), &p).filter(|f| *f >= 1.0 && *f < p.qty) {
                         st.note(format!("{sym}: sized down from {} to {fit} to fit the account risk limits.", p.qty));
                         p.qty = fit;
@@ -2159,9 +2214,24 @@ impl Engine {
                     regime: crate::regime::current(mk, now).label.key().into(),
                 };
                 let verdict = crate::agents::entry_verdict(&self.agents, &check, now, &mut self.review).await;
-                // The agents may have taken seconds: the time-of-day window, the FOMC/CPI
-                // blackout, the regime and the kill switch are checked again for the time the
-                // order would go. The signal is not retried (as for any other skip from here).
+                // The multi-factor entry score (src/score.rs).
+                let cand = crate::score::Candidate {
+                    engine: "algo".into(),
+                    setup: key.clone(),
+                    symbol: sym.clone(),
+                    long,
+                    momentum: kind != crate::clock::StrategyKind::MeanReversion,
+                    entry: price,
+                    stop,
+                    bid: live.map(|x| x.0),
+                    ask: live.map(|x| x.1),
+                    sector: None,
+                    regime: check.regime.clone(),
+                };
+                let scored = crate::score::evaluate(sc.http(), &cand, &self.score, now, &mut self.score_clock).await;
+                // The agents and the score may have taken seconds: the time-of-day window, the
+                // FOMC/CPI blackout, the regime and the kill switch are checked again for the time
+                // the order would go. The signal is not retried (as for any other skip from here).
                 let sent_at = chrono::Utc::now().timestamp().max(now);
                 if let Some(why) = stale_gate(mk, kind, sent_at) {
                     st.note(format!("{sym}: {} signal skipped: {why} (checked again after the agents).", info.name));
@@ -2175,6 +2245,18 @@ impl Engine {
                 if kept < qty {
                     st.note(format!("{sym}: sized down from {qty} to {kept} by the agents ({}).", verdict.reason));
                     qty = kept;
+                }
+                // The score can only skip the entry or shrink it, never add to what the gate allowed.
+                if let Some(x) = &scored {
+                    let q = crate::score::apply_qty(qty, x.score, &self.score);
+                    if q < 1.0 {
+                        st.note(format!("{sym}: {} signal skipped by the entry score: {}.", info.name, x.note()));
+                        continue;
+                    }
+                    if q < qty {
+                        st.note(format!("{sym}: sized down from {qty} to {q} by the entry score ({}).", x.note()));
+                        qty = q;
+                    }
                 }
                 let agent_note = verdict.reason.clone();
                 // Futures: pin the contract month now, so the position is closed in the same one.
@@ -2217,6 +2299,8 @@ impl Engine {
                     day_base: price,
                     base_day: crate::risk::session_day(crate::risk::market_of(sym), now),
                     agent_note,
+                    score: scored.as_ref().map(|x| x.score),
+                    feat_id: String::new(),
                 };
                 let ext = ph.extended();
                 // No attached stop (after hours, or a broker that can't attach one): tvscan watches it.
@@ -2227,7 +2311,7 @@ impl Engine {
                 } else {
                     // Regular hours: a bracket (entry + stop + target) at the broker. Pre-market and
                     // after hours: brokers take a plain limit order only, and tvscan watches the stop.
-                    let limit = round_px(sym, price * if long { 1.0 + if ext { 0.003 } else { 0.002 } } else { 1.0 - if ext { 0.003 } else { 0.002 } }, long);
+                    let limit = entry_limit(sym, price, long, ext);
                     let t = Ticket {
                         symbol: pos.order_symbol(),
                         side: if long { Side::Buy } else { Side::Sell },
@@ -2280,7 +2364,13 @@ impl Engine {
                     target.map(|t| format!(", target {}", crate::quant::fmt_px(t))).unwrap_or_default()
                 );
                 let what = if pos.contract.is_empty() { sym.clone() } else { format!("{sym} ({})", pos.contract) };
-                st.note(format!("Opened {} {} {} {what}: {why}", if long { "long" } else { "short" }, qty, unit(sym, qty)));
+                let score_txt = scored.as_ref().map(|x| format!(" [{}]", x.note())).unwrap_or_default();
+                st.note(format!("Opened {} {} {} {what}: {why}{score_txt}", if long { "long" } else { "short" }, qty, unit(sym, qty)));
+                if let Some(x) = &scored {
+                    // Saved for learning; graded (R from the entry, exit and this risk) at the close.
+                    pos.feat_id = format!("algo:{}", crate::bus::new_id());
+                    crate::score::persist(&pos.feat_id, "algo", sym, long, price, stop, x, now);
+                }
                 if info.tf == Tf::Hourly {
                     st.traded_day.insert(ak, day.clone());
                 }

@@ -481,6 +481,35 @@ impl Sig {
     pub fn risk(&self) -> f64 {
         (self.entry - self.stop).abs()
     }
+
+    /// The target re-measured from the price the entry actually fills at: an R-multiple target
+    /// keeps its multiple of the risk from `fill` to the stop. A gap fade's target is a price
+    /// level (the prior close) and is kept. A fill at or past the stop keeps the signal's target.
+    pub fn target_from_fill(&self, fill: f64) -> f64 {
+        let r0 = self.risk();
+        let r = (fill - self.stop) * if self.long { 1.0 } else { -1.0 };
+        if self.setup == Setup::GapFade || !(r0 > 0.0) || !(r > 0.0) || !fill.is_finite() {
+            return self.target;
+        }
+        let m = (self.target - self.entry).abs() / r0;
+        if self.long { fill + m * r } else { fill - m * r }
+    }
+}
+
+/// Is `target` on the profit side of `fill` (above for a long, below for a short)?
+pub fn target_beyond(target: f64, fill: f64, long: bool) -> bool {
+    target.is_finite() && if long { target > fill } else { target < fill }
+}
+
+/// Does bar `x` reach `target`? On the entry bar only a close through it counts (the bar's high
+/// or low may have printed before the fill); from the next bar on its high / low counts.
+pub fn target_reached(x: &Bar, target: f64, long: bool, entry_bar: bool) -> bool {
+    match (entry_bar, long) {
+        (true, true) => x.c >= target,
+        (true, false) => x.c <= target,
+        (false, true) => x.h >= target,
+        (false, false) => x.l <= target,
+    }
 }
 
 /// The setup's signal on closed bar i, if it triggers there.
@@ -622,9 +651,10 @@ pub struct BtStats {
 /// stops filled max(1 tick, 0.05 × 5-minute ATR) worse than the stop.
 const SLIP: f64 = 0.0005;
 
-/// One simulated trade: entry at the next bar's open, stop first when a bar hits both (the
-/// entry bar included), a time stop, and out at the close of the bar that reaches `flat_by`.
-/// Result in R after costs.
+/// One simulated trade: entry at the next bar's open, the target measured from that fill, stop
+/// first when a bar hits both (the entry bar included, on its high/low), the target on the
+/// entry bar only on a close through it, a time stop, and out at the close of the bar that
+/// reaches `flat_by`. Result in R after costs.
 pub fn simulate(b: &[Bar], p: &Prep, i: usize, sig: &Sig, time_stop_bars: usize, flat_by: u32) -> Option<f64> {
     let j0 = i + 1;
     if j0 >= b.len() || p.day[j0] != p.day[i] {
@@ -639,16 +669,17 @@ pub fn simulate(b: &[Bar], p: &Prep, i: usize, sig: &Sig, time_stop_bars: usize,
     let fm = crate::fills::FillModel::default();
     let mk = market();
     let cost = |exit: f64| fill * SLIP + exit * SLIP + fm.commission_per_share(mk, fill) + fm.commission_per_share(mk, exit);
+    let target = sig.target_from_fill(fill);
     let mut j = j0;
     loop {
         let x = &b[j];
         let hit_stop = if sig.long { x.l <= sig.stop } else { x.h >= sig.stop };
-        let hit_tgt = if sig.long { x.h >= sig.target } else { x.l <= sig.target };
+        let hit_tgt = target_reached(x, target, sig.long, j == j0);
         let exit = if hit_stop {
             // A gap through the stop fills at the open; either way with slippage.
             Some(fm.stop_fill(sig.long, sig.stop, x.o, fm.stop_slip(mk.tick(sig.stop), p.atr[j])))
         } else if hit_tgt {
-            Some(sig.target)
+            Some(target)
         } else if ny_mins(x.t + BAR) >= flat_by || j + 1 >= b.len() || p.day[j + 1] != p.day[j] {
             Some(x.c)
         } else if j - j0 + 1 >= time_stop_bars && (x.c - fill) * dir < 0.5 * r {
@@ -870,8 +901,9 @@ pub fn ah_check(day: &AhDay, i: usize, c: &DayCfg) -> Option<Sig> {
     })
 }
 
-/// Simulate an after-hours trade: entry at the next bar's open, stop first when a bar hits
-/// both, out at the bar reaching `ah_flat_by`. Result in R after 0.2% slippage a side.
+/// Simulate an after-hours trade: entry at the next bar's open, the target measured from that
+/// fill, stop first when a bar hits both, the target on the entry bar only on a close through
+/// it, out at the bar reaching `ah_flat_by`. Result in R after 0.2% slippage a side.
 pub fn ah_simulate(day: &AhDay, i: usize, sig: &Sig, flat_by: u32) -> Option<f64> {
     let b = &day.bars;
     let j0 = i + 1;
@@ -884,14 +916,15 @@ pub fn ah_simulate(day: &AhDay, i: usize, sig: &Sig, flat_by: u32) -> Option<f64
     if r <= 0.0 {
         return None;
     }
+    let target = sig.target_from_fill(fill);
     for j in j0..b.len() {
         let x = &b[j];
         let hit_stop = if sig.long { x.l <= sig.stop } else { x.h >= sig.stop };
-        let hit_tgt = if sig.long { x.h >= sig.target } else { x.l <= sig.target };
+        let hit_tgt = target_reached(x, target, sig.long, j == j0);
         let exit = if hit_stop {
             Some(if sig.long { x.o.min(sig.stop) } else { x.o.max(sig.stop) })
         } else if hit_tgt {
-            Some(sig.target)
+            Some(target)
         } else if ny_mins(x.t + BAR) >= flat_by || j + 1 == b.len() {
             Some(x.c)
         } else {
@@ -1093,6 +1126,11 @@ pub struct DayTrade {
     /// What the LLM agents said at entry (catalyst gate, reviewer); empty = nothing.
     #[serde(default)]
     pub agent_note: String,
+    /// The entry score (src/score.rs) and the id its features and grade are stored under.
+    #[serde(default)]
+    pub score: Option<f64>,
+    #[serde(default)]
+    pub feat_id: String,
 }
 
 impl DayTrade {
@@ -1240,6 +1278,13 @@ impl DayState {
             self.note(now, msg);
         }
     }
+    /// Entries actually sent to IBKR today (they have an order id). The records of skipped
+    /// signals (price moved, risk manager, agents, entry score...) keep a stock from being
+    /// retried the same day but do not use up the daily trade limit.
+    pub fn entries_sent(&self) -> usize {
+        self.trades.iter().filter(|t| !t.id.is_empty()).count()
+    }
+
     pub fn realised(&self) -> f64 {
         self.trades.iter().filter(|t| !t.open && t.filled).map(|t| t.pnl).sum()
     }
@@ -1337,6 +1382,12 @@ pub struct DayTrader {
     pub agents: crate::config::AgentsCfg,
     /// Reviewer time left in this pass (reset every pass).
     pub review: crate::agents::ReviewClock,
+    /// The entry score's settings (`[score]`), taken from the config on every pass.
+    pub score: crate::score::ScoreCfg,
+    /// The scanner's HTTP client (the score's bars), set on every pass.
+    http: Option<reqwest::Client>,
+    /// Score time left in this pass (reset every pass).
+    score_clock: crate::score::ScoreClock,
 }
 
 pub fn capital(cfg: &crate::config::Config) -> f64 {
@@ -1675,7 +1726,8 @@ impl DayTrader {
         }
         let mut series = vec![];
         for s in syms.iter().take(90) {
-            if let Ok(b) = crate::bars::fetch_range(http, s, "5m", "60d").await {
+            // Yahoo's 60 days plus the sessions archived before (more history as the archive grows).
+            if let Ok(b) = crate::bars::fetch_with_archive(http, s, "5m", "60d", crate::bars::ARCHIVE_DAYS).await {
                 series.push((s.clone(), b));
             }
         }
@@ -1690,7 +1742,8 @@ impl DayTrader {
             .iter()
             .map(|b| format!("{} {} trades, {:+.2}R/trade, PF {:.2}{}", b.setup, b.trades, b.exp_r, b.profit_factor, if b.passed { " PASS" } else { " off" }))
             .collect();
-        st.note(now, format!("Backtest on {} symbols, 60 days of 5-minute bars: {}", series.len(), summary.join(" · ")));
+        let sessions = series.iter().map(|(_, b)| b.iter().map(|x| ny_date(x.t)).collect::<HashSet<_>>().len()).max().unwrap_or(0);
+        st.note(now, format!("Backtest on {} symbols, up to {sessions} sessions of 5-minute bars (Yahoo + archive): {}", series.len(), summary.join(" · ")));
     }
 
     /// Setups allowed to trade live today.
@@ -1722,6 +1775,9 @@ impl DayTrader {
         self.risk = cfg.risk.clone();
         self.agents = cfg.agents.clone();
         self.review = crate::agents::ReviewClock::new(&cfg.agents);
+        self.score = cfg.score.clone();
+        self.score_clock = crate::score::ScoreClock::new(&cfg.score);
+        self.http = Some(sc.http().clone());
         let http = sc.http().clone();
         let today = ny_date(now).to_string();
         if st.day != today {
@@ -2019,7 +2075,7 @@ impl DayTrader {
         st.candidates = cands;
 
         let open = st.open_count();
-        let can_enter = st.running && self.block.is_empty() && st.halted.is_empty() && held_elsewhere.is_some() && (first..=last).contains(&m) && open < dc.max_open && st.trades.len() < dc.max_trades;
+        let can_enter = st.running && self.block.is_empty() && st.halted.is_empty() && held_elsewhere.is_some() && (first..=last).contains(&m) && open < dc.max_open && st.entries_sent() < dc.max_trades;
         st.status = if !st.running {
             "Stopped: previewing only. Press Start to let it trade.".into()
         } else if !self.block.is_empty() {
@@ -2035,12 +2091,15 @@ impl DayTrader {
         } else if m > last {
             "No new entries this late in the session: managing open trades".into()
         } else {
-            format!("Trading: {open} open, {} today, {} setup(s) live", st.trades.len(), setups.len())
+            format!("Trading: {open} open, {} today, {} setup(s) live", st.entries_sent(), setups.len())
         };
         if let (true, Some(b)) = (can_enter, broker.as_ref()) {
+            // The entry score's bars for every pick at once (benchmark, sector ETFs, stocks),
+            // inside this pass's score time budget.
+            self.prefetch_scores(&picks, now).await;
             let mut slots = dc.max_open - open;
             for (sym, sig, px) in picks {
-                if slots == 0 || st.trades.len() >= dc.max_trades {
+                if slots == 0 || st.entries_sent() >= dc.max_trades {
                     break;
                 }
                 if self.enter(b, dc, cap, st, &sym, &sig, px, now).await {
@@ -2192,7 +2251,7 @@ impl DayTrader {
         }
         st.candidates = cands;
 
-        let can_enter = st.running && self.block.is_empty() && st.halted.is_empty() && held_elsewhere.is_some() && (first..=last).contains(&m) && open < dc.max_open && st.trades.len() < dc.max_trades;
+        let can_enter = st.running && self.block.is_empty() && st.halted.is_empty() && held_elsewhere.is_some() && (first..=last).contains(&m) && open < dc.max_open && st.entries_sent() < dc.max_trades;
         st.status = if !st.running {
             "After hours, stopped: previewing only. Press Start to let it trade.".into()
         } else if !self.block.is_empty() {
@@ -2208,12 +2267,15 @@ impl DayTrader {
         } else if m > last {
             format!("After hours: no new entries this late, managing {open} open trade(s); out by {}", dc.ah_flat_by)
         } else {
-            format!("Trading after hours (half size, stop-limits): {open} open, {} today", st.trades.len())
+            format!("Trading after hours (half size, stop-limits): {open} open, {} today", st.entries_sent())
         };
         if let (true, Some(b)) = (can_enter, broker) {
+            // The entry score's bars for every pick at once (benchmark, sector ETFs, stocks),
+            // inside this pass's score time budget.
+            self.prefetch_scores(&picks, now).await;
             let mut slots = dc.max_open - open;
             for (sym, sig, px) in picks {
-                if slots == 0 || st.trades.len() >= dc.max_trades {
+                if slots == 0 || st.entries_sent() >= dc.max_trades {
                     break;
                 }
                 if self.enter(b, dc, cap, st, &sym, &sig, px, now).await {
@@ -2221,6 +2283,15 @@ impl DayTrader {
                 }
             }
         }
+    }
+
+    async fn prefetch_scores(&mut self, picks: &[(String, Sig, f64)], now: i64) {
+        let Some(h) = self.http.clone() else { return };
+        if !self.score.enabled || picks.is_empty() {
+            return;
+        }
+        let want: Vec<(String, Option<String>)> = picks.iter().map(|(sym, _, _)| (sym.clone(), self.rows.iter().find(|r| bare(&r.symbol) == bare(sym)).map(|r| r.sector.clone()).filter(|x| !x.is_empty()))).collect();
+        crate::score::prefetch(&h, &want, now, &mut self.score_clock).await;
     }
 
     async fn enter(&mut self, b: &Broker<'_>, dc: &DayCfg, cap: f64, st: &mut DayState, sym: &str, sig: &Sig, px: f64, now: i64) -> bool {
@@ -2254,10 +2325,40 @@ impl DayTrader {
                 return false;
             }
         };
+        // The live bid/ask from IBKR (cached 5 s) for the spread check and the score. Without a
+        // live quote the spread check stays off for the stock, said once a day.
+        let quote = b.tws.quote(sym).await;
+        let live = quote.and_then(|q| q.live());
+        if live.is_none() && crate::risk::no_quote_note_once(sym, &crate::risk::session_day(market(), now)) {
+            let why = if quote.is_some_and(|q| q.delayed) { "IBKR sends only delayed data for it" } else { "IBKR sent no live bid/ask" };
+            st.note(now, format!("{sym}: {why}: the spread check is off for it today"));
+        }
+        // The live quote already at or through the stop: no entry.
+        if let Some((bid, ask)) = live {
+            if crate::risk::quote_through_stop(sig.long, bid, ask, sig.stop) {
+                st.note(now, format!("{sym}: {} skipped: the live {} {:.2} is already at or past the stop {:.2}", sig.setup.label(), if sig.long { "ask" } else { "bid" }, if sig.long { ask } else { bid }, sig.stop));
+                st.trades.push(DayTrade { symbol: sym.to_string(), setup: sig.setup.key().into(), long: sig.long, opened: now, reason: "live quote past the stop".into(), ..Default::default() });
+                return false;
+            }
+        }
+        // The target is measured from the price the entry should fill at (the ask for a buy,
+        // the bid for a short, never past the limit), not from the signal bar's close.
+        let fill_est = match (live, sig.long) {
+            (Some((_, ask)), true) => ask.min(limit),
+            (Some((bid, _)), false) => bid.max(limit),
+            (None, true) => last.min(limit),
+            (None, false) => last.max(limit),
+        };
+        let target = round(sig.target_from_fill(fill_est));
+        if !target_beyond(target, fill_est, sig.long) {
+            st.note(now, format!("{sym}: {} skipped: the target {target:.2} is not beyond the expected fill {fill_est:.2}", sig.setup.label()));
+            st.trades.push(DayTrade { symbol: sym.to_string(), setup: sig.setup.key().into(), long: sig.long, opened: now, reason: "target not beyond the fill".into(), ..Default::default() });
+            return false;
+        }
         // The shared risk gate (risk.rs): account limits, both engines' open risk, today's entry
-        // counts, PDT, the kill switch. Sized down to fit when only the size is too big.
+        // counts, PDT, the spread, the kill switch. Sized down to fit when only the size is too big.
         let snap = self.account.refresh(b.tws, b.account, now, 60).await.cloned();
-        let mut p = crate::risk::Proposal { source: crate::risk::Source::DayTrader, symbol: sym.to_string(), long: sig.long, qty, entry: limit, stop: worst, mult: 1.0, intraday: true, bid: None, ask: None };
+        let mut p = crate::risk::Proposal { source: crate::risk::Source::DayTrader, symbol: sym.to_string(), long: sig.long, qty, entry: limit, stop: worst, mult: 1.0, intraday: true, bid: live.map(|x| x.0), ask: live.map(|x| x.1) };
         if let Some(fit) = crate::risk::fit_qty(&self.risk, snap.as_ref(), &p).filter(|f| *f >= 1.0 && *f < p.qty) {
             st.note(now, format!("{sym}: sized down from {} to {fit} shares to fit the account risk limits", p.qty));
             p.qty = fit;
@@ -2286,13 +2387,34 @@ impl DayTrader {
             long: sig.long,
             entry: limit,
             stop: worst,
-            target: Some(round(sig.target)),
+            target: Some(target),
             qty,
             regime: crate::regime::current(market(), now).label.key().into(),
         };
         let verdict = crate::agents::entry_verdict(&self.agents, &check, now, &mut self.review).await;
-        // The agents may have taken seconds: the time-of-day window, the FOMC/CPI blackout,
-        // the regime and the kill switch are checked again at the time the order would go.
+        // The multi-factor entry score (src/score.rs): relative strength, relative volume,
+        // catalyst, regime, VWAP, key levels, spread, time of day, gap, ATR%.
+        let scored = match &self.http {
+            Some(h) => {
+                let cand = crate::score::Candidate {
+                    engine: "daytrader".into(),
+                    setup: sig.setup.key().into(),
+                    symbol: sym.to_string(),
+                    long: sig.long,
+                    momentum: sig.setup != Setup::GapFade,
+                    entry: limit,
+                    stop: worst,
+                    bid: live.map(|x| x.0),
+                    ask: live.map(|x| x.1),
+                    sector: self.rows.iter().find(|r| bare(&r.symbol) == bare(sym)).map(|r| r.sector.clone()).filter(|x| !x.is_empty()),
+                    regime: check.regime.clone(),
+                };
+                crate::score::evaluate(h, &cand, &self.score, now, &mut self.score_clock).await
+            }
+            None => None,
+        };
+        // The agents and the score may have taken seconds: the time-of-day window, the FOMC/CPI
+        // blackout, the regime and the kill switch are checked again at the time the order would go.
         let sent_at = chrono::Utc::now().timestamp().max(now);
         if let Some(why) = stale_gate(sig.setup, market(), sent_at) {
             st.note(now, format!("{sym}: {} skipped: {why} (checked again after the agents)", sig.setup.label()));
@@ -2308,6 +2430,19 @@ impl DayTrader {
             st.note(now, format!("{sym}: sized down from {qty} to {kept} shares by the agents ({})", verdict.reason));
             qty = kept;
         }
+        // The score can only skip the entry or shrink it, never add to what the gate allowed.
+        if let Some(sc) = &scored {
+            let q = crate::score::apply_qty(qty, sc.score, &self.score);
+            if q < 1.0 {
+                st.note(now, format!("{sym}: {} skipped by the entry score: {}", sig.setup.label(), sc.note()));
+                st.trades.push(DayTrade { symbol: sym.to_string(), setup: sig.setup.key().into(), long: sig.long, opened: now, reason: format!("entry score {:.2} under {:.2}", sc.score, self.score.score_floor), score: Some(sc.score), ..Default::default() });
+                return false;
+            }
+            if q < qty {
+                st.note(now, format!("{sym}: sized down from {qty} to {q} shares by the entry score ({})", sc.note()));
+                qty = q;
+            }
+        }
         let t = Ticket {
             symbol: sym.to_string(),
             side: if sig.long { Side::Buy } else { Side::Sell },
@@ -2315,7 +2450,7 @@ impl DayTrader {
             order_type: OrderType::Limit,
             limit_price: Some(limit),
             stop_loss: Some(round(sig.stop)),
-            take_profit: Some(round(sig.target)),
+            take_profit: Some(target),
             tif: "DAY".into(),
             outside_rth: ah,
         };
@@ -2335,8 +2470,17 @@ impl DayTrader {
                     Err(e) => format!("{e} (tracked by order id)"),
                 };
                 let stop_txt = if ah { format!("stop-limit {:.2}/{:.2}", sig.stop, ah_stop_limit(round(sig.stop), sig.long)) } else { format!("stop {:.2}", sig.stop) };
-                st.note(now, format!("{sym}: {}{} {} {qty} @ {limit:.2} ({stop_txt}, target {:.2}, risk ${:.0}): {}. Order {} {status}", if ah { "AFTER HOURS " } else { "" }, sig.setup.label(), if sig.long { "BUY" } else { "SHORT" }, sig.target, qty * (limit - worst).abs(), sig.why, p.parent));
-                crate::bus::emit("daytrader", Some(sym), crate::bus::Event::OrderSent { engine: "daytrader".into(), order_id: p.parent.to_string(), long: sig.long, qty, price: limit, stop: round(sig.stop), target: Some(round(sig.target)) });
+                let score_txt = scored.as_ref().map(|x| format!(" [{}]", x.note())).unwrap_or_default();
+                st.note(now, format!("{sym}: {}{} {} {qty} @ {limit:.2} ({stop_txt}, target {target:.2}, risk ${:.0}): {}. Order {} {status}{score_txt}", if ah { "AFTER HOURS " } else { "" }, sig.setup.label(), if sig.long { "BUY" } else { "SHORT" }, qty * (limit - worst).abs(), sig.why, p.parent));
+                crate::bus::emit("daytrader", Some(sym), crate::bus::Event::OrderSent { engine: "daytrader".into(), order_id: p.parent.to_string(), long: sig.long, qty, price: limit, stop: round(sig.stop), target: Some(target) });
+                let feat_id = match &scored {
+                    Some(x) => {
+                        let id = format!("daytrader:{}", crate::bus::new_id());
+                        crate::score::persist(&id, "daytrader", sym, sig.long, limit, worst, x, now);
+                        id
+                    }
+                    None => String::new(),
+                };
                 // Even a rejected order is tracked by id: the next passes settle it from IBKR's records.
                 st.trades.push(DayTrade {
                     id: p.parent.to_string(),
@@ -2350,7 +2494,7 @@ impl DayTrader {
                     qty,
                     entry: limit,
                     stop: round(sig.stop),
-                    target: round(sig.target),
+                    target,
                     opened: now,
                     open: true,
                     mark: last,
@@ -2360,6 +2504,8 @@ impl DayTrader {
                     stop_qty: qty,
                     planned: sig.entry,
                     agent_note: verdict.reason.clone(),
+                    score: scored.as_ref().map(|x| x.score),
+                    feat_id,
                     ..Default::default()
                 });
                 p.status.is_ok()
@@ -2597,6 +2743,8 @@ impl DayTrader {
                     tr.pnl = pnl;
                     tr.r = r;
                     tr.reason = reason.clone();
+                    // The entry score learns from this grade (hit = R > 0).
+                    crate::score::grade(&tr.feat_id, r, now);
                     st.losers_in_row = if pnl < 0.0 { st.losers_in_row + 1 } else { 0 };
                     st.note(now, format!("{}: closed @ {exit:.2} ({reason}): {pnl:+.2} ({r:+.2}R). Day P&L {:+.2}", t.symbol, st.realised()));
                     // The live record the overnight kill rule reads (independent of the post-mortem).
@@ -2806,6 +2954,74 @@ mod tests {
         if let Some(s) = with {
             assert!(!s.long && s.stop > s.entry && s.target < s.entry);
         }
+    }
+
+    #[test]
+    fn skipped_signals_do_not_use_up_the_trade_limit() {
+        let mut st = DayState::default();
+        st.trades.push(DayTrade { symbol: "A".into(), reason: "entry score 0.30 under 0.35".into(), ..Default::default() });
+        st.trades.push(DayTrade { symbol: "B".into(), reason: "risk manager: x".into(), ..Default::default() });
+        st.trades.push(DayTrade { id: "17".into(), symbol: "C".into(), ..Default::default() });
+        assert_eq!(st.entries_sent(), 1);
+    }
+
+    #[test]
+    fn targets_are_measured_from_the_fill() {
+        let sig = Sig { setup: Setup::Orb, long: true, entry: 100.0, stop: 99.0, target: 102.0, bar_t: 0, four: 4, why: String::new() };
+        assert!((sig.target_from_fill(100.5) - 103.5).abs() < 1e-9, "2R from a 100.50 fill: 1.50 of risk");
+        assert!((sig.target_from_fill(99.8) - 101.4).abs() < 1e-9, "a better fill: a nearer target");
+        assert_eq!(sig.target_from_fill(98.5), 102.0, "a fill past the stop keeps the signal's target");
+        let short = Sig { long: false, stop: 101.0, target: 98.0, ..sig.clone() };
+        assert!((short.target_from_fill(99.5) - 96.5).abs() < 1e-9);
+        let fade = Sig { setup: Setup::GapFade, ..sig };
+        assert_eq!(fade.target_from_fill(100.5), 102.0, "a gap fade's target is the prior close, a price level");
+        assert!(target_beyond(102.0, 100.5, true) && !target_beyond(102.0, 102.0, true));
+        assert!(target_beyond(98.0, 99.0, false) && !target_beyond(99.5, 99.0, false));
+        assert!(!target_beyond(f64::NAN, 99.0, false));
+    }
+
+    #[test]
+    fn on_the_entry_bar_a_target_needs_a_close_through_it() {
+        let b = orb_day();
+        let i = b.len() - 78 + 4;
+        let sig = Sig { setup: Setup::Orb, long: true, entry: 101.3, stop: 100.0, target: 103.9, bar_t: b[i].t, four: 4, why: String::new() };
+        let t1 = b[i + 1].t;
+        // The entry bar's high passes the target (re-measured from the fill: about 104.2) but
+        // it closes back under: not a target hit.
+        let mut wick = b.clone();
+        wick[i + 1] = bar(t1, 101.35, 104.5, 101.0, 101.5, 1.0);
+        let r = simulate(&wick, &Prep::new(&wick), i, &sig, 6, 950).unwrap();
+        assert!(r < 1.0, "{r}");
+        // It closes through the target: a hit at the target.
+        let mut close = b.clone();
+        close[i + 1] = bar(t1, 101.35, 104.5, 101.0, 104.3, 1.0);
+        let r = simulate(&close, &Prep::new(&close), i, &sig, 6, 950).unwrap();
+        assert!(r > 1.9 && r < 2.0, "{r}");
+        // From the next bar on the high counts.
+        let mut next = b.clone();
+        next[i + 2] = bar(next[i + 2].t, 101.5, 104.5, 101.4, 101.6, 1.0);
+        let r = simulate(&next, &Prep::new(&next), i, &sig, 6, 950).unwrap();
+        assert!(r > 1.9 && r < 2.0, "{r}");
+        // The stop keeps the conservative rule: a low through it on the entry bar is the stop.
+        let mut stop = b.clone();
+        stop[i + 1] = bar(t1, 101.35, 101.5, 99.9, 101.4, 1.0);
+        assert!(simulate(&stop, &Prep::new(&stop), i, &sig, 6, 950).unwrap() < -0.99);
+    }
+
+    #[test]
+    fn after_hours_entry_bar_target_needs_a_close_through_it() {
+        use chrono::TimeZone;
+        let t = |k: i64| chrono_tz::America::New_York.with_ymd_and_hms(2026, 12, 10, 16, 30, 0).unwrap().timestamp() + k * BAR;
+        let sig = Sig { setup: Setup::AhEarnings, long: true, entry: 100.0, stop: 99.0, target: 102.0, bar_t: t(0), four: 0, why: String::new() };
+        let mk = |entry_close: f64| AhDay {
+            date: chrono::NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(),
+            reg_close: 95.0,
+            bars: vec![bar(t(0), 100.0, 100.1, 99.9, 100.0, 0.0), bar(t(1), 100.0, 103.0, 99.5, entry_close, 0.0), bar(t(2), 101.0, 101.2, 100.5, 101.0, 0.0)],
+        };
+        let r = ah_simulate(&mk(101.0), 0, &sig, 18 * 60 + 30).unwrap();
+        assert!(r < 1.0, "the entry bar's wick to 103 is not a target fill: {r}");
+        let r = ah_simulate(&mk(102.7), 0, &sig, 18 * 60 + 30).unwrap();
+        assert!(r > 1.5, "closing through the fill-based target (102.60): {r}");
     }
 
     #[test]

@@ -9,6 +9,9 @@
 //! * `proposals` keeps every trade proposal under an immutable id (only its status changes),
 //!   `outcomes` its grades per horizon, and `agent_weights` each agent's learned weight per
 //!   context (role × phase × regime).
+//! * `entry_features` keeps the multi-factor score's feature vector of every entry an engine
+//!   sent (src/score.rs), under the id its grade is saved with in `outcomes` (horizon "trade"),
+//!   so the score's weights can be learned from graded trades.
 //!
 //! In the desktop app one writer thread ([`start_writer`]) takes `events` rows from a channel
 //! and inserts them in batches, so async code never waits on the database lock to log.
@@ -137,6 +140,20 @@ CREATE TABLE IF NOT EXISTS agent_weights (
     updated INTEGER NOT NULL,
     PRIMARY KEY (role, context)
 );
+CREATE TABLE IF NOT EXISTS entry_features (
+    id     TEXT PRIMARY KEY,
+    ts     INTEGER NOT NULL,
+    engine TEXT NOT NULL,
+    kind   TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    long   INTEGER NOT NULL,
+    entry  REAL NOT NULL,
+    risk   REAL NOT NULL,
+    score  REAL NOT NULL,
+    x      TEXT NOT NULL,
+    raw    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS entry_features_kind ON entry_features(kind, ts);
 ";
 
 /// Run `f` on the shared history connection, returning its error (unlike the best-effort
@@ -341,14 +358,19 @@ pub fn save_bars(symbol: &str, tf: &str, bars: &[crate::bars::Bar]) {
     });
 }
 
-/// Archived bars of one symbol and timeframe, oldest first.
-pub fn load_bars(symbol: &str, tf: &str) -> Vec<crate::bars::Bar> {
-    with(|c| {
-        let mut st = c.prepare("SELECT t, o, h, l, c, v FROM bars WHERE symbol = ?1 AND tf = ?2 ORDER BY t")?;
-        let rows = st.query_map(params![symbol, tf], |r| Ok(crate::bars::Bar { t: r.get(0)?, o: r.get(1)?, h: r.get(2)?, l: r.get(3)?, c: r.get(4)?, v: r.get(5)? }))?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-    })
-    .unwrap_or_default()
+/// Archived bars of one symbol and timeframe with `from <= t <= to` (unix seconds), oldest
+/// first. Empty when the history database is unavailable.
+pub fn load_bars(symbol: &str, tf: &str, from: i64, to: i64) -> Vec<crate::bars::Bar> {
+    with(|c| load_bars_at(c, symbol, tf, from, to)).unwrap_or_default()
+}
+
+/// Intraday bars off their interval's grid (Yahoo's live-trade point, archived before that
+/// was filtered) are left out; the rows themselves are not touched.
+pub fn load_bars_at(c: &Connection, symbol: &str, tf: &str, from: i64, to: i64) -> rusqlite::Result<Vec<crate::bars::Bar>> {
+    let grid = crate::bars::interval_secs(tf);
+    let mut st = c.prepare_cached("SELECT t, o, h, l, c, v FROM bars WHERE symbol = ?1 AND tf = ?2 AND t >= ?3 AND t <= ?4 ORDER BY t")?;
+    let rows = st.query_map(params![symbol, tf, from, to], |r| Ok(crate::bars::Bar { t: r.get(0)?, o: r.get(1)?, h: r.get(2)?, l: r.get(3)?, c: r.get(4)?, v: r.get(5)? }))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?.into_iter().filter(|b| crate::bars::on_grid(b, grid)).collect())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -566,6 +588,96 @@ pub fn weights() -> Vec<AgentWeight> {
     with(weights_at).unwrap_or_default()
 }
 
+// ───────────────────────────── entry features (src/score.rs) ─────────────────────────────
+
+/// The score's view of one entry an engine sent.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct EntryFeatures {
+    /// The id its grade is saved under in `outcomes` (horizon [`TRADE_HORIZON`]).
+    pub id: String,
+    pub ts: i64,
+    /// "daytrader" or "algo".
+    pub engine: String,
+    /// The setup kind the weights are learned per ("daytrader:orb", "algo:orb_1h").
+    pub kind: String,
+    pub symbol: String,
+    pub long: bool,
+    /// Expected entry price and the risk per share (entry to stop) when it was sent.
+    pub entry: f64,
+    pub risk: f64,
+    pub score: f64,
+    /// The encoded feature vector (missing features as null), as JSON.
+    pub x: Value,
+    /// The raw readings behind it, as JSON.
+    pub raw: Value,
+}
+
+/// The `outcomes` horizon an engine trade is graded under.
+pub const TRADE_HORIZON: &str = "trade";
+
+pub fn insert_entry_features_at(c: &Connection, f: &EntryFeatures) -> rusqlite::Result<bool> {
+    let n = c.execute(
+        "INSERT OR IGNORE INTO entry_features (id, ts, engine, kind, symbol, long, entry, risk, score, x, raw) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![f.id, f.ts, f.engine, f.kind, f.symbol, f.long as i64, f.entry, f.risk, f.score, f.x.to_string(), f.raw.to_string()],
+    )?;
+    Ok(n == 1)
+}
+
+/// Grade an entry by its R (hit = R > 0). Once per id; false when already graded.
+pub fn grade_entry_at(c: &Connection, id: &str, r: f64, now: i64) -> rusqlite::Result<bool> {
+    if !r.is_finite() {
+        return Ok(false);
+    }
+    insert_outcome_at(c, &OutcomeRow { proposal_id: id.to_string(), horizon: TRADE_HORIZON.into(), graded_ts: now, r, hit: r > 0.0 })
+}
+
+/// Grade an entry from its average entry and exit prices, with the risk per share stored at
+/// entry. False when the entry has no stored features or a zero risk.
+pub fn grade_entry_px_at(c: &Connection, id: &str, entry: f64, exit: f64, now: i64) -> rusqlite::Result<bool> {
+    let row: Option<(i64, f64)> = c.query_row("SELECT long, risk FROM entry_features WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    match row {
+        Some((long, risk)) if risk > 0.0 && entry > 0.0 && exit > 0.0 => {
+            let dir = if long != 0 { 1.0 } else { -1.0 };
+            grade_entry_at(c, id, (exit - entry) * dir / risk, now)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Every graded entry: (kind, encoded features as JSON, R), oldest first.
+pub fn graded_entries_at(c: &Connection) -> rusqlite::Result<Vec<(String, Value, f64)>> {
+    let mut st = c.prepare("SELECT f.kind, f.x, o.r FROM entry_features f JOIN outcomes o ON o.proposal_id = f.id AND o.horizon = ?1 ORDER BY f.ts")?;
+    let rows = st.query_map(params![TRADE_HORIZON], |r| Ok((r.get::<_, String>(0)?, serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or(Value::Null), r.get::<_, f64>(2)?)))?;
+    rows.collect()
+}
+
+/// The encoded feature vectors of a kind's latest `limit` scored entries, newest first.
+pub fn recent_entry_x_at(c: &Connection, kind: &str, limit: usize) -> rusqlite::Result<Vec<Value>> {
+    let mut st = c.prepare("SELECT x FROM entry_features WHERE kind = ?1 ORDER BY ts DESC LIMIT ?2")?;
+    let rows = st.query_map(params![kind, limit as i64], |r| Ok(serde_json::from_str(&r.get::<_, String>(0)?).unwrap_or(Value::Null)))?;
+    rows.collect()
+}
+
+pub fn recent_entry_x(kind: &str, limit: usize) -> Vec<Value> {
+    with(|c| recent_entry_x_at(c, kind, limit)).unwrap_or_default()
+}
+
+pub fn insert_entry_features(f: &EntryFeatures) -> bool {
+    with(|c| insert_entry_features_at(c, f)).unwrap_or(false)
+}
+
+pub fn grade_entry(id: &str, r: f64, now: i64) -> bool {
+    with(|c| grade_entry_at(c, id, r, now)).unwrap_or(false)
+}
+
+pub fn grade_entry_px(id: &str, entry: f64, exit: f64, now: i64) -> bool {
+    with(|c| grade_entry_px_at(c, id, entry, exit, now)).unwrap_or(false)
+}
+
+pub fn graded_entries() -> Vec<(String, Value, f64)> {
+    with(graded_entries_at).unwrap_or_default()
+}
+
 // ───────────────────────────── LLM gateway cache ─────────────────────────────
 
 /// A cached gateway answer, when it has not expired (`expires` 0 = kept forever).
@@ -640,6 +752,13 @@ pub fn insert_research_at(c: &Connection, p: &ResearchProposal) -> rusqlite::Res
 pub fn research_list_at(c: &Connection, status: Option<&str>) -> rusqlite::Result<Vec<ResearchProposal>> {
     let mut st = c.prepare(&format!("SELECT {RESEARCH_COLS} FROM research_proposals WHERE ?1 IS NULL OR status = ?1 ORDER BY id DESC"))?;
     let rows = st.query_map(params![status], research_of)?;
+    rows.collect()
+}
+
+/// The latest `limit` research proposals (newest first), any status.
+pub fn research_recent_at(c: &Connection, limit: usize) -> rusqlite::Result<Vec<ResearchProposal>> {
+    let mut st = c.prepare(&format!("SELECT {RESEARCH_COLS} FROM research_proposals ORDER BY id DESC LIMIT ?1"))?;
+    let rows = st.query_map(params![limit as i64], research_of)?;
     rows.collect()
 }
 
@@ -764,6 +883,56 @@ mod tests {
     }
 
     #[test]
+    fn bars_load_by_range() {
+        let (dir, c) = temp_db("bars_range");
+        for t in [0, 300, 600, 900] {
+            c.execute("INSERT INTO bars VALUES ('A','5m',?1,1,1,1,1,1)", params![t]).unwrap();
+        }
+        c.execute("INSERT INTO bars VALUES ('B','5m',250,1,1,1,1,1)", []).unwrap();
+        // A live tick archived off the 5-minute grid is left out on read.
+        c.execute("INSERT INTO bars VALUES ('A','5m',337,1,1,1,1,0)", []).unwrap();
+        let got: Vec<i64> = load_bars_at(&c, "A", "5m", 150, 700).unwrap().iter().map(|b| b.t).collect();
+        assert_eq!(got, vec![300, 600], "in range, on the grid");
+        assert_eq!(load_bars_at(&c, "A", "5m", 0, i64::MAX).unwrap().len(), 4);
+        assert!(load_bars_at(&c, "A", "1d", 0, i64::MAX).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn entry_features_are_graded_once_by_r() {
+        let (dir, c) = temp_db("entry_features");
+        let f = EntryFeatures {
+            id: "e1".into(),
+            ts: 10,
+            engine: "daytrader".into(),
+            kind: "daytrader:orb".into(),
+            symbol: "AAPL".into(),
+            long: false,
+            entry: 100.0,
+            risk: 2.0,
+            score: 0.55,
+            x: serde_json::json!([0.5, null]),
+            raw: serde_json::json!({}),
+        };
+        assert!(insert_entry_features_at(&c, &f).unwrap());
+        assert!(!insert_entry_features_at(&c, &f).unwrap(), "same id kept once");
+        // A short from 100 out at 97 with 2 of risk: +1.5R.
+        assert!(grade_entry_px_at(&c, "e1", 100.0, 97.0, 20).unwrap());
+        assert!(!grade_entry_at(&c, "e1", -1.0, 21).unwrap(), "graded once");
+        assert!(!grade_entry_px_at(&c, "missing", 1.0, 2.0, 20).unwrap());
+        let g = graded_entries_at(&c).unwrap();
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].0, "daytrader:orb");
+        assert!((g[0].2 - 1.5).abs() < 1e-9);
+        assert_eq!(g[0].1, serde_json::json!([0.5, null]));
+        assert_eq!(recent_entry_x_at(&c, "daytrader:orb", 5).unwrap(), vec![serde_json::json!([0.5, null])]);
+        assert!(recent_entry_x_at(&c, "algo:x", 5).unwrap().is_empty());
+        let o = outcomes_for_at(&c, "e1").unwrap();
+        assert!(o[0].hit && o[0].horizon == TRADE_HORIZON);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn proposals_are_immutable_and_graded_once() {
         let (dir, c) = temp_db("proposals");
         let p = ProposalRow {
@@ -815,6 +984,12 @@ mod tests {
         assert!(unblock_strategy_at(&c, "orb").unwrap());
         assert!(blocked_strategies_at(&c).unwrap().is_empty());
         assert!(strategy_enables_at(&c).unwrap()["orb"] > 0, "the enable time is kept");
+        for k in 0..5 {
+            insert_research_at(&c, &ResearchProposal { change: format!("change {k}"), ..p.clone() }).unwrap();
+        }
+        let recent = research_recent_at(&c, 3).unwrap();
+        assert_eq!(recent.len(), 3, "capped");
+        assert_eq!(recent[0].change, "change 4", "newest first");
     }
 
     #[test]

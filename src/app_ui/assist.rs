@@ -36,6 +36,7 @@ fn tab_name(t: Tab) -> &'static str {
         Tab::Agent => "AI Agent",
         Tab::Pool => "Agent Pool",
         Tab::Learning => "Learning",
+        Tab::Agents => "Agents desk",
         Tab::Trade => "Trade",
         Tab::Alerts => "Alerts",
         Tab::Review => "Position review",
@@ -166,6 +167,10 @@ impl App {
                 "order_ticket": { "symbol": self.ticket.symbol, "side": format!("{:?}", self.ticket.side), "type": format!("{:?}", self.ticket.order_type),
                     "qty": self.ticket.quantity, "limit": self.ticket.limit_price, "stop_loss": self.ticket.stop_loss, "take_profit": self.ticket.take_profit },
             }),
+            Tab::Agents => match self.agents_tab_context() {
+                Some(v) => v,
+                None => json!({ "note": "Agents desk: still loading." }),
+            },
             Tab::Review => json!({
                 "review": g.review.as_ref().map(|r| json!({ "source": r.source, "reviews": val(&r.reviews, 40) })),
             }),

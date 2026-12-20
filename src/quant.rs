@@ -1771,7 +1771,8 @@ async fn run_market(http: &reqwest::Client, mk: Market, syms: &[String]) -> Resu
     let mut mem = Memory::load_for(mk);
     let fetched: Vec<(String, Result<Vec<Bar>>)> = stream::iter(syms.iter().cloned())
         .map(|s| async move {
-            let r = bars::fetch_range(http, &s, "5m", "60d").await;
+            // Yahoo serves 60 days of 5-minute bars; the archive adds every session saved before.
+            let r = bars::fetch_with_archive(http, &s, "5m", "60d", bars::ARCHIVE_DAYS).await;
             (s, r)
         })
         .buffered(4)
@@ -1908,7 +1909,7 @@ pub async fn study_one(http: &reqwest::Client, symbol: &str) -> Result<Advice> {
     let sym = crate::market::qsym(symbol);
     let mk = Market::of(&sym);
     let mut mem = Memory::load_for(mk);
-    let b = bars::fetch_range(http, &sym, "5m", "60d").await?;
+    let b = bars::fetch_with_archive(http, &sym, "5m", "60d", bars::ARCHIVE_DAYS).await?;
     let days = sessions(&b, mk);
     if days.len() < 8 {
         anyhow::bail!("not enough 5-minute history");

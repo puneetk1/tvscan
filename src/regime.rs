@@ -1,4 +1,5 @@
-//! The Regime agent: what kind of tape the US market is in, every 5 minutes of the session.
+//! The Regime agent: what kind of tape the US market (and the ASX) is in, every 5 minutes of
+//! each market's session.
 //!
 //! Inputs (all from Yahoo through src/bars.rs):
 //! * VIX and VIX3M daily closes: fear level and term structure (VIX above VIX3M = backwardation,
@@ -14,7 +15,13 @@
 //! 3. **Chop** when CHOP > 61.8 and ADX < 20: mean reversion allowed, momentum not.
 //! 4. Anything else, or missing data: **Unknown**, size 1.0 and nothing blocked.
 //!
-//! The reading is published on the bus's `Regime` watch. The risk gate multiplies the risk per
+//! **ASX** ([`read_asx`]): the S&P/ASX 200 (Yahoo `^AXJO`) 5-minute bars for ADX, CHOP, ER and
+//! VWAP, its daily bars for the day's move when the 5-minute bars lack the prior session, the
+//! S&P/ASX 200 VIX (`^AXVI`) as the fear gauge (when Yahoo has no A-VIX, the US VIX and
+//! VIX/VIX3M stand in), and breadth as the equal-weight ASX ETF (`MVW.AX`) day move minus the
+//! index's (missing when either is). Same rules, same "missing → Unknown, size 1.0".
+//!
+//! The US reading is published on the bus's `Regime` watch, the ASX one in this module. The risk gate multiplies the risk per
 //! trade by `size_mult` ([`size_mult_now`]); the Day Trader and the Algo skip the entries the
 //! regime rules out ([`allows`]). A reading older than [`MAX_AGE_S`] counts as Unknown.
 
@@ -243,17 +250,28 @@ pub fn inputs(vix: Option<f64>, vix3m: Option<f64>, spy: &Trendiness, qqq: &Tren
 
 // ───────────────────────────── reading it ─────────────────────────────
 
-/// The current regime from the global bus, or Unknown when there is none or it is stale.
+/// The current regime of `mk` (the US from the global bus, the ASX from the ASX reading), or
+/// Unknown when there is none or it is stale.
 pub fn current(mk: Market, now: i64) -> Regime {
-    // The reading is of the US tape (SPY, QQQ, VIX): it says nothing about the ASX, which is
-    // Unknown (size 1.0, nothing blocked) until an ASX regime exists.
-    if mk != Market::Us {
-        return Regime::default();
+    match mk {
+        Market::Asx => fresh(asx_reading(), now),
+        Market::Us => match crate::bus::global() {
+            Some(b) => fresh(b.regime(), now),
+            None => Regime::default(),
+        },
     }
-    match crate::bus::global() {
-        Some(b) => fresh(b.regime(), now),
-        None => Regime::default(),
-    }
+}
+
+static ASX: std::sync::Mutex<Option<Regime>> = std::sync::Mutex::new(None);
+
+/// The last ASX reading (Unknown before the first).
+pub fn asx_reading() -> Regime {
+    ASX.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
+}
+
+/// Store a new ASX reading.
+pub fn set_asx(r: Regime) {
+    *ASX.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
 }
 
 /// `r`, or Unknown when it is older than [`MAX_AGE_S`].
@@ -261,8 +279,7 @@ pub fn fresh(r: Regime, now: i64) -> Regime {
     if r.at > 0 && now - r.at <= MAX_AGE_S { r } else { Regime::default() }
 }
 
-/// The size multiplier for new risk in `mk` now: in (0, 1], 1.0 without a fresh reading (and
-/// always 1.0 outside the US).
+/// The size multiplier for new risk in `mk` now: in (0, 1], 1.0 without a fresh reading.
 pub fn size_mult_now(mk: Market) -> f64 {
     clamp_mult(current(mk, chrono::Utc::now().timestamp()).size_mult)
 }
@@ -272,12 +289,10 @@ pub fn clamp_mult(m: f64) -> f64 {
     if m.is_finite() && m > 0.0 { m.min(1.0) } else { 1.0 }
 }
 
-/// Does the regime allow an entry of this kind in `mk`? Err carries the reason. Outside the US
-/// nothing is blocked (the reading is of the US tape).
+/// Does the regime allow an entry of this kind? `r` is `mk`'s own reading ([`current`]); an
+/// Unknown reading blocks nothing. Err carries the reason.
 pub fn allows(mk: Market, r: &Regime, kind: StrategyKind) -> std::result::Result<(), String> {
-    if mk != Market::Us {
-        return Ok(());
-    }
+    let _ = mk;
     match kind {
         StrategyKind::Momentum | StrategyKind::LastHalfHour if !r.momentum_ok => Err(format!("the market regime is {}: no momentum entries", r.label.key())),
         StrategyKind::MeanReversion if !r.mean_rev_ok => Err(format!("the market regime is {}: no mean-reversion entries", r.label.key())),
@@ -304,7 +319,71 @@ pub async fn read(http: &reqwest::Client, now: i64) -> Regime {
     classify(&inputs(vix, vix3m, &spy, &qqq, rsp.day_pct), now)
 }
 
-/// Refreshes the regime every `every` while the US regular session is open.
+/// The ASX classifier's inputs. `axvi`: the S&P/ASX 200 VIX; without it the US VIX and VIX3M
+/// stand in (the US fear ratio). `axjo`: the index's 5-minute readings; `axjo_daily_pct`: its day
+/// move from daily bars, used when the 5-minute bars have no prior session; `mvw_day_pct`: the
+/// equal-weight ETF's day move (breadth = it minus the index's; missing when either is).
+pub fn asx_inputs(axvi: Option<f64>, us_vix: Option<f64>, us_vix3m: Option<f64>, axjo: &Trendiness, axjo_daily_pct: Option<f64>, mvw_day_pct: Option<f64>) -> Inputs {
+    let (vix, vix3m) = match axvi.filter(|v| v.is_finite() && *v > 0.0) {
+        Some(a) => (Some(a), None),
+        None => (us_vix, us_vix3m),
+    };
+    let idx_day = axjo.day_pct.or(axjo_daily_pct);
+    Inputs {
+        vix,
+        vix3m,
+        adx: axjo.adx,
+        chop: axjo.chop,
+        er: axjo.er,
+        vwap_pct: axjo.vwap_pct,
+        breadth: match (mvw_day_pct, idx_day) {
+            (Some(a), Some(b)) => Some(a - b),
+            _ => None,
+        },
+    }
+}
+
+/// Classify the ASX: [`classify`] on [`asx_inputs`], with the reasons naming the ASX sources.
+pub fn classify_asx(i: &Inputs, axvi_used: bool, at: i64) -> Regime {
+    let mut r = classify(i, at);
+    for x in r.reasons.iter_mut() {
+        if axvi_used && x.starts_with("VIX ") {
+            *x = format!("A-VIX {}", &x[4..]);
+        } else if x.starts_with("SPY/QQQ") {
+            *x = x.replacen("SPY/QQQ", "ASX 200", 1);
+        } else if x.starts_with("breadth (RSP−SPY)") {
+            *x = x.replacen("breadth (RSP−SPY)", "breadth (MVW−ASX 200)", 1);
+        }
+    }
+    if !axvi_used && r.reasons.iter().any(|x| x.starts_with("VIX")) {
+        r.reasons.push("no A-VIX: US VIX used".into());
+    }
+    r.reasons.insert(0, "ASX".into());
+    r
+}
+
+async fn day_pct_daily(http: &reqwest::Client, sym: &str) -> Option<f64> {
+    let b = bars::fetch_range(http, sym, "1d", "1mo").await.ok()?;
+    let n = b.len();
+    (n >= 2 && b[n - 2].c > 0.0).then(|| (b[n - 1].c / b[n - 2].c - 1.0) * 100.0)
+}
+
+async fn trend_of_asx(http: &reqwest::Client, sym: &str) -> Trendiness {
+    match bars::fetch_range(http, sym, "5m", "5d").await {
+        Ok(b) => trendiness(&b, Market::Asx),
+        Err(_) => Trendiness::default(),
+    }
+}
+
+/// Read every ASX input and classify.
+pub async fn read_asx(http: &reqwest::Client, now: i64) -> Regime {
+    let (axvi, axjo, axjo_d, mvw) = tokio::join!(last_close(http, "^AXVI"), trend_of_asx(http, "^AXJO"), day_pct_daily(http, "^AXJO"), trend_of_asx(http, "MVW.AX"));
+    let (vix, vix3m) = if axvi.is_some() { (None, None) } else { tokio::join!(last_close(http, "^VIX"), last_close(http, "^VIX3M")) };
+    classify_asx(&asx_inputs(axvi, vix, vix3m, &axjo, axjo_d, mvw.day_pct), axvi.is_some(), now)
+}
+
+/// Refreshes the regime every `every` while the US regular session is open, and the ASX
+/// regime every `every` while the ASX regular session is open.
 pub struct RegimeAgent {
     pub http: reqwest::Client,
     pub every: Duration,
@@ -326,9 +405,19 @@ impl Agent for RegimeAgent {
             let mut tick = tokio::time::interval(Duration::from_secs(30));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut last = 0i64;
+            let mut last_asx = 0i64;
             loop {
                 tick.tick().await;
                 let now = chrono::Utc::now().timestamp();
+                if bus.phase(Market::Asx).regular() && now - last_asx >= self.every.as_secs() as i64 {
+                    last_asx = now;
+                    let r = read_asx(&self.http, now).await;
+                    let before = asx_reading();
+                    if before.label != r.label || (before.size_mult - r.size_mult).abs() > 1e-9 {
+                        bus.emit("regime", Some("ASX"), Event::RegimeChanged { label: r.label.key().into(), size_mult: r.size_mult, reasons: r.reasons.clone() });
+                    }
+                    set_asx(r);
+                }
                 if !bus.phase(Market::Us).regular() || now - last < self.every.as_secs() as i64 {
                     continue;
                 }
@@ -407,9 +496,9 @@ mod tests {
         assert!(allows(Market::Us, &trend, StrategyKind::MeanReversion).is_err());
         assert!(allows(Market::Us, &trend, StrategyKind::ExtendedHours).is_ok());
         // The reading is of the US tape: nothing is blocked or shrunk on the ASX.
-        assert!(allows(Market::Asx, &chop, StrategyKind::Momentum).is_ok());
-        assert_eq!(current(Market::Asx, 0), Regime::default());
-        assert_eq!(size_mult_now(Market::Asx), 1.0);
+        assert!(allows(Market::Asx, &chop, StrategyKind::Momentum).is_err(), "the ASX reading is the ASX's own: its rules apply");
+        // No ASX reading yet (or a stale one): Unknown, size 1.0.
+        assert_eq!(fresh(Regime::default(), 0), Regime::default());
     }
 
     #[test]
@@ -443,5 +532,37 @@ mod tests {
         assert_eq!(r.label, RegimeLabel::Chop);
         assert_eq!(efficiency_ratio(&[1.0, 2.0, 3.0], 2), Some(1.0));
         assert_eq!(efficiency_ratio(&[1.0, 2.0], 2), None);
+    }
+    #[test]
+    fn asx_inputs_use_the_a_vix_or_fall_back_to_the_us_ratio() {
+        let ax = Trendiness { adx: Some(30.0), chop: Some(45.0), er: Some(0.2), vwap_pct: Some(0.3), day_pct: Some(0.5) };
+        let i = asx_inputs(Some(14.0), Some(40.0), Some(20.0), &ax, None, Some(0.2));
+        assert_eq!((i.vix, i.vix3m), (Some(14.0), None), "A-VIX used, no US ratio");
+        assert!((i.breadth.unwrap() + 0.3).abs() < 1e-9, "MVW +0.2% vs ASX 200 +0.5%");
+        let r = classify_asx(&i, true, 100);
+        assert_eq!(r.label, RegimeLabel::Trend);
+        assert_eq!(r.reasons[0], "ASX");
+        assert!(r.reasons.iter().any(|x| x.starts_with("A-VIX 14")), "{:?}", r.reasons);
+        // No A-VIX: the US VIX in backwardation makes it stress.
+        let i = asx_inputs(None, Some(25.0), Some(20.0), &ax, None, None);
+        assert_eq!(i.breadth, None, "breadth missing without the ETF");
+        let r = classify_asx(&i, false, 100);
+        assert_eq!((r.label, r.size_mult), (RegimeLabel::Stress, 0.5));
+        assert!(r.reasons.iter().any(|x| x == "no A-VIX: US VIX used"));
+        // Daily bars fill the index's day move when the 5-minute bars lack it.
+        let ax2 = Trendiness { day_pct: None, ..ax };
+        assert!((asx_inputs(None, None, None, &ax2, Some(1.0), Some(1.5)).breadth.unwrap() - 0.5).abs() < 1e-9);
+        // Nothing at all: Unknown, size 1.0, nothing blocked.
+        let r = classify_asx(&asx_inputs(None, None, None, &Trendiness::default(), None, None), false, 100);
+        assert_eq!((r.label, r.size_mult, r.momentum_ok, r.mean_rev_ok), (RegimeLabel::Unknown, 1.0, true, true));
+    }
+
+    #[test]
+    fn the_asx_reading_is_kept_apart_from_the_us_one() {
+        let now = 1_000_000;
+        set_asx(Regime { label: RegimeLabel::Chop, momentum_ok: false, at: now, ..Default::default() });
+        assert_eq!(current(Market::Asx, now + 60).label, RegimeLabel::Chop);
+        assert_eq!(current(Market::Asx, now + MAX_AGE_S + 1), Regime::default(), "stale: Unknown");
+        set_asx(Regime::default());
     }
 }

@@ -632,6 +632,67 @@ impl Tws {
         Ok((details.contract, got))
     }
 
+    /// The live bid, ask and last of a stock from IB Gateway, for the risk gate's spread check
+    /// and the entry score. A short streaming request (not a snapshot, which IBKR can take up to
+    /// 11 s to end) read for at most [`QUOTE_WAIT`], then cancelled; the answer, or its absence,
+    /// is cached per symbol for [`QUOTE_TTL_S`] seconds.
+    ///
+    /// The request uses the session's market data type (real-time unless something switched it).
+    /// Without a live subscription IBKR either refuses (error 354/10089: no quote) or, if delayed
+    /// data was switched on, sends 15-20 minute old ticks: those are marked `delayed` and
+    /// [`BidAsk::live`] ignores them, so the spread check stays inactive rather than judging a
+    /// stale spread. Futures are not quoted (their contract lookup can take seconds): None.
+    pub async fn quote(&self, sym: &str) -> Option<BidAsk> {
+        if crate::futures::is_future(sym) {
+            return None;
+        }
+        let key = quote_key(sym);
+        let now = std::time::Instant::now();
+        if let Some(hit) = quote_cache_get(&key, now) {
+            return hit;
+        }
+        let got = self.quote_uncached(sym).await;
+        quote_cache_put(&key, now, got);
+        got
+    }
+
+    async fn quote_uncached(&self, sym: &str) -> Option<BidAsk> {
+        use ibapi::market_data::realtime::{Quote, TickTypes};
+        use ibapi::market_data::MarketDataType;
+        use ibapi::subscriptions::SubscriptionItem;
+        let bare = crate::scanner::bare(sym).trim_end_matches(".AX").to_string();
+        let contract = match crate::market::Market::of(sym) {
+            crate::market::Market::Asx => asx_contract(&bare),
+            crate::market::Market::Us => Contract::stock(bare.as_str()).build(),
+        };
+        let deadline = tokio::time::Instant::now() + QUOTE_WAIT;
+        let mut sub = tokio::time::timeout_at(deadline, self.client.market_data(&contract).subscribe()).await.ok()?.ok()?;
+        let mut q = Quote::default();
+        let mut delayed_seen = false;
+        loop {
+            match tokio::time::timeout_at(deadline, sub.next()).await {
+                Ok(Some(Ok(SubscriptionItem::Data(t)))) => {
+                    if matches!(t, TickTypes::SnapshotEnd) {
+                        break;
+                    }
+                    delayed_seen |= delayed_tick(&t);
+                    q.apply(&t);
+                    if q.bid.is_some_and(|b| b > 0.0) && q.ask.is_some_and(|a| a > 0.0) {
+                        break;
+                    }
+                }
+                Ok(Some(Ok(_))) => {}
+                // Refused (no permission), stream closed or the wait is over.
+                Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
+            }
+        }
+        sub.cancel().await;
+        let delayed = delayed_seen || matches!(q.market_data_type, Some(MarketDataType::Delayed | MarketDataType::DelayedFrozen | MarketDataType::Frozen));
+        let pos = |x: Option<f64>| x.filter(|v| v.is_finite() && *v > 0.0);
+        let out = BidAsk { bid: pos(q.bid), ask: pos(q.ask), last: pos(q.last), delayed };
+        (out.bid.is_some() || out.ask.is_some() || out.last.is_some()).then_some(out)
+    }
+
     /// IBKR's front-month contract for a future, as its month ("202603").
     pub async fn front_month(&self, sym: &str) -> Result<String> {
         let f = crate::futures::spec(sym).with_context(|| format!("{sym} is not a future tvscan knows"))?;
@@ -694,6 +755,67 @@ fn outcome_text(outcome: OrderOutcome) -> std::result::Result<String, String> {
     }
 }
 
+/// How long a quote request waits for both a bid and an ask.
+pub const QUOTE_WAIT: Duration = Duration::from_secs(2);
+/// How long a quote (or the lack of one) is reused, seconds.
+pub const QUOTE_TTL_S: u64 = 5;
+
+/// A level-1 quote from IBKR.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct BidAsk {
+    pub bid: Option<f64>,
+    pub ask: Option<f64>,
+    pub last: Option<f64>,
+    /// IBKR sent delayed or frozen data (no live subscription, or the market is closed).
+    pub delayed: bool,
+}
+
+impl BidAsk {
+    /// (bid, ask) when both are live and not crossed; None otherwise (spread check inactive).
+    pub fn live(&self) -> Option<(f64, f64)> {
+        match (self.bid, self.ask) {
+            (Some(b), Some(a)) if !self.delayed && b > 0.0 && a >= b => Some((b, a)),
+            _ => None,
+        }
+    }
+}
+
+/// The quote cache key: the symbol in Yahoo form, which differs per market ("BHP" in the US,
+/// "BHP.AX" on the ASX), so two listings never share a quote.
+pub fn quote_key(sym: &str) -> String {
+    crate::bars::yahoo_symbol(sym)
+}
+
+/// Is this a delayed (or delayed-frozen) price tick? Some gateways send delayed ticks without a
+/// MarketDataType tick first.
+fn delayed_tick(t: &ibapi::market_data::realtime::TickTypes) -> bool {
+    use ibapi::contracts::tick_types::TickType as K;
+    use ibapi::market_data::realtime::TickTypes;
+    let k = match t {
+        TickTypes::Price(p) => &p.tick_type,
+        TickTypes::PriceSize(p) => &p.price_tick_type,
+        TickTypes::Size(z) => &z.tick_type,
+        _ => return false,
+    };
+    matches!(k, K::DelayedBid | K::DelayedAsk | K::DelayedLast | K::DelayedBidSize | K::DelayedAskSize | K::DelayedLastSize)
+}
+
+type QuoteCache = HashMap<String, (std::time::Instant, Option<BidAsk>)>;
+static QUOTES: std::sync::Mutex<Option<QuoteCache>> = std::sync::Mutex::new(None);
+
+fn quote_cache_get(key: &str, now: std::time::Instant) -> Option<Option<BidAsk>> {
+    let g = QUOTES.lock().unwrap_or_else(|e| e.into_inner());
+    let (at, q) = g.as_ref()?.get(key)?;
+    (now.saturating_duration_since(*at) < Duration::from_secs(QUOTE_TTL_S)).then_some(*q)
+}
+
+fn quote_cache_put(key: &str, now: std::time::Instant, q: Option<BidAsk>) {
+    let mut g = QUOTES.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(HashMap::new);
+    m.retain(|_, (at, _)| now.saturating_duration_since(*at) < Duration::from_secs(60));
+    m.insert(key.to_string(), (now, q));
+}
+
 /// An ASX stock for orders: SMART-routed, primary listing ASX, in AUD.
 fn asx_contract(sym: &str) -> Contract {
     Contract::stock(sym).on_exchange("SMART").primary("ASX").in_currency("AUD").build()
@@ -701,6 +823,30 @@ fn asx_contract(sym: &str) -> Contract {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_live_uncrossed_quote_is_used_for_the_spread() {
+        let q = BidAsk { bid: Some(10.0), ask: Some(10.02), last: Some(10.01), delayed: false };
+        assert_eq!(q.live(), Some((10.0, 10.02)));
+        assert_eq!(BidAsk { delayed: true, ..q }.live(), None, "delayed data never judges a spread");
+        assert_eq!(BidAsk { ask: None, ..q }.live(), None);
+        assert_eq!(BidAsk { bid: Some(10.05), ..q }.live(), None, "crossed");
+    }
+
+    #[test]
+    fn quotes_are_cached_for_five_seconds() {
+        let t0 = std::time::Instant::now();
+        let q = Some(BidAsk { bid: Some(1.0), ask: Some(1.01), last: None, delayed: false });
+        quote_cache_put("ZZQ", t0, q);
+        assert_eq!(quote_cache_get("ZZQ", t0 + Duration::from_secs(4)), Some(q));
+        assert_eq!(quote_cache_get("ZZQ", t0 + Duration::from_secs(5)), None);
+        quote_cache_put("ZZN", t0, None);
+        assert_ne!(quote_key("ASX:BHP"), quote_key("NYSE:BHP"), "one key per market");
+        assert_eq!(quote_key("ASX:BHP"), quote_key("BHP.AX"));
+        assert_eq!(quote_cache_get("ZZN", t0), Some(None), "no quote is cached too");
+    }
+
     #[test]
     fn a_partly_sent_close_keeps_every_id_that_may_be_live() {
         // The backstop went out, the close never did: the stop is tracked, the close is not.

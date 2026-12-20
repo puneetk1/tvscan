@@ -67,6 +67,8 @@ mod broker_connect_ui;
 mod license_ui;
 #[path = "../app_ui/flow.rs"]
 mod flow;
+#[path = "../app_ui/agents.rs"]
+mod agents_ui;
 
 // ───────────────────────────── theme ─────────────────────────────
 
@@ -588,6 +590,7 @@ enum Tab {
     Agent,
     Pool,
     Learning,
+    Agents,
     Trade,
     Review,
     Alerts,
@@ -671,6 +674,8 @@ struct App {
     day_confirm: Option<(String, String)>,
     day_note: Option<(i64, String)>,
     agent_desk: agent_ui::AgentDesk,
+    /// Agents tab: cached snapshot of the agents' state, read in the background.
+    agents_tab: agents_ui::AgentsTab,
     /// Event bus: facts between agents, and the latest session phase, regime and risk state.
     bus: tvscan::bus::Bus,
 }
@@ -763,6 +768,7 @@ impl App {
             day_confirm: None,
             day_note: None,
             agent_desk: Default::default(),
+            agents_tab: Default::default(),
             bus,
         };
         lock(&app.s).license = Some(tvscan::license::status());
@@ -814,6 +820,8 @@ impl App {
                 sup.spawn(move || tvscan::agents::journal::JournalAgent { cfg: rc.clone() });
                 let rc = read_cfg.clone();
                 sup.spawn(move || tvscan::agents::validation::ResearchAgent { cfg: rc.clone() });
+                let rc = read_cfg.clone();
+                sup.spawn(move || tvscan::score::ScoreAgent { cfg: rc.clone() });
                 sup.join().await;
             });
         }
@@ -1090,6 +1098,7 @@ impl App {
                     let c = cfg.lock().unwrap().clone();
                     engine.risk = c.risk.clone();
                     engine.agents = c.agents.clone();
+                    engine.score = c.score.clone();
                     if autotrade::web_engine_active() {
                         // The always-on web service trades: show its state, never trade here.
                         let mut st = AlgoState::load();
@@ -2448,6 +2457,7 @@ impl eframe::App for App {
                 Tab::Agent => self.ui_agent(ui, ctx),
                 Tab::Pool => self.ui_pool(ui, ctx),
                 Tab::Learning => self.ui_learning(ui, ctx),
+                Tab::Agents => self.ui_agents(ui, ctx),
                 Tab::Trade => self.ui_trade(ui, ctx),
                 Tab::Review => self.ui_review(ui, ctx),
                 Tab::Alerts => self.ui_alerts(ui, ctx),

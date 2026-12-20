@@ -298,6 +298,13 @@ research = true           # overnight kill-rule check and proposals (`tvscan pro
 kill_dd_mult = 1.5        # block a strategy whose live drawdown passes 1.5x its backtest's worst
 kill_window = 50          # ... or whose last 50 live trades average below zero
 
+[score]                  # multi-factor entry score (src/score.rs): after the risk gate and the agents it can only skip or shrink an entry
+enabled = true
+score_floor = 0.35        # under this score (0..1) the entry is skipped; from it to 0.6 the size scales 0.5x..1x; 0.6 and up: full size
+learn = true              # refit the weights per setup from graded trades once a day after the US close
+min_learn_n = 100         # graded trades of a setup before the fit replaces the prior (fewer: blended toward the prior)
+score_pass_cap_s = 15     # most seconds one engine pass spends fetching the score's bars; after that, cached bars only (missing = neutral)
+
 [ibkr]
 mode = "tws"              # "tws" = IB Gateway / TWS socket API, "web" = Client Portal Gateway
 tws_host = "127.0.0.1"

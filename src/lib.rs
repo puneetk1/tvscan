@@ -40,6 +40,7 @@ pub mod plan;
 pub mod pool;
 pub mod scanner;
 pub mod scout;
+pub mod score;
 pub mod platform;
 pub mod saxo;
 pub mod sectors;

@@ -48,6 +48,9 @@ pub struct Config {
     /// LLM agents (gateway, Catalyst Analyst, Signal Reviewer, post-mortem, research).
     #[serde(default)]
     pub agents: AgentsCfg,
+    /// The multi-factor entry score (see `score.rs`): can only skip or shrink an entry.
+    #[serde(default)]
+    pub score: crate::score::ScoreCfg,
     /// ASX trading: the Day Trader and the algo trade ASX stocks only. Tickers typed without an
     /// exchange (the algo's list, the Day Trader's watch list) mean their ASX listing, and the
     /// Day Trader's mover scan looks at the ASX 300 on Sydney hours.

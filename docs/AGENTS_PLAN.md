@@ -153,6 +153,7 @@ So:
 | **3. Bus and Clock** | `bus.rs`, a supervisor, the Clock agent, a single SQLite writer; Day Trader and Algo emit and consume events. | 3-4 days |
 | **4. Edge** | Regime agent, Stocks-in-Play scout, Key Levels, walk-forward Quant Lab, realistic fills, intraday grading. | 1-2 weeks |
 | **5. LLM agents** | LLM Gateway, Catalyst Analyst (with EDGAR 8-Ks), Signal Reviewer, Journal and Post-mortem, Research proposals. | 1 week |
+| **6a. Engine (Dec 2026)** | `score.rs` multi-factor entry score (skip/shrink only, learned per setup from graded trades), live IBKR bid/ask for the spread check (`Tws::quote`), archived 5m bars merged into backtests, fill-based targets and entry-bar target rule in all simulators, ASX regime (^AXJO, ^AXVI, MVW.AX). | done |
 | **6. Paper run** | 2+ months on IBKR paper against the promotion gates, before any live size. | calendar time |
 
 **What this can and can't promise.** The plan can make tvscan trade with a professional's discipline: a fixed process, hard limits, honest statistics and daily review. It can't promise a profit every day. Even good intraday systems have losing days and weeks. The published ORB edge comes from a few large winners with win rates below 50%. Some headline results, such as VWAP trend, did not survive independent replication with costs. Profitability has to be shown on paper with this engine before money goes behind it.

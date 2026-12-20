@@ -76,7 +76,10 @@ pub(crate) const NAV: &[(&str, &[NavItem])] = &[
     ),
     (
         "AGENTS",
-        &[NavItem { tab: Tab::Pool, icon: "👥", name: "Agent pool", hint: "Research agents that vote on trade ideas and learn from the results" }],
+        &[
+            NavItem { tab: Tab::Pool, icon: "👥", name: "Agent pool", hint: "Research agents that vote on trade ideas and learn from the results" },
+            NavItem { tab: Tab::Agents, icon: "🧠", name: "Agents desk", hint: "Market regime, session clock, stocks in play, catalysts, agent verdicts, risk state, research proposals, reports and AI spend" },
+        ],
     ),
 ];
 
@@ -164,6 +167,11 @@ pub(crate) fn page_info(t: Tab) -> (&'static str, &'static str, Horizon) {
             Horizon::Swing,
         ),
         Tab::Learning => ("Agent pool: how they learn", "Is the pool getting better at picking stocks? Hit rate, average result and each agent's trust over time, plus the machine-learning model's scores and lessons.", Horizon::None),
+        Tab::Agents => (
+            "Agents desk",
+            "What the agents see and decide: the market regime and session clock, stocks in play, today's catalyst tags, the agents' verdicts on entries, the risk state, research proposals, daily reports and AI spend. Read-only: nothing here places or cancels an order.",
+            Horizon::None,
+        ),
         Tab::License => ("Licence", "tvscan is proprietary software of Rekognition Pty Ltd. Each computer needs a licence: the first 4 months are free, then ask Rekognition for a licence key or an extension.", Horizon::None),
         Tab::Settings => ("Settings", "AI provider and keys, TipRanks, scan schedules, the scanner and browser, and recent errors. Your keys are kept in the system keychain.", Horizon::None),
     }

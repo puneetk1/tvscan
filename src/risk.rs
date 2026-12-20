@@ -333,13 +333,8 @@ pub fn check(cfg: &RiskCfg, snap: Option<&AccountSnapshot>, need_account: bool, 
         return Err(Veto::Attempts { symbol: p.symbol.clone(), n: book.symbol_attempts, max: cfg.max_attempts_per_symbol });
     }
     if let (Some(bid), Some(ask)) = (p.bid, p.ask) {
-        if bid > 0.0 && ask >= bid {
-            let spread = ask - bid;
-            let pct = spread / ((ask + bid) / 2.0) * 100.0;
-            let of_r = spread / (p.entry - p.stop).abs();
-            if pct > cfg.max_spread_pct || of_r > cfg.max_spread_r {
-                return Err(Veto::Spread { pct, of_r });
-            }
+        if let Err((pct, of_r)) = spread_ok(bid, ask, (p.entry - p.stop).abs(), cfg) {
+            return Err(Veto::Spread { pct, of_r });
         }
     }
     let Some(s) = snap else {
@@ -483,6 +478,44 @@ pub fn market_of(sym: &str) -> Market {
 /// The session date ("2026-12-21") of a market at `t`: New York for US, Sydney for ASX.
 pub fn session_day(mk: Market, t: i64) -> String {
     mk.at(t).format("%Y-%m-%d").to_string()
+}
+
+/// The spread rule on its own: Err((spread % of the mid, spread in R)) when the bid/ask spread
+/// is wider than `max_spread_pct` of the price or `max_spread_r` of the risk per share. A quote
+/// that can't be judged (no bid, crossed, non-finite) passes: the check is only as good as the
+/// quote, and a missing quote keeps the check inactive.
+pub fn spread_ok(bid: f64, ask: f64, risk_per_share: f64, cfg: &RiskCfg) -> std::result::Result<(), (f64, f64)> {
+    if !(bid.is_finite() && ask.is_finite() && bid > 0.0 && ask >= bid) {
+        return Ok(());
+    }
+    let spread = ask - bid;
+    let pct = spread / ((ask + bid) / 2.0) * 100.0;
+    let of_r = if risk_per_share > 0.0 && risk_per_share.is_finite() { spread / risk_per_share } else { 0.0 };
+    if pct > cfg.max_spread_pct || of_r > cfg.max_spread_r {
+        return Err((pct, of_r));
+    }
+    Ok(())
+}
+
+/// Is the live quote already at or through the stop (the ask for a long, the bid for a short)?
+/// Such an entry would be stopped out at once: it is skipped.
+pub fn quote_through_stop(long: bool, bid: f64, ask: f64, stop: f64) -> bool {
+    if long { ask <= stop } else { bid >= stop }
+}
+
+static NO_QUOTE_NOTED: std::sync::Mutex<Option<(String, std::collections::HashSet<String>)>> = std::sync::Mutex::new(None);
+
+/// True the first time on `day` that `symbol` had no live bid/ask for the spread check (so the
+/// engine logs it once per symbol per day). Keyed by the symbol in Yahoo form, which differs
+/// per market ("BHP" vs "BHP.AX").
+pub fn no_quote_note_once(symbol: &str, day: &str) -> bool {
+    let symbol = crate::bars::yahoo_symbol(symbol);
+    let symbol = symbol.as_str();
+    let mut g = NO_QUOTE_NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    if g.as_ref().map(|(d, _)| d.as_str()) != Some(day) {
+        *g = Some((day.to_string(), Default::default()));
+    }
+    g.as_mut().map(|(_, set)| set.insert(symbol.to_string())).unwrap_or(false)
 }
 
 /// Gather the book (both engines' states, today's entries, the kill switch) and run [`check`].
@@ -982,6 +1015,38 @@ mod tests {
         // Over the line nothing is counted.
         s.net_liq = 30_000.0;
         assert_eq!(check(&RiskCfg::default(), Some(&s), true, &Book::default(), &p, 1_010), Ok(()));
+    }
+
+    #[test]
+    fn spread_ok_by_price_and_by_r() {
+        let cfg = RiskCfg::default();
+        assert_eq!(spread_ok(49.995, 50.005, 1.0, &cfg), Ok(()), "0.02%, 0.01R");
+        let (pct, r) = spread_ok(49.95, 50.05, 5.0, &cfg).unwrap_err();
+        assert!((pct - 0.2).abs() < 1e-9 && (r - 0.02).abs() < 1e-9, "0.2% of the price is too wide");
+        let (_, r) = spread_ok(49.99, 50.01, 0.08, &cfg).unwrap_err();
+        assert!((r - 0.25).abs() < 1e-9, "0.25R on an 8-cent stop is too wide");
+        // Quotes that can't be judged pass (the check stays inactive).
+        assert_eq!(spread_ok(0.0, 50.0, 1.0, &cfg), Ok(()));
+        assert_eq!(spread_ok(50.1, 50.0, 1.0, &cfg), Ok(()), "crossed");
+        assert_eq!(spread_ok(f64::NAN, 50.0, 1.0, &cfg), Ok(()));
+    }
+
+    #[test]
+    fn a_quote_through_the_stop_is_caught() {
+        assert!(quote_through_stop(true, 98.9, 99.0, 99.0), "long: the ask at the stop");
+        assert!(!quote_through_stop(true, 99.0, 99.02, 99.0));
+        assert!(quote_through_stop(false, 101.0, 101.05, 101.0), "short: the bid at the stop");
+        assert!(!quote_through_stop(false, 100.9, 100.95, 101.0));
+    }
+
+    #[test]
+    fn no_quote_noted_once_per_symbol_per_day() {
+        assert!(no_quote_note_once("ZZTEST", "2026-12-21"));
+        assert!(!no_quote_note_once("ZZTEST", "2026-12-21"));
+        assert!(no_quote_note_once("ZZTEST2", "2026-12-21"));
+        assert!(no_quote_note_once("ZZTEST", "2026-12-22"), "a new day logs again");
+        assert!(no_quote_note_once("ASX:ZZTEST", "2026-12-22"), "another market's listing is another symbol");
+        assert!(!no_quote_note_once("ZZTEST.AX", "2026-12-22"));
     }
 
     #[test]

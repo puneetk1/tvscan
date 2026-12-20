@@ -10,6 +10,7 @@ pub mod catalyst;
 pub mod journal;
 pub mod reviewer;
 pub mod validation;
+pub mod view;
 
 use serde::{Deserialize, Serialize};
 
