@@ -291,6 +291,12 @@ impl Market {
         }
     }
 
+    /// Regular-session close on the local market date of `t` (unix seconds), in local minutes:
+    /// 13:00 ET on US early-close days, not 16:00.
+    pub fn close_at(&self, t: i64) -> u32 {
+        self.close_on(self.at(t).date_naive())
+    }
+
     /// The day's sessions on a trading day `d`.
     pub fn sessions_on(&self, d: chrono::NaiveDate) -> Vec<Session> {
         if !self.trading_day(d) {

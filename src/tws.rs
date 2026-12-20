@@ -20,6 +20,10 @@ pub struct Tws {
     pub addr: String,
 }
 
+/// Start of `Placed::status` when the order went out but IBKR did not answer in time: the
+/// order may be live and must be tracked, not treated as rejected.
+pub const NO_ANSWER: &str = "sent, but no answer from IBKR yet";
+
 /// Order ids of a sent order and its bracket legs, and IBKR's first answer.
 #[derive(Debug, Clone)]
 pub struct Placed {
@@ -232,8 +236,19 @@ impl Tws {
         }
     }
 
-    /// Open orders from every client connected to this gateway.
+    /// Open orders from every client connected to this gateway. A list that doesn't finish in
+    /// time is returned as far as it got (for display).
     pub async fn orders(&self) -> Result<Vec<LiveOrder>> {
+        self.orders_inner(false).await
+    }
+
+    /// Like [`Tws::orders`], but a list that doesn't finish in time is an error, never a short
+    /// list: for decisions that must not miss an order.
+    pub async fn orders_complete(&self) -> Result<Vec<LiveOrder>> {
+        self.orders_inner(true).await
+    }
+
+    async fn orders_inner(&self, strict: bool) -> Result<Vec<LiveOrder>> {
         let mut sub = self.client.all_open_orders().await?.filter_data();
         let mut list: Vec<LiveOrder> = vec![];
         let mut status: HashMap<i32, String> = HashMap::new();
@@ -259,7 +274,9 @@ impl Tws {
                 Ok(Some(Ok(Orders::OrderStatus(s)))) => {
                     status.insert(s.order_id, format!("{}", s.status));
                 }
-                Ok(None) | Err(_) => break,
+                Ok(None) => break,
+                Err(_) if strict => bail!("IB Gateway did not finish the open-order list within 3 seconds"),
+                Err(_) => break,
                 Ok(Some(Err(e))) => return Err(e.into()),
             }
         }
@@ -454,7 +471,7 @@ impl Tws {
         // Wait briefly for IBKR to accept or reject the entry order.
         let outcome = match self.client.wait_for_fill(parent_id, Duration::from_secs(4)).await {
             Ok(o) => o,
-            Err(e) => return Ok(placed(Err(format!("sent, but no answer from IBKR yet: {e}")))),
+            Err(e) => return Ok(placed(Err(format!("{NO_ANSWER}: {e}")))),
         };
         Ok(placed(match outcome {
             OrderOutcome::Rejected(notice) => {

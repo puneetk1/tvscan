@@ -246,8 +246,9 @@ fn session_hourly(b: &[Bar], mk: Market, now: i64) -> Vec<Bar> {
         .copied()
         .filter(|x| {
             let (_, m) = local(mk, x.t);
-            let end = (m + 60).min(mk.close_min());
-            m >= mk.open_min() && m < mk.close_min() && x.t + (end as i64 - m as i64) * 60 <= now
+            let close = mk.close_at(x.t);
+            let end = (m + 60).min(close);
+            m >= mk.open_min() && m < close && x.t + (end as i64 - m as i64) * 60 <= now
         })
         .collect()
 }
@@ -262,7 +263,7 @@ pub fn fill_daily_from_hourly(daily: &mut Vec<Bar>, hourly: &[Bar], mk: Market, 
     let mut days: BTreeMap<NaiveDate, Vec<Bar>> = BTreeMap::new();
     for b in hourly {
         let (d, m) = local(mk, b.t);
-        if m >= mk.open_min() && m < mk.close_min() && !have.contains(&d) && (d < today || now_m >= mk.close_min()) {
+        if m >= mk.open_min() && m < mk.close_on(d) && !have.contains(&d) && (d < today || now_m >= mk.close_on(today)) {
             days.entry(d).or_default().push(*b);
         }
     }
@@ -275,7 +276,7 @@ pub fn fill_daily_from_hourly(daily: &mut Vec<Bar>, hourly: &[Bar], mk: Market, 
         bs.sort_by_key(|b| b.t);
         let last_m = local(mk, bs[bs.len() - 1].t).1;
         // The session must be covered to its last hour, or the "close" would be a mid-day price.
-        if last_m + 60 < mk.close_min() {
+        if last_m + 60 < mk.close_on(d) {
             continue;
         }
         daily.push(Bar {
@@ -299,7 +300,7 @@ pub fn fill_daily_from_hourly(daily: &mut Vec<Bar>, hourly: &[Bar], mk: Market, 
 fn complete_daily(b: &[Bar], mk: Market, now: i64) -> Vec<Bar> {
     let n = mk.at(now);
     let today = n.date_naive();
-    let open = n.hour() * 60 + n.minute() < mk.close_min();
+    let open = n.hour() * 60 + n.minute() < mk.close_on(today);
     b.iter()
         .copied()
         .filter(|x| {
@@ -1294,16 +1295,28 @@ pub fn plan(key: &str, s: &Series, i: usize) -> (Vec<Leg>, String) {
 
 pub fn in_session(mk: Market, t: i64, after_open: u32, before_close: u32) -> bool {
     let d = mk.at(t);
-    if matches!(d.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) {
+    if !mk.trading_day(d.date_naive()) {
         return false;
     }
     let m = d.hour() * 60 + d.minute();
-    m >= mk.open_min() + after_open && m + before_close < mk.close_min()
+    m >= mk.open_min() + after_open && m + before_close < mk.close_on(d.date_naive())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_last_hourly_bar_before_an_early_close_counts_once_the_session_ends() {
+        use chrono::TimeZone;
+        let ny = |h: u32, mi: u32| chrono_tz::America::New_York.with_ymd_and_hms(2026, 12, 24, h, mi, 0).unwrap().timestamp();
+        let bar = |t: i64| Bar { t, o: 1.0, h: 1.0, l: 1.0, c: 1.0, v: 1.0 };
+        let raw: Vec<Bar> = [(9, 30), (10, 30), (11, 30), (12, 30)].iter().map(|(h, m)| bar(ny(*h, *m))).collect();
+        // 13:05 on Christmas Eve: the 12:30 bar ended at the 13:00 close and is finished.
+        assert_eq!(session_hourly(&raw, Market::Us, ny(13, 5)).len(), 4);
+        // 12:45: it is still forming.
+        assert_eq!(session_hourly(&raw, Market::Us, ny(12, 45)).len(), 3);
+    }
 
     fn bars_from(closes: &[f64], start: i64, step: i64) -> Vec<Bar> {
         closes

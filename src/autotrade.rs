@@ -67,7 +67,8 @@ impl Venue {
         match self {
             Venue::Sim => Ok(vec![]),
             Venue::Alpaca(a) => a.orders().await,
-            Venue::Tws(t, _) => t.orders().await,
+            // Complete or an error: the algo decides from this list.
+            Venue::Tws(t, _) => t.orders_complete().await,
             Venue::Api(a) => a.orders().await,
         }
     }
@@ -103,6 +104,47 @@ impl Venue {
             Venue::Api(a) => a.place(t).await,
         }
     }
+    /// Send an order and return the ids of every order it created. Err only when nothing was
+    /// sent. With IB Gateway, an order that got no answer within IBKR's wait comes back as
+    /// `Sent { unanswered: true }`: it may be live, so it is tracked, never forgotten.
+    async fn submit(&self, t: &Ticket) -> Result<Sent> {
+        if futures::is_future(&t.symbol) && !self.futures() {
+            bail!("{} can't trade futures in tvscan: use IBKR (IB Gateway or TWS)", self.name());
+        }
+        match self {
+            Venue::Tws(tw, acct) => {
+                let p = tw.place_tracked(acct, t).await?;
+                let unanswered = matches!(&p.status, Err(e) if e.starts_with(crate::tws::NO_ANSWER));
+                Ok(Sent {
+                    parent: p.parent.to_string(),
+                    stop: p.stop.map(|i| i.to_string()).unwrap_or_default(),
+                    target: p.target.map(|i| i.to_string()).unwrap_or_default(),
+                    status: p.status,
+                    unanswered,
+                })
+            }
+            _ => match self.place(t).await? {
+                Outcome::Placed { order_id, status } => Ok(Sent { parent: order_id, status: Ok(status), ..Default::default() }),
+                Outcome::NeedsConfirm { messages, .. } => bail!("the broker asked for a confirmation, so the order was not sent: {}", messages.join(" ")),
+            },
+        }
+    }
+    /// Which of `ids` are still working (able to fill) at the broker. Err when the broker's list
+    /// could not be read completely: then nothing may be decided from it.
+    async fn working(&self, ids: &[&str]) -> Result<HashSet<String>> {
+        match self {
+            Venue::Sim => Ok(HashSet::new()),
+            // This client's orders, read to IBKR's end-of-list marker (never a partial list).
+            Venue::Tws(t, _) => {
+                let mine = t.my_orders().await?;
+                Ok(ids.iter().filter(|id| id.parse::<i32>().ok().and_then(|i| mine.get(&i)).is_some_and(|o| o.working)).map(|s| s.to_string()).collect())
+            }
+            _ => {
+                let open = self.orders().await?;
+                Ok(ids.iter().filter(|id| open.iter().any(|o| o.order_id == **id)).map(|s| s.to_string()).collect())
+            }
+        }
+    }
     async fn cancel(&self, id: &str) -> Result<()> {
         match self {
             Venue::Sim => Ok(()),
@@ -117,6 +159,254 @@ impl Venue {
             Venue::Api(a) => a.brackets(),
             _ => true,
         }
+    }
+}
+
+/// Ids of the orders one send created, and the broker's first answer.
+#[derive(Debug, Clone)]
+struct Sent {
+    parent: String,
+    stop: String,
+    target: String,
+    status: std::result::Result<String, String>,
+    /// Sent, but IBKR had not answered yet: the order may be live.
+    unanswered: bool,
+}
+
+impl Default for Sent {
+    fn default() -> Self {
+        Sent { parent: String::new(), stop: String::new(), target: String::new(), status: Ok(String::new()), unanswered: false }
+    }
+}
+
+/// What became of an order that was sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SentStatus {
+    /// IBKR reported it filled.
+    Filled,
+    /// Accepted (or no answer yet): it may fill, so it is tracked.
+    Working,
+    /// Rejected or ended without filling.
+    Refused,
+}
+
+fn sent_status(s: &Sent) -> SentStatus {
+    match &s.status {
+        Ok(msg) if msg.starts_with("filled") => SentStatus::Filled,
+        Ok(_) => SentStatus::Working,
+        Err(_) if s.unanswered => SentStatus::Working,
+        Err(_) => SentStatus::Refused,
+    }
+}
+
+/// How many shares a closing order may sell (long) or buy back (short): what the broker holds
+/// on the position's side, never more than the position. `held` is the broker's signed quantity
+/// in the symbol. A partly filled entry closes only what filled, so a close never flips a long
+/// into a short.
+fn close_qty(qty: f64, long: bool, held: f64) -> f64 {
+    let ours = if long { held.max(0.0) } else { (-held).max(0.0) };
+    qty.min(ours).max(0.0)
+}
+
+/// What closing a position at IB Gateway came to.
+#[derive(Debug, Clone, PartialEq)]
+enum Closing {
+    /// Closed: `qty` shares, at the IBKR fill price when it reported one.
+    Done { qty: f64, fill: Option<f64> },
+    /// A closing order for `qty` shares is working (this one, or one sent earlier): book it once
+    /// it fills.
+    Pending { id: String, qty: f64 },
+    /// IBKR holds nothing on this position's side.
+    NotHeld,
+    /// The market is closed: nothing sent. `rearmed` is a stop put back for the position whose
+    /// own stop an earlier close attempt had cancelled. Closed at the next session.
+    Deferred { rearmed: Option<String>, left: f64 },
+    /// Not closed. `rearmed` is the id of a new protective stop when the old one had already
+    /// been cancelled; `refused` means IBKR refused (or never got) the closing order.
+    Failed { msg: String, rearmed: Option<String>, refused: bool },
+}
+
+impl Closing {
+    fn failed(msg: impl Into<String>) -> Self {
+        Closing::Failed { msg: msg.into(), rearmed: None, refused: false }
+    }
+}
+
+/// Close one Algo position at IB Gateway, touching only its own orders and never leaving it
+/// without a stop:
+/// 0. Its orders were placed under another IB Gateway client id: IBKR lets only that client
+///    see and cancel them, so send nothing.
+/// 1. A closing order already sent: while it works, send no second one. Once it has ended,
+///    count what it filled from IBKR's executions (the position list can lag a moment behind a
+///    fill, and a second close sent on that stale list would open the opposite position).
+/// 2. Market closed: send nothing; put a stop back if an earlier attempt removed it.
+/// 3. Cancel the rest of the entry, the target and the stop, and wait until IBKR confirms none
+///    of them is working; then read the position again (the stop may have filled meanwhile, or
+///    the rest of the entry). Close only what IBKR holds on the position's side, so a partly
+///    filled entry closes only what filled and a close never opens a short.
+/// 4. Send the exit. If IBKR refuses it, put a stop back at once.
+async fn close_at_ibkr(tw: &Tws, acct: &str, p: &AlgoPos, now: i64) -> Closing {
+    let me = tw.client_id();
+    let held_in = |ps: &[Position]| -> f64 { ps.iter().filter(|x| code(&x.symbol) == code(&p.symbol)).map(|x| x.quantity).sum() };
+    let is_working = |m: &HashMap<i32, crate::tws::MyOrder>, id: &str| id.parse::<i32>().ok().and_then(|i| m.get(&i)).is_some_and(|o| o.working);
+    // 0.
+    if p.client_id != 0 && p.client_id != me {
+        return Closing::failed(format!(
+            "its orders were placed by IB Gateway client id {}, but this connection is client id {me}. IBKR lets only that client see or cancel them, so tvscan sent nothing: set the client id back in Settings, or close the position in TWS",
+            p.client_id
+        ));
+    }
+    // 1.
+    let mut already = 0.0;
+    if !p.closing_id.is_empty() {
+        match tw.my_orders().await {
+            Ok(m) if is_working(&m, &p.closing_id) => return Closing::Pending { id: p.closing_id.clone(), qty: p.qty },
+            Ok(_) => {}
+            Err(_) => return Closing::Pending { id: p.closing_id.clone(), qty: p.qty },
+        }
+        let fills = match tw.fills(acct, &code(&p.symbol), p.opened).await {
+            Ok(f) => f,
+            Err(_) => return Closing::Pending { id: p.closing_id.clone(), qty: p.qty },
+        };
+        let cid = p.closing_id.parse::<i32>().unwrap_or(-1);
+        already = fills.iter().filter(|f| f.order_id == cid && f.client_id == me && f.bought != p.long).map(|f| f.shares).sum::<f64>().min(p.qty);
+        if already >= p.qty - 1e-9 {
+            return Closing::Done { qty: p.qty, fill: exit_fill(&fills, p.long, p.qty) };
+        }
+    }
+    let left = p.qty - already;
+    // A close attempt cancelled the stop before (its closing order then ended unfilled), or the
+    // position never had one at IBKR (opened outside regular hours).
+    let unprotected = !p.closing_id.is_empty() || p.soft;
+    // 2.
+    let mk = Market::of(&p.symbol);
+    let ph = algo::phase(mk, now);
+    // Futures keep trading on CME outside stock hours: never put their close off.
+    if ph == Phase::Closed && !futures::is_future(&p.symbol) {
+        let rearmed = if unprotected { rearm(tw, acct, p, left).await } else { None };
+        return Closing::Deferred { rearmed, left };
+    }
+    // 3. Orders of positions opened before order ids were kept: this client's working orders in
+    // the symbol (never another client's).
+    let legacy: Vec<String> = if p.stop_id.is_empty() && p.target_id.is_empty() && !p.soft {
+        match tw.my_orders().await {
+            Ok(m) => m.iter().filter(|(_, o)| o.working && code(&o.symbol) == code(&p.symbol)).map(|(id, _)| id.to_string()).filter(|id| *id != p.order_id).collect(),
+            Err(e) => return Closing::failed(format!("could not read this client's open orders ({e:#}); sent nothing, trying again next pass")),
+        }
+    } else {
+        vec![]
+    };
+    let stops: Vec<String> = if p.stop_id.is_empty() { legacy } else { vec![p.stop_id.clone()] };
+    let mut own: Vec<String> = [&p.order_id, &p.target_id].into_iter().filter(|s| !s.is_empty()).cloned().collect();
+    own.extend(stops.iter().cloned());
+    for id in &own {
+        let _ = tw.cancel(id).await;
+    }
+    let mut still: Option<Vec<String>> = None;
+    for _ in 0..6 {
+        if let Ok(m) = tw.my_orders().await {
+            let w: Vec<String> = own.iter().filter(|id| is_working(&m, id)).cloned().collect();
+            let done = w.is_empty();
+            still = Some(w);
+            if done {
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    match still {
+        Some(w) if w.is_empty() => {}
+        // Can't tell whether the stop is still live: putting another one in could sell twice.
+        None => return Closing::failed("could not read this client's open orders after cancelling them, so no closing order was sent; trying again next pass"),
+        Some(w) if w.iter().any(|id| stops.contains(id)) || stops.is_empty() && !w.is_empty() && unprotected => {
+            return Closing::failed("IBKR did not confirm its orders were cancelled, so no closing order was sent (the stop is still in place); trying again next pass");
+        }
+        _ => {
+            // The stop is gone but the entry or target could not be confirmed cancelled.
+            let rearmed = rearm(tw, acct, p, left).await;
+            return Closing::Failed {
+                msg: format!("IBKR did not confirm the entry or target was cancelled, so no closing order was sent; {}", rearm_note(&rearmed)),
+                rearmed,
+                refused: false,
+            };
+        }
+    }
+    let held = match tw.positions(acct).await {
+        Ok(ps) => held_in(&ps),
+        Err(e) => {
+            let rearmed = if stops.is_empty() && !unprotected { None } else { rearm(tw, acct, p, left).await };
+            return Closing::Failed { msg: format!("could not read positions after cancelling the orders ({e:#}); {}", rearm_note(&rearmed)), rearmed, refused: false };
+        }
+    };
+    let qty = close_qty(left, p.long, held);
+    if qty <= 0.0 {
+        return if already > 0.0 { Closing::Done { qty: already, fill: None } } else { Closing::NotHeld };
+    }
+    // 4.
+    let ext = ph.extended();
+    let px = if p.last > 0.0 { p.last } else { p.entry };
+    let t = Ticket {
+        symbol: p.order_symbol(),
+        side: if p.long { Side::Sell } else { Side::Buy },
+        quantity: qty,
+        order_type: if ext { OrderType::Limit } else { OrderType::Market },
+        limit_price: ext.then(|| round_px(&p.symbol, px * if p.long { 0.995 } else { 1.005 }, !p.long)),
+        stop_loss: None,
+        take_profit: None,
+        tif: "DAY".into(),
+        outside_rth: ext,
+    };
+    let protect = !stops.is_empty() || unprotected;
+    let sent = match tw.place_tracked(acct, &t).await {
+        Ok(s) => s,
+        Err(e) => {
+            let rearmed = if protect { rearm(tw, acct, p, qty).await } else { None };
+            return Closing::Failed { msg: format!("the closing order could not be sent ({e:#}); {}", rearm_note(&rearmed)), rearmed, refused: false };
+        }
+    };
+    let s = Sent {
+        parent: sent.parent.to_string(),
+        stop: String::new(),
+        target: String::new(),
+        unanswered: matches!(&sent.status, Err(e) if e.starts_with(crate::tws::NO_ANSWER)),
+        status: sent.status.clone(),
+    };
+    match sent_status(&s) {
+        SentStatus::Filled => {
+            let total = already + qty;
+            let fill = match tw.fills(acct, &code(&p.symbol), p.opened).await {
+                Ok(f) => exit_fill(&f, p.long, total),
+                Err(_) => None,
+            };
+            Closing::Done { qty: total, fill }
+        }
+        // Shares an earlier, partly filled closing order sold are not booked separately (rare).
+        SentStatus::Working => Closing::Pending { id: s.parent, qty },
+        SentStatus::Refused => {
+            let rearmed = if protect { rearm(tw, acct, p, qty).await } else { None };
+            let why = s.status.err().unwrap_or_default();
+            Closing::Failed { msg: format!("IBKR refused the closing order ({why}); {}", rearm_note(&rearmed)), rearmed, refused: true }
+        }
+    }
+}
+
+/// Put a protective stop back after the bracket's stop was cancelled but the position could not
+/// be closed. US stocks only (a GTC stop-limit that also works outside regular hours); elsewhere
+/// None, and the caller says loudly that the position has no stop.
+async fn rearm(tw: &Tws, acct: &str, p: &AlgoPos, qty: f64) -> Option<String> {
+    if qty <= 0.0 || p.stop <= 0.0 || futures::is_future(&p.symbol) || Market::of(&p.symbol) != Market::Us {
+        return None;
+    }
+    let past = (p.stop * 0.01).max(0.05);
+    let limit = if p.long { p.stop - past } else { p.stop + past };
+    let limit = (limit * 100.0).round() / 100.0;
+    tw.place_stop_limit(acct, &p.symbol, p.long, qty, p.stop, limit).await.ok().map(|id| id.to_string())
+}
+
+fn rearm_note(rearmed: &Option<String>) -> String {
+    match rearmed {
+        Some(id) => format!("a new protective stop is in place (order #{id}); trying again next pass"),
+        None => "THE POSITION HAS NO STOP AT IBKR: close it or set a stop yourself in the Trade tab".into(),
     }
 }
 
@@ -145,7 +435,7 @@ fn flat_by(p: &AlgoPos, now: i64, held: Option<&[String]>, sim: bool) -> FlatBy 
     let mk = Market::of(&p.symbol);
     let d = mk.at(now);
     let m = d.hour() * 60 + d.minute();
-    if !(m + 10 >= mk.close_min() || mk.at(p.opened).date_naive() != d.date_naive()) {
+    if !(m + 10 >= mk.close_on(d.date_naive()) || mk.at(p.opened).date_naive() != d.date_naive()) {
         return FlatBy::Keep;
     }
     if sim {
@@ -226,9 +516,45 @@ pub struct AlgoPos {
     /// after several, so one bad read never closes it).
     #[serde(default)]
     pub missing: u32,
+    /// IBKR ids of the bracket's stop and target legs (empty for other brokers and for
+    /// positions opened before 0.9.6), so tvscan cancels only its own orders.
+    #[serde(default)]
+    pub stop_id: String,
+    #[serde(default)]
+    pub target_id: String,
+    /// The closing order sent and not yet seen filled. While it works, no second closing order
+    /// is sent; the position is booked once the broker stops listing it.
+    #[serde(default)]
+    pub closing_id: String,
+    /// IB Gateway client id the orders were placed with (IBKR order ids are per client, and only
+    /// that client can see or cancel them). 0: unknown (older positions, other brokers).
+    #[serde(default)]
+    pub client_id: i32,
+    /// Why the position is being closed, while a close is still under way (sent, deferred to
+    /// the next session, or refused): every pass carries it on until the position is flat.
+    #[serde(default)]
+    pub close_due: String,
+    /// Times IBKR refused or never got the closing order; after MAX_CLOSE_FAILS tvscan stops
+    /// trying and asks you to close it.
+    #[serde(default)]
+    pub close_fails: u32,
+    /// The last close problem reported, so the same one isn't notified on every pass.
+    #[serde(default)]
+    pub last_fail: String,
+    /// When the last close attempt failed (unix seconds): one attempt per pass after a failure,
+    /// and `close_fails` counts only that day's refusals.
+    #[serde(default)]
+    pub fail_at: i64,
 }
 
+/// Refused closing orders before tvscan stops trying and asks you to close the position.
+const MAX_CLOSE_FAILS: u32 = 3;
+
 impl AlgoPos {
+    /// This position's own order ids at the broker: entry, stop, target, closing order.
+    fn own_ids(&self) -> Vec<&str> {
+        [&self.order_id, &self.stop_id, &self.target_id, &self.closing_id].into_iter().filter(|s| !s.is_empty()).map(|s| s.as_str()).collect()
+    }
     pub fn pnl(&self) -> f64 {
         (self.last - self.entry) * self.qty * futures::mult(&self.symbol) * if self.long { 1.0 } else { -1.0 }
     }
@@ -351,6 +677,9 @@ pub struct AlgoState {
     /// When it can next trade, when nothing is open.
     #[serde(default)]
     pub next: String,
+    /// Why trading stopped on `halted_day`.
+    #[serde(default)]
+    pub halt_reason: String,
 }
 
 impl AlgoState {
@@ -358,15 +687,60 @@ impl AlgoState {
         crate::config::Config::data_dir().map(|d| d.join("algo_state.json"))
     }
     pub fn load() -> Self {
-        Self::path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        match Self::path() {
+            Some(p) => Self::load_from(&p, &today()),
+            None => Self::default(),
+        }
     }
+    /// The state saved at `p`. A file that exists but can't be read is never taken for "no
+    /// positions": it is kept aside as `algo_state.json.bad-<time>`, and the algo starts stopped
+    /// for `day` with a note, so it doesn't trade blind next to positions it has forgotten.
+    fn load_from(p: &std::path::Path, day: &str) -> Self {
+        let bytes = match std::fs::read(p) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(e) => return Self::damaged(p, day, &format!("{e}")),
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(s) => s,
+            Err(e) => Self::damaged(p, day, &format!("{e}")),
+        }
+    }
+    /// The saved state exists but can't be read: copy it aside (once per version of the file,
+    /// named by its modification time, so loading it again from a viewer makes no new copies),
+    /// and start stopped for `day`. The trading engine then saves this stopped state, so the
+    /// stop survives a restart; the copy keeps what was there.
+    fn damaged(p: &std::path::Path, day: &str, err: &str) -> Self {
+        let stamp = std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+        let kept = p.with_extension(format!("json.bad-{stamp}"));
+        if !kept.exists() {
+            let _ = std::fs::copy(p, &kept);
+        }
+        let mut s = Self { halted_day: day.to_string(), ..Self::default() };
+        let msg = format!(
+            "Could not read the saved algo state ({err}); a copy is kept as {}. Not trading today: check Orders & positions for positions the algo opened, and close or protect them yourself.",
+            kept.display()
+        );
+        s.note(msg.clone());
+        s.halt_reason = msg.clone();
+        s.status = msg;
+        s
+    }
+    /// Write the state atomically (a temporary file, then a rename), so a crash mid-write
+    /// leaves the previous state, never a half-written file.
     pub fn save(&self) -> Result<()> {
         if let Some(p) = Self::path() {
-            if let Some(d) = p.parent() {
-                std::fs::create_dir_all(d)?;
-            }
-            std::fs::write(p, serde_json::to_string_pretty(self)?)?;
+            self.save_to(&p)?;
         }
+        Ok(())
+    }
+    fn save_to(&self, p: &std::path::Path) -> Result<()> {
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        let tmp = p.with_extension(format!("json.tmp-{}", std::process::id()));
+        std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
+        std::fs::rename(&tmp, p)?;
         Ok(())
     }
     pub fn note(&mut self, msg: impl Into<String>) {
@@ -486,7 +860,7 @@ fn entry_window(mk: Market, now: i64, tf: Tf, ph: Phase) -> bool {
     match ph {
         Phase::Regular => algo::in_session(mk, now, 5, if tf == Tf::Hourly { 45 } else { 0 }),
         Phase::Pre => tf == Tf::Daily,
-        Phase::Post => tf == Tf::Daily && (mk.close_min() + 15..1185).contains(&minute_of(mk, now)),
+        Phase::Post => tf == Tf::Daily && (mk.close_at(now) + 15..1185).contains(&minute_of(mk, now)),
         Phase::Closed => false,
     }
 }
@@ -614,7 +988,8 @@ impl Engine {
         let settled = |t: i64| {
             let (a, b) = (mk.at(t), mk.at(now));
             let m = |d: &chrono::DateTime<chrono_tz::Tz>| d.hour() * 60 + d.minute();
-            !(tf == Tf::Daily && a.date_naive() == b.date_naive() && m(&a) < mk.close_min() + 10 && m(&b) >= mk.close_min() + 10)
+            let close = mk.close_at(now);
+            !(tf == Tf::Daily && a.date_naive() == b.date_naive() && m(&a) < close + 10 && m(&b) >= close + 10)
         };
         let fresh = self.cache.get(&key).map(|(t, _)| now - t < max_age && settled(*t)).unwrap_or(false);
         if !fresh {
@@ -656,10 +1031,122 @@ impl Engine {
 
     /// Close one position (at the broker too) and record the trade.
     async fn close(&self, venue: &Venue, st: &mut AlgoState, k: usize, reason: &str, ev: &mut Vec<Event>) {
-        let p = st.positions[k].clone();
+        let mut p = st.positions[k].clone();
         let mut exit = p.last;
-        if !matches!(venue, Venue::Sim) {
-            // Cancel the position's stop / target orders, then close at market.
+        if let Venue::Tws(tw, acct) = venue {
+            let now = chrono::Utc::now().timestamp();
+            {
+                let q = &mut st.positions[k];
+                // A new day: refusals from an earlier day no longer count.
+                if q.close_fails > 0 && Market::Us.at(q.fail_at).date_naive() != Market::Us.at(now).date_naive() {
+                    q.close_fails = 0;
+                }
+                // Positions saved before client ids were kept: they belong to this connection
+                // from now on, so a later client-id change is caught before any order is resent.
+                if q.client_id == 0 {
+                    q.client_id = tw.client_id();
+                }
+                p.client_id = q.client_id;
+                p.close_fails = q.close_fails;
+            }
+            if p.close_fails >= MAX_CLOSE_FAILS {
+                // Gave up for today: you were told to close it yourself; the missing-position
+                // check books it.
+                return;
+            }
+            if p.fail_at > 0 && now - p.fail_at < 20 {
+                // Failed moments ago on this pass (several checks can ask for the same close):
+                // try again next pass, not straight away.
+                return;
+            }
+            match close_at_ibkr(tw, acct, &p, now).await {
+                Closing::Done { qty, fill } => {
+                    p.qty = qty;
+                    if let Some(f) = fill {
+                        exit = f;
+                    }
+                }
+                Closing::Pending { id, qty } => {
+                    let q = &mut st.positions[k];
+                    q.qty = qty;
+                    if q.close_due.is_empty() {
+                        q.close_due = reason.to_string();
+                    }
+                    if q.closing_id != id {
+                        q.closing_id = id.clone();
+                        st.note(format!("{}: closing order #{id} sent ({reason}); it is booked once IBKR confirms the fill.", p.symbol));
+                        let _ = st.save();
+                    }
+                    return;
+                }
+                Closing::NotHeld => {
+                    if !p.seen {
+                        // The entry never filled: its orders are cancelled, nothing to book.
+                        st.note(format!("{}: the entry never filled; its orders are cancelled, no position taken.", p.symbol));
+                        st.positions.remove(k);
+                        let _ = st.save();
+                    }
+                    // Held before and gone now: its stop or target filled. The missing-position
+                    // check books it at the fill price.
+                    return;
+                }
+                Closing::Deferred { rearmed, left } => {
+                    let naked = rearmed.is_none() && (!p.closing_id.is_empty() || p.soft);
+                    let msg = match &rearmed {
+                        Some(id) => format!("market closed, so it closes at the next session ({reason}); a protective stop is back in place (order #{id})."),
+                        None if naked => format!("market closed, so it closes at the next session ({reason}). {}", rearm_note(&None)),
+                        None => format!("market closed, so it closes at the next session ({reason}); its stop stays in place."),
+                    };
+                    let q = &mut st.positions[k];
+                    q.qty = left;
+                    q.closing_id.clear();
+                    if q.close_due.is_empty() {
+                        q.close_due = reason.to_string();
+                    }
+                    if let Some(id) = rearmed {
+                        q.stop_id = id;
+                        q.soft = false;
+                    }
+                    if q.last_fail != msg {
+                        q.last_fail = msg.clone();
+                        st.note(format!("{}: {msg}", p.symbol));
+                        if naked {
+                            ev.push(Event::Halt { msg: format!("{}: {msg}", p.symbol) });
+                        }
+                        let _ = st.save();
+                    }
+                    return;
+                }
+                Closing::Failed { msg, rearmed, refused } => {
+                    let q = &mut st.positions[k];
+                    if let Some(id) = rearmed {
+                        q.stop_id = id;
+                        q.soft = false;
+                    }
+                    q.closing_id.clear();
+                    if q.close_due.is_empty() {
+                        q.close_due = reason.to_string();
+                    }
+                    if refused {
+                        q.close_fails += 1;
+                    }
+                    q.fail_at = now;
+                    let gave_up = q.close_fails >= MAX_CLOSE_FAILS;
+                    let msg = if gave_up { format!("{msg}. tvscan has stopped trying after {MAX_CLOSE_FAILS} attempts: close it yourself in the Trade tab") } else { msg };
+                    // Told once per new problem: a failure that repeats every pass doesn't
+                    // send a notification every 30 seconds.
+                    if q.last_fail != msg {
+                        q.last_fail = msg.clone();
+                        st.note(format!("{}: {msg}", p.symbol));
+                        ev.push(Event::Halt { msg: format!("Could not close {}: {msg}", p.symbol) });
+                    }
+                    let _ = st.save();
+                    return;
+                }
+            }
+        } else if !matches!(venue, Venue::Sim) {
+            // Other brokers: their bracket legs have ids tvscan doesn't get back, so cancel the
+            // open orders in this symbol, then close at market.
             if let Ok(ords) = venue.orders().await {
                 for o in ords.iter().filter(|o| code(&o.symbol) == code(&p.symbol)) {
                     let _ = venue.cancel(&o.order_id).await;
@@ -730,18 +1217,24 @@ impl Engine {
         if n > 2000 {
             st.trades.drain(0..n - 2000);
         }
+        if !matches!(venue, Venue::Sim) {
+            // Written at once, so a crash right after a close can't bring the position back.
+            let _ = st.save();
+        }
         ev.push(Event::Exit { trade });
     }
 
     /// Close every position the algo holds.
     pub async fn flatten(&self, venue: &Venue, st: &mut AlgoState, reason: &str) -> Vec<Event> {
         let mut ev = vec![];
-        while !st.positions.is_empty() {
+        // Try every position: one that can't close right now (its closing order still working,
+        // or the broker refused) doesn't stop the others; it is tried again next pass.
+        let mut k = 0;
+        while k < st.positions.len() {
             let before = st.positions.len();
-            self.close(venue, st, 0, reason, &mut ev).await;
+            self.close(venue, st, k, reason, &mut ev).await;
             if st.positions.len() == before {
-                // Could not close at the broker: leave the rest for you to handle.
-                break;
+                k += 1;
             }
         }
         ev
@@ -1060,33 +1553,82 @@ impl Engine {
         }
         // Broker: positions closed by their stop or target orders.
         let mut held_at_broker: Vec<String> = vec![];
+        let mut others_orders: Option<HashSet<String>> = if matches!(venue, Venue::Sim) { Some(HashSet::new()) } else { None };
         if !matches!(venue, Venue::Sim) {
             match venue.positions().await {
                 Ok(bp) => {
                     held_at_broker = bp.iter().filter(|p| p.quantity != 0.0).map(|p| code(&p.symbol)).collect();
-                    let open_orders = venue.orders().await.unwrap_or_default();
+                    // Every client's open orders: symbols with orders that are not the algo's are
+                    // left alone (your own orders, the Day Trader's). None when the list couldn't
+                    // be read: then no new entries this pass.
+                    let ours: HashSet<String> = st.positions.iter().flat_map(|p| p.own_ids()).map(|s| s.to_string()).collect();
+                    others_orders = venue
+                        .orders()
+                        .await
+                        .ok()
+                        .map(|os| os.iter().filter(|o| !ours.contains(&o.order_id)).map(|o| code(&o.symbol)).collect());
                     let mut k = 0;
                     while k < st.positions.len() {
                         let p = st.positions[k].clone();
+                        let foreign = matches!(venue, Venue::Tws(tw, _) if p.client_id != 0 && p.client_id != tw.client_id());
                         if held_at_broker.contains(&code(&p.symbol)) {
                             st.positions[k].seen = true;
                             st.positions[k].missing = 0;
+                            // A close under way (sent, deferred to this session, or refused
+                            // earlier): carry it on. A working closing order is never resent.
+                            if !foreign && (!p.closing_id.is_empty() || !p.close_due.is_empty()) {
+                                let why = if p.close_due.is_empty() { "finishing the close".to_string() } else { p.close_due.clone() };
+                                let before = st.positions.len();
+                                self.close(venue, st, k, &why, &mut ev).await;
+                                if st.positions.len() < before {
+                                    continue;
+                                }
+                            }
+                        } else if foreign {
+                            // Orders placed under another IB Gateway client id: this connection
+                            // can't see them, so decide nothing about them.
+                            let msg = format!("orders placed by IB Gateway client id {}, this connection is client id {}: not managed until the client id matches again", p.client_id, if let Venue::Tws(tw, _) = venue { tw.client_id() } else { 0 });
+                            if st.positions[k].last_fail != msg {
+                                st.positions[k].last_fail = msg.clone();
+                                st.note(format!("{}: {msg}.", p.symbol));
+                            }
+                            k += 1;
+                            continue;
                         } else if !p.seen && now - p.opened > 120 {
-                            // Never filled: wait up to 30 minutes while the order is working, then cancel it.
-                            let mine: Vec<&ibkr::LiveOrder> = open_orders.iter().filter(|o| code(&o.symbol) == code(&p.symbol)).collect();
-                            if !mine.is_empty() && now - p.opened < 1800 {
+                            // Never filled. Decide only from the algo's own order ids, and only on a
+                            // complete order list: wait up to 30 minutes while the entry works, then
+                            // cancel it; drop it once it has been neither working nor held for
+                            // GONE_AFTER passes (a fill can show up late).
+                            let ids = p.own_ids();
+                            let working = match venue.working(&ids).await {
+                                Ok(w) => w,
+                                Err(_) => {
+                                    k += 1;
+                                    continue;
+                                }
+                            };
+                            if !working.is_empty() {
+                                if now - p.opened >= 1800 {
+                                    for id in &ids {
+                                        let _ = venue.cancel(id).await;
+                                    }
+                                    if st.positions[k].missing == 0 {
+                                        st.note(format!("{}: the {} entry order did not fill within 30 minutes; cancelling it.", p.symbol, if p.long { "buy" } else { "short" }));
+                                        st.positions[k].missing = 1;
+                                    }
+                                }
                                 k += 1;
                                 continue;
                             }
-                            for o in &mine {
-                                let _ = venue.cancel(&o.order_id).await;
+                            st.positions[k].missing += 1;
+                            if st.positions[k].missing < GONE_AFTER {
+                                k += 1;
+                                continue;
                             }
-                            st.note(format!(
-                                "{}: the {} entry order did not fill{}; cancelled, no position taken.",
-                                p.symbol,
-                                if p.long { "buy" } else { "short" },
-                                if mine.is_empty() { "" } else { " within 30 minutes" }
-                            ));
+                            for id in &ids {
+                                let _ = venue.cancel(id).await;
+                            }
+                            st.note(format!("{}: the {} entry order did not fill; no position taken.", p.symbol, if p.long { "buy" } else { "short" }));
                             st.positions.remove(k);
                             continue;
                         }
@@ -1108,6 +1650,8 @@ impl Engine {
                                 Err(_) => None,
                             };
                             let (px, why) = match (p.soft, fill) {
+                                // tvscan's own closing order filled.
+                                _ if !p.closing_id.is_empty() => (fill.unwrap_or(p.last), "closed by tvscan; booked at the IBKR fill price"),
                                 (true, Some(f)) => (f, "closed outside tvscan; booked at the IBKR fill price"),
                                 (true, None) => (p.last, "no longer held at the broker (closed outside tvscan)"),
                                 (false, f) => {
@@ -1122,6 +1666,12 @@ impl Engine {
                                 }
                             };
                             st.positions[k].last = px;
+                            // Its own orders still at the broker (a stop tvscan put back is a lone
+                            // GTC order that nothing else cancels) would open a new position
+                            // later: cancel them. They are this client's own, so this is safe.
+                            for id in p.own_ids() {
+                                let _ = venue.cancel(id).await;
+                            }
                             // Nothing to send: record only.
                             let mut tmp = vec![];
                             self.close(&Venue::Sim, st, k, why, &mut tmp).await;
@@ -1148,8 +1698,11 @@ impl Engine {
                     let tgt_hit = p.target.map(|t| if p.long { p.last >= t } else { p.last <= t }).unwrap_or(false);
                     if stop_hit || tgt_hit {
                         let why = if stop_hit { "stop hit (watched by tvscan)" } else { "target hit (watched by tvscan)" };
+                        let before = st.positions.len();
                         self.close(venue, st, k, why, &mut ev).await;
-                        continue;
+                        if st.positions.len() < before {
+                            continue;
+                        }
                     }
                 }
                 k += 1;
@@ -1174,7 +1727,10 @@ impl Engine {
             let limit = cfg.capital_for(mk) * cfg.daily_loss_pct / 100.0;
             (pnl < -limit).then_some((mk, pnl, limit))
         });
+        let mut just_halted = false;
         if let (true, Some((mk, pnl_today, limit))) = (st.halted_day != day, breach) {
+            just_halted = true;
+            st.halt_reason.clear();
             st.halted_day = day.clone();
             let c = mk.currency();
             let msg = format!(
@@ -1189,8 +1745,13 @@ impl Engine {
         }
         // Intraday positions: out 10 minutes before the close (only those the broker still lists).
         self.flat_by_close(venue, st, now, Some(&held_at_broker), &mut ev).await;
+        // Stopped by the loss limit: keep closing what is still open on every pass (a close that
+        // failed when the limit hit is tried again; a working closing order is never resent).
+        if st.halted_day == day && !just_halted && !st.positions.is_empty() {
+            ev.extend(self.flatten(venue, st, "daily loss limit").await);
+        }
         if st.halted_day == day {
-            st.status = "Stopped for today: daily loss limit reached.".into();
+            st.status = if st.halt_reason.is_empty() { "Stopped for today: daily loss limit reached.".into() } else { st.halt_reason.clone() };
             return ev;
         }
         // Signals.
@@ -1215,7 +1776,7 @@ impl Engine {
                 if ph.extended() && info.tf == Tf::Hourly {
                     continue;
                 }
-                if ph == Phase::Post && minute_of(mk, now) < mk.close_min() + 15 {
+                if ph == Phase::Post && minute_of(mk, now) < mk.close_at(now) + 15 {
                     continue;
                 }
                 let ek = format!("{sym}|{key}");
@@ -1335,6 +1896,21 @@ impl Engine {
                     st.note(format!("{sym}: skipped: you already hold it at the broker, and the algo never touches your own positions."));
                     continue;
                 }
+                match &others_orders {
+                    Some(o) if o.contains(&code(sym)) => {
+                        st.note(format!("{sym}: skipped: there are open orders in it at the broker that the algo didn't place (yours or the Day Trader's)."));
+                        continue;
+                    }
+                    Some(_) => {}
+                    None => {
+                        // Keep the signal: the open-order list may read fine next pass.
+                        st.acted.remove(&ak);
+                        if self.retry_noted.insert(format!("{wait_key}|orders")) {
+                            st.note(format!("{sym}: signal waiting: could not read the broker's open orders, so no new entry this pass."));
+                        }
+                        continue;
+                    }
+                }
                 if (long && stop >= price) || (!long && stop <= price) {
                     st.note(format!("{sym}: {} signal skipped: price {} is already past the stop.", info.name, crate::quant::fmt_px(price)));
                     continue;
@@ -1386,6 +1962,14 @@ impl Engine {
                     seen: false,
                     contract,
                     missing: 0,
+                    stop_id: String::new(),
+                    target_id: String::new(),
+                    closing_id: String::new(),
+                    client_id: if let Venue::Tws(tw, _) = venue { tw.client_id() } else { 0 },
+                    close_due: String::new(),
+                    close_fails: 0,
+                    last_fail: String::new(),
+                    fail_at: 0,
                 };
                 let ext = ph.extended();
                 // No attached stop (after hours, or a broker that can't attach one): tvscan watches it.
@@ -1408,17 +1992,31 @@ impl Engine {
                         tif: if pos.intraday || ext { "DAY".into() } else { "GTC".into() },
                         outside_rth: ext,
                     };
-                    match venue.place(&t).await {
-                        Ok(Outcome::Placed { order_id, status }) => {
-                            pos.order_id = order_id;
-                            st.note(format!("Sent to {}: {} ({status})", venue.name(), t.describe()));
-                        }
-                        Ok(Outcome::NeedsConfirm { messages, .. }) => {
-                            st.note(format!("{sym}: the broker asked for a confirmation, so the order was not sent: {}", messages.join(" ")));
-                            continue;
+                    match venue.submit(&t).await {
+                        Ok(s) => {
+                            match sent_status(&s) {
+                                SentStatus::Refused => {
+                                    // Rejected or ended: make sure none of its legs is left working.
+                                    for id in [&s.parent, &s.stop, &s.target].into_iter().filter(|x| !x.is_empty()) {
+                                        let _ = venue.cancel(id).await;
+                                    }
+                                    st.note(format!("{sym}: order rejected by {}: {}", venue.name(), s.status.clone().err().unwrap_or_default()));
+                                    continue;
+                                }
+                                SentStatus::Working if s.unanswered => st.note(format!(
+                                    "Sent to {}: {} (order #{}: no answer from IBKR yet; tracked, and cancelled if it doesn't fill)",
+                                    venue.name(),
+                                    t.describe(),
+                                    s.parent
+                                )),
+                                _ => st.note(format!("Sent to {}: {} ({})", venue.name(), t.describe(), s.status.clone().unwrap_or_default())),
+                            }
+                            pos.order_id = s.parent;
+                            pos.stop_id = s.stop;
+                            pos.target_id = s.target;
                         }
                         Err(e) => {
-                            st.note(format!("{sym}: order rejected by {}: {e:#}", venue.name()));
+                            st.note(format!("{sym}: order not sent to {}: {e:#}", venue.name()));
                             continue;
                         }
                     }
@@ -1439,6 +2037,11 @@ impl Engine {
                     st.traded_day.insert(ak, day.clone());
                 }
                 st.positions.push(pos.clone());
+                if !matches!(venue, Venue::Sim) {
+                    // Written at once: a crash before the end of the pass must not forget an order
+                    // that is already at the broker.
+                    let _ = st.save();
+                }
                 ev.push(Event::Entry { pos, why });
             }
         }
@@ -1844,5 +2447,125 @@ mod flat_by_tests {
     fn simulated_positions_close_without_a_broker() {
         let p = pos(true, ny(15, 10, 0));
         assert_eq!(flat_by(&p, ny(15, 15, 55), None, true), FlatBy::Close);
+    }
+}
+
+#[cfg(test)]
+mod early_close_tests {
+    use super::{entry_window, flat_by, AlgoPos, FlatBy};
+    use crate::algo::{self, Phase, Tf};
+    use crate::market::Market;
+    use chrono::TimeZone;
+
+    fn ny(d: u32, h: u32, mi: u32) -> i64 {
+        chrono_tz::America::New_York.with_ymd_and_hms(2026, 12, d, h, mi, 0).unwrap().timestamp()
+    }
+
+    #[test]
+    fn christmas_eve_intraday_positions_close_ten_minutes_before_one_pm() {
+        // Thu 24 Dec 2026 closes at 13:00 ET.
+        let p = AlgoPos { symbol: "AVGO".into(), intraday: true, opened: ny(24, 10, 0), seen: true, qty: 4.0, long: true, ..Default::default() };
+        let held = vec!["AVGO".to_string()];
+        assert_eq!(flat_by(&p, ny(24, 12, 49), Some(&held), false), FlatBy::Keep);
+        assert_eq!(flat_by(&p, ny(24, 12, 50), Some(&held), false), FlatBy::Close);
+        assert_eq!(flat_by(&p, ny(24, 13, 30), Some(&held), false), FlatBy::Close);
+        // An ordinary day still closes from 15:50.
+        let q = AlgoPos { opened: ny(23, 10, 0), ..p };
+        assert_eq!(flat_by(&q, ny(23, 12, 50), Some(&held), false), FlatBy::Keep);
+    }
+
+    #[test]
+    fn no_hourly_entries_after_an_early_close_and_none_on_christmas() {
+        assert!(algo::in_session(Market::Us, ny(24, 11, 0), 5, 45));
+        assert!(!algo::in_session(Market::Us, ny(24, 12, 30), 5, 45), "13:00 close minus 45 min");
+        assert!(!algo::in_session(Market::Us, ny(24, 14, 0), 5, 0));
+        assert!(!algo::in_session(Market::Us, ny(25, 11, 0), 5, 0), "Christmas Day is a holiday");
+        assert!(algo::in_session(Market::Us, ny(23, 15, 0), 5, 45));
+    }
+
+    #[test]
+    fn after_hours_window_follows_the_early_close() {
+        assert_eq!(algo::phase(Market::Us, ny(24, 13, 20)), Phase::Post);
+        assert!(entry_window(Market::Us, ny(24, 13, 20), Tf::Daily, Phase::Post));
+        assert!(!entry_window(Market::Us, ny(24, 13, 10), Tf::Daily, Phase::Post));
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::{close_qty, sent_status, AlgoPos, AlgoState, Sent, SentStatus};
+
+    #[test]
+    fn a_close_never_sells_more_than_filled_or_flips_the_position() {
+        // Entry for 100 filled 40: close 40, not 100 (that would open a 60-share short).
+        assert_eq!(close_qty(100.0, true, 40.0), 40.0);
+        assert_eq!(close_qty(100.0, true, 100.0), 100.0);
+        // The broker holds more (another engine in the same stock): close only ours.
+        assert_eq!(close_qty(100.0, true, 250.0), 100.0);
+        // Nothing held, or held the other way: send nothing.
+        assert_eq!(close_qty(100.0, true, 0.0), 0.0);
+        assert_eq!(close_qty(100.0, true, -30.0), 0.0);
+        // Shorts: the broker reports a negative quantity.
+        assert_eq!(close_qty(50.0, false, -20.0), 20.0);
+        assert_eq!(close_qty(50.0, false, 10.0), 0.0);
+    }
+
+    #[test]
+    fn an_unanswered_order_is_tracked_not_treated_as_rejected() {
+        let s = |status: Result<String, String>, unanswered: bool| Sent { parent: "7".into(), status, unanswered, ..Default::default() };
+        assert_eq!(sent_status(&s(Err(format!("{}: timeout", crate::tws::NO_ANSWER)), true)), SentStatus::Working);
+        assert_eq!(sent_status(&s(Err("IBKR rejected the order: no".into()), false)), SentStatus::Refused);
+        assert_eq!(sent_status(&s(Err("IBKR ended the order without filling it: Cancelled".into()), false)), SentStatus::Refused);
+        assert_eq!(sent_status(&s(Ok("filled 40 @ 12.30".into()), false)), SentStatus::Filled);
+        assert_eq!(sent_status(&s(Ok("Submitted".into()), false)), SentStatus::Working);
+    }
+
+    #[test]
+    fn a_position_knows_only_its_own_order_ids() {
+        let p = AlgoPos { order_id: "10".into(), stop_id: "11".into(), target_id: "12".into(), ..Default::default() };
+        assert_eq!(p.own_ids(), vec!["10", "11", "12"]);
+        let closing = AlgoPos { closing_id: "20".into(), ..p };
+        assert_eq!(closing.own_ids(), vec!["10", "11", "12", "20"]);
+        assert!(AlgoPos::default().own_ids().is_empty());
+    }
+
+    #[test]
+    fn old_state_files_load_with_the_new_fields_empty() {
+        let old = r#"{"positions":[{"symbol":"AVGO","strategy":"orb_1h","long":true,"qty":4,"entry":100,"stop":98,"target":null,"opened":1,"intraday":true,"last":100,"order_id":"10","venue":"IBKR"}],"trades":[],"acted":{},"traded_day":{},"halted_day":"","log":[],"last_tick":"","status":""}"#;
+        let s: AlgoState = serde_json::from_str(old).unwrap();
+        assert_eq!(s.positions[0].order_id, "10");
+        assert!(s.positions[0].stop_id.is_empty() && s.positions[0].closing_id.is_empty());
+    }
+
+    #[test]
+    fn state_is_written_atomically_and_a_damaged_file_stops_trading() {
+        let dir = std::env::temp_dir().join(format!("tvscan-algo-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("algo_state.json");
+        let st = AlgoState { positions: vec![AlgoPos { symbol: "AVGO".into(), qty: 3.0, ..Default::default() }], ..Default::default() };
+        st.save_to(&p).unwrap();
+        let names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, vec!["algo_state.json".to_string()], "no temporary file left behind");
+        assert_eq!(AlgoState::load_from(&p, "2026-12-21").positions.len(), 1);
+        // Half-written file: kept aside, not read as "no positions", and no trading today.
+        std::fs::write(&p, "{\"positions\":[{\"symbol\":\"AV").unwrap();
+        let s = AlgoState::load_from(&p, "2026-12-21");
+        assert!(s.positions.is_empty());
+        assert_eq!(s.halted_day, "2026-12-21");
+        assert!(s.status.contains("Could not read the saved algo state"));
+        assert_eq!(s.halt_reason, s.status);
+        let copies = || std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("algo_state.json.bad-")).count();
+        assert_eq!(copies(), 1, "the damaged file is copied aside");
+        // A viewer loading it again makes no second copy, and still sees it as damaged.
+        let again = AlgoState::load_from(&p, "2026-12-21");
+        assert_eq!(again.halted_day, "2026-12-21");
+        assert_eq!(copies(), 1);
+        // Bytes that aren't text are damaged too, not "no positions".
+        std::fs::write(&p, [0xff, 0xfe, 0x00]).unwrap();
+        assert_eq!(AlgoState::load_from(&p, "2026-12-21").halted_day, "2026-12-21");
+        // No file at all: a fresh start.
+        assert!(AlgoState::load_from(&dir.join("none.json"), "2026-12-21").halted_day.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
