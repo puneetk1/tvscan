@@ -274,6 +274,25 @@ enum Cmd {
     },
     /// What the permanent history holds, and today's AI spend
     History,
+    /// Overnight research proposals: `list`, `approve <id>`, `reject <id>`, `enable <strategy>`
+    /// (re-enable one the kill rule blocked), `blocked`. Approving only marks the proposal and
+    /// prints the config change for you to make; nothing changes your settings.
+    Proposals {
+        /// list | approve | reject | enable | blocked
+        #[arg(default_value = "list")]
+        action: String,
+        /// The proposal id (approve, reject) or strategy (enable, e.g. daytrader:orb)
+        arg: Option<String>,
+    },
+    /// KILL SWITCH: close everything the Algo and the Day Trader opened and stop both until
+    /// `tvscan rearm`. Saved to disk, so it holds across restarts.
+    Kill {
+        /// Why (kept with the switch and shown in the app)
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+    /// Lift the kill switch. The engines stay stopped until you start them again.
+    Rearm,
 }
 
 #[derive(Subcommand)]
@@ -370,8 +389,10 @@ impl Overrides {
 
 #[tokio::main]
 async fn main() {
+    // The kill switch works without a licence: stopping must never be blocked.
+    let safety = std::env::args().nth(1).is_some_and(|a| a == "kill" || a == "rearm");
     let lic = tvscan::license::status();
-    if !lic.usable() {
+    if !safety && !lic.usable() {
         let why = match &lic {
             tvscan::license::Status::Locked { reason, .. } => reason.clone(),
             _ => String::new(),
@@ -387,10 +408,44 @@ async fn main() {
     }
 }
 
+/// `tvscan kill`: the global kill switch (see `risk.rs`).
+fn kill_cmd(reason: &str) -> Result<()> {
+    let k = tvscan::risk::kill("the command line", reason)?;
+    // Disarm the algo in the saved settings too, so lifting the switch never restarts it by itself.
+    if let Some(p) = Config::user_path().filter(|p| p.exists()) {
+        if let Ok((mut c, _)) = Config::load(Some(&p)) {
+            if c.algo.armed {
+                c.algo.armed = false;
+                let _ = c.save_user();
+            }
+        }
+    }
+    println!("{} {}", "KILL SWITCH ON".red().bold(), k.describe());
+    println!("The Algo closes everything it opened on its next pass (within 30 seconds while tvscan runs) and the Day Trader was told to flatten (it refuses new entries while the switch is on).");
+    println!("No new trades from either until you run `tvscan rearm`. Check Orders & positions at IBKR.");
+    Ok(())
+}
+
+/// `tvscan rearm`: lift the kill switch.
+fn rearm_cmd() -> Result<()> {
+    if tvscan::risk::rearm("the command line")? {
+        println!("{} The engines stay stopped: start them again in the app when you are ready.", "Kill switch off.".green().bold());
+    } else {
+        println!("The kill switch was not on.");
+    }
+    Ok(())
+}
+
 async fn run() -> Result<()> {
     let cli = Cli::parse();
     if let Cmd::Init { global, force } = &cli.cmd {
         return init(*global, *force);
+    }
+    // Before the config is read: a broken config must not stop the kill switch.
+    match &cli.cmd {
+        Cmd::Kill { reason } => return kill_cmd(reason),
+        Cmd::Rearm => return rearm_cmd(),
+        _ => {}
     }
     let (cfg, source) = Config::load(cli.config.as_deref())?;
 
@@ -524,6 +579,8 @@ async fn run() -> Result<()> {
         Cmd::Backup { out, with_keys } => backup_cmd(out, with_keys)?,
         Cmd::Restore { file, check, force } => restore_cmd(&file, check, force)?,
         Cmd::History => history_cmd(&cfg)?,
+        Cmd::Proposals { action, arg } => tvscan::agents::validation::cli(&action, arg.as_deref())?,
+        Cmd::Kill { .. } | Cmd::Rearm => unreachable!(),
     }
     Ok(())
 }

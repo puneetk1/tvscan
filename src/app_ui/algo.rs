@@ -17,6 +17,50 @@ impl App {
         let _ = live.save_user();
     }
 
+    /// The global kill switch (risk.rs): one press (and a confirm) closes everything the Algo and
+    /// the Day Trader opened and stops both until re-armed; also `tvscan kill` / `tvscan rearm`.
+    pub(super) fn ui_kill_switch(&mut self, ui: &mut egui::Ui, kill: Option<&tvscan::risk::KillState>) {
+        let confirm_id = egui::Id::new("kill_switch_confirm");
+        ui.add_space(4.0);
+        match kill {
+            Some(k) => {
+                ui.label(RichText::new(format!("KILL SWITCH ON ({}). Both engines close what they opened and send no new trades.", k.describe())).color(RED).strong());
+                if ui.button("Re-arm (lift the kill switch)").on_hover_text("New trades are allowed again once you start each engine yourself.").clicked() {
+                    if let Err(e) = tvscan::risk::rearm("you, in the app") {
+                        lock(&self.s).errors.push(format!("Could not re-arm: {e:#}"));
+                    }
+                    self.algo_kick.notify_one();
+                }
+            }
+            None => {
+                let asked = ui.data(|d| d.get_temp::<bool>(confirm_id)).unwrap_or(false);
+                ui.horizontal_wrapped(|ui| {
+                    if !asked {
+                        if ui.button(RichText::new("KILL SWITCH: close everything and stop both engines").color(RED).strong()).on_hover_text("Closes every position the Algo and the Day Trader opened and stops both until you re-arm. Survives a restart.").clicked() {
+                            ui.data_mut(|d| d.insert_temp(confirm_id, true));
+                        }
+                    } else {
+                        ui.label(RichText::new("Close everything both engines opened and stop them?").color(RED).strong());
+                        if ui.button(RichText::new("Yes, kill").color(RED).strong()).clicked() {
+                            ui.data_mut(|d| d.insert_temp(confirm_id, false));
+                            match tvscan::risk::kill("you, in the app", "") {
+                                Ok(_) => {
+                                    self.save_algo(|x| x.armed = false);
+                                    lock(&self.s).algo_cmd = Some(AlgoCmd::CloseAll);
+                                    self.algo_kick.notify_one();
+                                }
+                                Err(e) => lock(&self.s).errors.push(format!("KILL SWITCH FAILED: {e:#}. Close positions at IBKR yourself.")),
+                            }
+                        }
+                        if ui.button("Cancel").clicked() {
+                            ui.data_mut(|d| d.insert_temp(confirm_id, false));
+                        }
+                    }
+                });
+            }
+        }
+    }
+
     /// The "ASX trading" tick box, shown on the Algo Trading and Day Trader tabs (one setting).
     pub(super) fn ui_asx_toggle(&mut self, ui: &mut egui::Ui) {
         let c = self.cfg();
@@ -435,7 +479,10 @@ impl App {
             // ── Start / stop ──
             card(ui, |ui| {
                 section(ui, "5 · Run it", "Start or stop the auto-trader. It trades only while this is on.");
-                let problem = if a.strategies.is_empty() {
+                let kill = tvscan::risk::killed();
+                let problem = if kill.is_some() {
+                    Some("The kill switch is on: re-arm it below first.")
+                } else if a.strategies.is_empty() {
                     Some("Pick at least one strategy (section 3).")
                 } else if syms.is_empty() {
                     Some("No stocks to trade (section 2).")
@@ -469,6 +516,7 @@ impl App {
                         self.algo_kick.notify_one();
                     }
                 });
+                self.ui_kill_switch(ui, kill.as_ref());
                 let names: Vec<&str> = a.strategies.iter().filter_map(|k| algo::info(k).map(|s| s.name)).collect();
                 if !names.is_empty() {
                     ui.label(RichText::new(format!("Strategies: {}", names.join(", "))).weak());

@@ -12,6 +12,7 @@ use crate::market::{qsym, Market};
 use anyhow::Result;
 use chrono::{Datelike, NaiveDate, Timelike};
 use futures::stream::{self, StreamExt};
+use crate::fills::FillModel;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
@@ -691,8 +692,43 @@ impl BtResult {
     }
 }
 
+/// Strategies whose target is a multiple of the risk: (key, multiple). Their target is set
+/// from the actual entry price (the fill), not from the signal bar's close.
+const R_TARGETS: &[(&str, f64)] = &[("orb_1h", 2.0), ("gap_go", 2.0)];
+
+/// The target of an R-multiple strategy re-measured from the entry actually got; other
+/// strategies' targets (price levels such as a Bollinger mid band) are kept.
+pub fn target_from_fill(key: &str, long: bool, fill: f64, stop: f64, target: Option<f64>) -> Option<f64> {
+    match R_TARGETS.iter().find(|(k, _)| *k == key) {
+        Some((_, m)) if target.is_some() => {
+            let r = (fill - stop).abs();
+            Some(if long { fill + m * r } else { fill - m * r })
+        }
+        _ => target,
+    }
+}
+
+/// What kind of entry a strategy makes, for the time-of-day and regime rules.
+pub fn kind(key: &str) -> crate::clock::StrategyKind {
+    match info(key).map(|i| i.style) {
+        Some("Mean reversion") => crate::clock::StrategyKind::MeanReversion,
+        _ => crate::clock::StrategyKind::Momentum,
+    }
+}
+
+/// A 5-minute ATR estimate from a bar series' ATR (random-walk scaling: an hour holds 12
+/// five-minute bars, a US day 78), for stop slippage.
+fn atr5_of(tf: Tf, atr: f64) -> f64 {
+    match tf {
+        Tf::Hourly => atr / 12f64.sqrt(),
+        Tf::Daily => atr / 78f64.sqrt(),
+    }
+}
+
 /// One symbol's run: trades and bar-by-bar equity multiplier (1.0 = start), from bar `from`.
-fn sim_symbol(key: &str, s: &Series, from: usize, cost: f64, sym: &str) -> (Vec<BtTrade>, Vec<(i64, f64)>, usize) {
+/// `cost` is the market's cost per side (a fraction of the price); `fm` adds stop slippage
+/// and the per-share commission.
+fn sim_symbol(key: &str, s: &Series, from: usize, cost: f64, sym: &str, fm: &FillModel) -> (Vec<BtTrade>, Vec<(i64, f64)>, usize) {
     let mut trades = vec![];
     let mut curve = vec![];
     let mut eq = 1.0f64;
@@ -704,9 +740,10 @@ fn sim_symbol(key: &str, s: &Series, from: usize, cost: f64, sym: &str) -> (Vec<
     let intraday = s.tf == Tf::Hourly;
     let n = s.len();
     let start = from.max(s.warmup()).min(n);
+    let mk = s.mk;
     let close = |trades: &mut Vec<BtTrade>, eq: &mut f64, pos: i8, entry: f64, entry_t: i64, px: f64, t: i64, why: &str| {
         let gross = if pos > 0 { px / entry - 1.0 } else { 1.0 - px / entry };
-        let r = gross - 2.0 * cost;
+        let r = gross - 2.0 * cost - fm.commission_frac(mk, entry) - fm.commission_per_share(mk, px) / entry;
         *eq *= 1.0 + r;
         trades.push(BtTrade { symbol: sym.into(), long: pos > 0, entry_t, exit_t: t, entry, exit: px, ret_pct: r * 100.0, reason: why.into() });
     };
@@ -720,7 +757,7 @@ fn sim_symbol(key: &str, s: &Series, from: usize, cost: f64, sym: &str) -> (Vec<
                     pos = 1;
                     entry = b.o;
                     stop = st;
-                    target = tg;
+                    target = target_from_fill(key, true, b.o, st, tg);
                     entry_t = b.t;
                     bars_in = 0;
                 }
@@ -728,24 +765,26 @@ fn sim_symbol(key: &str, s: &Series, from: usize, cost: f64, sym: &str) -> (Vec<
                     pos = -1;
                     entry = b.o;
                     stop = st;
-                    target = tg;
+                    target = target_from_fill(key, false, b.o, st, tg);
                     entry_t = b.t;
                     bars_in = 0;
                 }
                 _ => {}
             }
         }
-        // Stop and target inside the bar (stop first when both are touched).
+        // Stop and target inside the bar, the entry bar included (stop first when both are
+        // touched). Stops fill with slippage.
         if pos != 0 {
             in_pos_bars += 1;
+            let slip = fm.stop_slip(mk.tick(stop), atr5_of(s.tf, s.atr[i]));
             let hit = if pos > 0 {
                 if b.l <= stop {
-                    Some((b.o.min(stop), "stop"))
+                    Some((fm.stop_fill(true, stop, b.o, slip), "stop"))
                 } else {
                     target.filter(|tg| b.h >= *tg).map(|tg| (b.o.max(tg), "target"))
                 }
             } else if b.h >= stop {
-                Some((b.o.max(stop), "stop"))
+                Some((fm.stop_fill(false, stop, b.o, slip), "stop"))
             } else {
                 target.filter(|tg| b.l <= *tg).map(|tg| (b.o.min(tg), "target"))
             };
@@ -836,7 +875,7 @@ pub fn backtest(key: &str, data: &BarSet, symbols: &[String], years: u32, capita
             res.errors.push(format!("{sym}: not enough history"));
             continue;
         }
-        let (trades, curve, inb) = sim_symbol(key, &s, from, Market::of(sym).cost(), sym);
+        let (trades, curve, inb) = sim_symbol(key, &s, from, Market::of(sym).cost(), sym, &FillModel::default());
         bars_total += curve.len();
         bars_in += inb;
         let first = s.bars[from.max(s.warmup()).min(s.len() - 1)].c;
@@ -990,7 +1029,7 @@ pub fn live(key: &str, s: &Series) -> Option<LiveSig> {
         return None;
     }
     let from = n.saturating_sub(if s.tf == Tf::Hourly { 7 * 40 } else { 250 });
-    let (trades, curve, _) = sim_symbol(key, s, from, 0.0, "");
+    let (trades, curve, _) = sim_symbol(key, s, from, 0.0, "", &FillModel::frictionless());
     let _ = curve;
     // Position state at the end of the replay: the last trade ended on the last bar only when
     // the replay closed it for "end of test".
@@ -1324,6 +1363,21 @@ mod tests {
             .enumerate()
             .map(|(k, c)| Bar { t: start + k as i64 * step, o: *c, h: c * 1.01, l: c * 0.99, c: *c, v: 1e6 })
             .collect()
+    }
+
+    #[test]
+    fn r_targets_follow_the_fill_and_kinds() {
+        // ORB signal at the close 101 with stop 100 (2R = 103); filled at 101.5 → 2R = 104.5.
+        assert_eq!(target_from_fill("orb_1h", true, 101.5, 100.0, Some(103.0)), Some(104.5));
+        assert_eq!(target_from_fill("gap_go", false, 98.0, 100.0, Some(95.0)), Some(94.0));
+        // Level targets (Bollinger mid) are kept.
+        assert_eq!(target_from_fill("bollinger", true, 101.5, 95.0, Some(105.0)), Some(105.0));
+        assert_eq!(target_from_fill("orb_1h", true, 101.5, 100.0, None), None);
+        use crate::clock::StrategyKind as K;
+        assert_eq!(kind("rsi2"), K::MeanReversion);
+        assert_eq!(kind("bollinger"), K::MeanReversion);
+        assert_eq!(kind("orb_1h"), K::Momentum);
+        assert_eq!(kind("tom"), K::Momentum);
     }
 
     #[test]

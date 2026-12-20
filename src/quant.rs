@@ -33,6 +33,7 @@ use chrono::{Datelike, NaiveDate, Timelike, Weekday};
 use crate::market::Market;
 use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
+use crate::fills::FillModel;
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
@@ -148,6 +149,8 @@ pub struct Ctx {
     sigma: Vec<f64>,
     /// Average volume at each slot.
     vol: Vec<f64>,
+    /// Average 5-minute true range over the same sessions (for stop slippage).
+    pub atr5: f64,
 }
 
 /// Context for `days[i]` built from the sessions before it.
@@ -165,9 +168,13 @@ pub fn ctx_for(days: &[Day], i: usize) -> Option<Ctx> {
     let atr = tr.iter().sum::<f64>() / tr.len() as f64;
     let mut sig = vec![(0.0, 0usize); SLOTS];
     let mut vol = vec![(0.0, 0usize); SLOTS];
+    let (mut tr5, mut n5) = (0.0, 0usize);
     for d in prior {
         let o = d.open();
         for (j, b) in d.bars.iter().enumerate() {
+            let pc = if j > 0 { d.bars[j - 1].c } else { b.o };
+            tr5 += (b.h - b.l).max((b.h - pc).abs()).max((b.l - pc).abs());
+            n5 += 1;
             let s = d.slot[j].min(SLOTS - 1);
             sig[s].0 += (b.c / o - 1.0).abs();
             sig[s].1 += 1;
@@ -176,7 +183,7 @@ pub fn ctx_for(days: &[Day], i: usize) -> Option<Ctx> {
         }
     }
     let avg = |v: &[(f64, usize)]| v.iter().map(|(s, n)| if *n > 0 { s / *n as f64 } else { 0.0 }).collect::<Vec<_>>();
-    Some(Ctx { prev_close: days[i - 1].close(), atr, sigma: avg(&sig), vol: avg(&vol) })
+    Some(Ctx { prev_close: days[i - 1].close(), atr, sigma: avg(&sig), vol: avg(&vol), atr5: if n5 > 0 { tr5 / n5 as f64 } else { 0.0 } })
 }
 
 // ───────────────────────────── strategies ─────────────────────────────
@@ -364,9 +371,14 @@ pub struct Trade {
 
 
 /// Walk the trade forward from bar `i0`. `close_entry`: entered at the close of `i0` (stops
-/// count from the next bar); otherwise entered inside bar `i0` (stopped there only if it
-/// closes through the stop). `trail(i)` may move the stop at the close of bar `i`;
-/// `exit_on(i)` exits at the close of bar `i`.
+/// count from the next bar); otherwise entered inside bar `i0`, where a stop inside the bar's
+/// range counts as hit (worst case: the move to the stop may have come after the entry), and a
+/// bar that reaches both the stop and the target is a stop. `trail(i)` may move the stop at the
+/// close of bar `i`; `exit_on(i)` exits at the close of bar `i`.
+///
+/// Fills follow [`FillModel`]: stops fill `max(1 tick, 0.05 × 5-minute ATR)` worse than the
+/// stop (or the gap open), targets at the target, and each side pays the market's cost per
+/// side plus IBKR's per-share commission.
 #[allow(clippy::too_many_arguments)]
 fn walk(
     d: &Day,
@@ -381,8 +393,10 @@ fn walk(
     exit_on: &dyn Fn(usize) -> bool,
     hold_to_close: bool,
 ) -> (Trade, usize) {
+    let fm = FillModel::default();
     let sgn = if long { 1.0 } else { -1.0 };
     let risk = (entry - stop).abs().max(0.05 * ctx.atr).max(entry * 0.001);
+    let slip = fm.stop_slip(d.mk.tick(stop), ctx.atr5);
     let mut st = stop;
     let last = if hold_to_close { d.bars.len() - 1 } else { d.index_of_slot(d.flat()).unwrap_or(d.bars.len() - 1).min(d.bars.len() - 1) };
     let mut out = (d.bars[last.min(d.bars.len() - 1)].c, last, "time exit (flat by the close)");
@@ -394,11 +408,15 @@ fn walk(
         if first && close_entry {
             // nothing more happens in the entry bar
         } else if first {
-            if (long && b.c <= st) || (!long && b.c >= st) {
-                out = (st, i, "stopped out");
+            if (long && b.l <= st) || (!long && b.h >= st) {
+                out = (fm.stop_fill(long, st, entry, slip), i, "stopped out");
                 open = false;
                 break;
             }
+            // The entry came in somewhere inside this bar: its high (low) may have printed
+            // before the entry, so the target counts only when the bar closes through it. From
+            // the next bar on, the bar's high (low) counts. (The stop keeps the conservative
+            // rule above: any touch in the entry bar.)
             if let Some(t) = target {
                 if (long && b.c >= t) || (!long && b.c <= t) {
                     out = (t, i, "target hit");
@@ -408,12 +426,12 @@ fn walk(
             }
         } else {
             if (long && b.o <= st) || (!long && b.o >= st) {
-                out = (b.o, i, "stopped out (gap)");
+                out = (fm.stop_fill(long, st, b.o, slip), i, "stopped out (gap)");
                 open = false;
                 break;
             }
             if (long && b.l <= st) || (!long && b.h >= st) {
-                out = (st, i, "stopped out");
+                out = (fm.stop_fill(long, st, b.o, slip), i, "stopped out");
                 open = false;
                 break;
             }
@@ -442,8 +460,8 @@ fn walk(
     if i >= d.bars.len() {
         open = !d.complete;
     }
-    let cost_r = 2.0 * d.mk.cost() * entry / risk;
-    let r = sgn * (out.0 - entry) / risk - cost_r;
+    let cost = d.mk.cost() * (entry + out.0) + fm.commission_per_share(d.mk, entry) + fm.commission_per_share(d.mk, out.0);
+    let r = sgn * (out.0 - entry) / risk - cost / risk;
     let t = Trade {
         date: d.date.to_string(),
         long,
@@ -550,17 +568,13 @@ pub fn simulate(s: Strat, v: &Variant, d: &Day, ctx: &Ctx) -> Vec<Trade> {
                         vw[j]
                     }
                 };
-                let stop0 = lvl(i);
                 let exit_on = |j: usize| check(j) && ((long && d.bars[j].c < lvl(j)) || (!long && d.bars[j].c > lvl(j)));
                 // The paper exits on the half-hour check only; a hard stop at 1 ATR guards gaps.
+                // That hard stop is the most the trade can lose, so R is measured against it
+                // (not against the boundary/VWAP distance, which the price can blow through
+                // between checks).
                 let hard = if long { c - ctx.atr } else { c + ctx.atr };
-                let (mut t, _) = walk(d, ctx, i, long, c, hard, None, true, &no_trail, &exit_on, false);
-                // R measured against the boundary/VWAP stop the strategy actually uses.
-                let risk = (c - stop0).abs().max(0.1 * ctx.atr);
-                let sgn = if long { 1.0 } else { -1.0 };
-                t.stop = px(stop0);
-                t.r = ((sgn * (t.exit - c) / risk - 2.0 * d.mk.cost() * c / risk) * 100.0).round() / 100.0;
-                return vec![t];
+                return vec![walk(d, ctx, i, long, c, hard, None, true, &no_trail, &exit_on, false).0];
             }
             vec![]
         }
@@ -1034,6 +1048,19 @@ pub struct Finding {
     pub today: Plan,
     pub last_trades: Vec<Trade>,
     pub equity: Vec<f64>,
+    /// Out-of-sample trades of the walk-forward procedure.
+    #[serde(default)]
+    pub n_oos: usize,
+    #[serde(default)]
+    pub oos: Stats,
+    /// t-statistic of the out-of-sample mean R.
+    #[serde(default)]
+    pub oos_t: f64,
+    /// One-sided p-value of that mean, Bonferroni-adjusted for every variant × side tried.
+    #[serde(default)]
+    pub p_adj: f64,
+    #[serde(default)]
+    pub method: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1090,6 +1117,12 @@ pub struct Advice {
     /// Session the plan is for, e.g. "Tue 2026-12-08".
     #[serde(default)]
     pub for_day: String,
+    /// Out-of-sample trades behind the pick (0 = no pick).
+    #[serde(default)]
+    pub n_oos: usize,
+    /// How the confidence was computed.
+    #[serde(default)]
+    pub method: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1114,6 +1147,9 @@ pub struct QuantReport {
     pub stocks: Vec<Advice>,
     pub followups: Vec<FollowUp>,
     pub changes: Vec<String>,
+    /// How confidence is computed ([`METHOD`]).
+    #[serde(default)]
+    pub method: String,
 }
 
 impl QuantReport {
@@ -1337,100 +1373,209 @@ fn plan_today(mk: Market, s: Strat, v: &Variant, ctx: &Ctx, today: Option<&Day>,
     p
 }
 
+// ───────────────────────────── walk-forward selection ─────────────────────────────
+
+/// Sessions the variant and side are chosen on, then the sessions they are scored on, and the
+/// step between windows.
+pub const WF_CHOOSE: usize = 30;
+pub const WF_SCORE: usize = 5;
+pub const WF_STEP: usize = 5;
+/// Fewest out-of-sample trades before a strategy can be recommended.
+pub const MIN_OOS: usize = 20;
+/// How confidence is computed, as written to quant.json.
+pub const METHOD: &str = "walk-forward: variant and side chosen on 30 sessions, scored on the next 5, rolling by 5; confidence from the out-of-sample t-stat with a Bonferroni haircut for every variant × side tried";
+
+/// Which sides a choice trades.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sides {
+    Both,
+    Long,
+    Short,
+}
+
+impl Sides {
+    pub const ALL: [Sides; 3] = [Sides::Both, Sides::Long, Sides::Short];
+    fn takes(self, long: bool) -> bool {
+        match self {
+            Sides::Both => true,
+            Sides::Long => long,
+            Sides::Short => !long,
+        }
+    }
+    fn flags(self) -> (bool, bool) {
+        (self != Sides::Short, self != Sides::Long)
+    }
+}
+
+/// Choices tried across every strategy (variants × side settings): the Bonferroni count.
+pub fn trials() -> usize {
+    Strat::ALL.iter().map(|s| s.variants().len()).sum::<usize>() * Sides::ALL.len()
+}
+
+/// The best (variant index, sides) on sessions `days` of `per[v][k]`, by average R shrunk
+/// toward zero (`shrunk(5)`) with at least 3 trades; None when no choice made money.
+pub fn choose(per: &[Vec<Vec<Trade>>], days: std::ops::Range<usize>) -> Option<(usize, Sides)> {
+    let mut best: Option<(usize, Sides, f64)> = None;
+    for (v, by_day) in per.iter().enumerate() {
+        for sd in Sides::ALL {
+            let mut st = Stats::default();
+            for k in days.clone() {
+                for t in by_day.get(k).into_iter().flatten().filter(|t| sd.takes(t.long)) {
+                    st.add(t);
+                }
+            }
+            let sc = st.shrunk(5.0);
+            if st.n >= 3 && sc > 0.0 && best.is_none_or(|b| sc > b.2) {
+                best = Some((v, sd, sc));
+            }
+        }
+    }
+    best.map(|b| (b.0, b.1))
+}
+
+/// Out-of-sample stats of the choose-then-trade procedure over `per[v][k]` (k = session):
+/// choose on [start, start + WF_CHOOSE), trade the choice on the next WF_SCORE sessions,
+/// step WF_STEP. A window whose best choice lost money sits out.
+pub fn walk_forward(per: &[Vec<Vec<Trade>>], n_days: usize) -> Stats {
+    let mut oos = Stats::default();
+    let mut start = 0;
+    while start + WF_CHOOSE < n_days {
+        let (from, to) = (start + WF_CHOOSE, (start + WF_CHOOSE + WF_SCORE).min(n_days));
+        if let Some((v, sd)) = choose(per, start..from) {
+            for k in from..to {
+                for t in per[v].get(k).into_iter().flatten().filter(|t| sd.takes(t.long)) {
+                    oos.add(t);
+                }
+            }
+        }
+        start += WF_STEP;
+    }
+    oos
+}
+
+/// Standard normal CDF (Abramowitz-Stegun 7.1.26, error < 1.5e-7).
+pub fn norm_cdf(x: f64) -> f64 {
+    let z = x.abs() / std::f64::consts::SQRT_2;
+    let t = 1.0 / (1.0 + 0.3275911 * z);
+    let y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * (-z * z).exp();
+    if x >= 0.0 { 0.5 * (1.0 + y) } else { 0.5 * (1.0 - y) }
+}
+
+/// One-sided p-value of a positive mean R, Bonferroni-adjusted for `m` choices.
+pub fn p_adjusted(t: f64, m: usize) -> f64 {
+    ((1.0 - norm_cdf(t)) * m.max(1) as f64).min(1.0)
+}
+
+/// Confidence (5-95) from the adjusted p-value: 5 when the out-of-sample record is
+/// indistinguishable from luck after the haircut, 95 when it is not luck at any sensible level.
+pub fn confidence_of(p_adj: f64) -> u8 {
+    (5.0 + 90.0 * (1.0 - p_adj.clamp(0.0, 1.0))).round().clamp(5.0, 95.0) as u8
+}
+
 /// Run every agent on one stock's sessions. Adds new sessions to the memory's evidence.
+///
+/// The variant and side are picked walk-forward ([`walk_forward`]): only the out-of-sample
+/// trades count toward eligibility and confidence. Today's plan uses the pick on the latest
+/// [`WF_CHOOSE`] sessions, the same rule the out-of-sample record measured.
 fn study(symbol: &str, days: &[Day], mem: &mut Memory, today: Option<&Day>, today_ctx: &Ctx) -> Vec<Finding> {
     let complete: Vec<usize> = (0..days.len()).filter(|&i| days[i].complete).collect();
     let seen = mem.seen.get(symbol).cloned().unwrap_or_default();
     let recent_from = complete.len().saturating_sub(RECENT);
+    let m = trials();
     let mut out = vec![];
     for s in Strat::ALL {
-        let active = mem.active_variant(s);
+        let variants = s.variants();
+        // Trades per variant per session.
+        let mut per: Vec<Vec<Vec<Trade>>> = vec![];
         let mut best_here = (String::new(), f64::MIN);
-        let mut act_all = Stats::default();
-        let mut act_recent = Stats::default();
-        let mut trades_act: Vec<Trade> = vec![];
-        for v in s.variants() {
+        for v in &variants {
             let mut st = Stats::default();
             let mut new_ev = Stats::default();
-            for (k, &i) in complete.iter().enumerate() {
-                let Some(ctx) = ctx_for(days, i) else { continue };
-                for t in simulate(s, &v, &days[i], &ctx) {
-                    st.add(&t);
+            let mut by_day = vec![];
+            for &i in &complete {
+                let ts = match ctx_for(days, i) {
+                    Some(ctx) => simulate(s, v, &days[i], &ctx),
+                    None => vec![],
+                };
+                for t in &ts {
+                    st.add(t);
                     if days[i].date.to_string() > seen {
-                        new_ev.add(&t);
-                    }
-                    if v.id == active.id {
-                        if k >= recent_from {
-                            act_recent.add(&t);
-                        }
-                        trades_act.push(t);
+                        new_ev.add(t);
                     }
                 }
+                by_day.push(ts);
             }
             if new_ev.n > 0 {
                 mem.evidence.entry(v.id.clone()).or_default().merge(&new_ev);
             }
-            if v.id == active.id {
-                act_all = st.clone();
-            }
             if st.n >= 6 && st.shrunk(10.0) > best_here.1 {
                 best_here = (v.id.clone(), st.shrunk(10.0));
             }
+            per.push(by_day);
         }
-        // Sides that work on this stock.
-        let la = act_all.long_avg();
-        let sa = act_all.short_avg();
-        let mut longs = true;
-        let mut shorts = true;
-        if act_all.long_n >= 5 && act_all.short_n >= 5 {
-            if la < -0.05 && sa > 0.05 {
-                longs = false;
-            }
-            if sa < -0.05 && la > 0.05 {
-                shorts = false;
+        let n_days = complete.len();
+        let oos = walk_forward(&per, n_days);
+        // Today's choice: the same rule on the latest sessions.
+        let pick = choose(&per, n_days.saturating_sub(WF_CHOOSE)..n_days);
+        let (vi, sides) = match pick {
+            Some(p) => p,
+            None => (variants.iter().position(|v| v.id == mem.active_variant(s).id).unwrap_or(0), Sides::Both),
+        };
+        let chosen = variants[vi].clone();
+        let (longs, shorts) = sides.flags();
+        let mut act_all = Stats::default();
+        let mut act_recent = Stats::default();
+        let mut trades_act: Vec<Trade> = vec![];
+        for (k, ts) in per[vi].iter().enumerate() {
+            for t in ts.iter().filter(|t| sides.takes(t.long)) {
+                act_all.add(t);
+                if k >= recent_from {
+                    act_recent.add(t);
+                }
+                trades_act.push(t.clone());
             }
         }
-        // Score: shrunk average R, the recent window counts too, times the learned weight.
         let w = mem.weight(s);
-        let global = mem.evidence.get(&active.id).cloned().unwrap_or_default();
+        let global = mem.evidence.get(&chosen.id).cloned().unwrap_or_default();
         let global_bad = global.n >= 40 && global.t() < -2.0;
-        let mut side_stats = Stats::default();
-        for t in &trades_act {
-            if (t.long && longs) || (!t.long && shorts) {
-                side_stats.add(t);
-            }
-        }
-        let score = (0.6 * side_stats.shrunk(8.0) + 0.4 * act_recent.shrunk(5.0)) * w;
-        let eligible = side_stats.n >= 6 && side_stats.avg() > 0.05 && side_stats.pf() > 1.15 && act_recent.avg() > -0.15 && !global_bad && score > 0.02;
+        let oos_t = oos.t();
+        let p_adj = p_adjusted(oos_t, m);
+        let score = oos.shrunk(8.0) * w;
+        let enough = oos.n >= MIN_OOS;
+        let eligible = enough && oos.avg() > 0.05 && oos.pf() > 1.15 && !global_bad && score > 0.02;
         // Observations in plain words.
         let mut obs = vec![];
-        if act_all.n == 0 {
+        if act_all.n == 0 && oos.n == 0 {
             obs.push(format!("No {} setups in the last {} sessions.", s.name().to_lowercase(), complete.len()));
         } else {
-            obs.push(format!("Playbook setting ({}): {}.", active.describe_in(s, mem.market), act_all.line()));
+            obs.push(format!("Out of sample (walk-forward): {}; adjusted p = {p_adj:.2} after {m} choices.", oos.line()));
+            if !enough {
+                obs.push(format!("Insufficient evidence: {} out-of-sample trades, {MIN_OOS} needed.", oos.n));
+            }
+            if pick.is_some() {
+                obs.push(format!("Current pick ({}{}), in sample: {}.", chosen.describe_in(s, mem.market), match sides {
+                    Sides::Long => ", longs only",
+                    Sides::Short => ", shorts only",
+                    Sides::Both => "",
+                }, act_all.line()));
+            } else {
+                obs.push(format!("No setting made money over the last {WF_CHOOSE} sessions: sitting out."));
+            }
             if act_recent.n > 0 {
-                let drift = act_recent.avg() - act_all.avg();
-                obs.push(format!(
-                    "Last {RECENT} sessions: {}{}.",
-                    act_recent.line(),
-                    if drift > 0.15 { " (improving)" } else if drift < -0.15 { " (fading)" } else { "" }
-                ));
+                obs.push(format!("Last {RECENT} sessions: {}.", act_recent.line()));
             }
-            if act_all.long_n >= 3 && act_all.short_n >= 3 && (la - sa).abs() > 0.1 {
-                obs.push(format!("Longs {la:+.2}R vs shorts {sa:+.2}R per trade{}.", if !longs { ": longs switched off" } else if !shorts { ": shorts switched off" } else { "" }));
-            }
-            if !best_here.0.is_empty() && best_here.0 != active.id {
+            if !best_here.0.is_empty() && best_here.0 != chosen.id {
                 let bv = s.variant(&best_here.0);
-                obs.push(format!("On this stock “{}” did better; the playbook switches only when the evidence across all stocks agrees.", bv.describe_in(s, mem.market)));
+                obs.push(format!("Over all sessions “{}” did best in sample; the pick follows the latest {WF_CHOOSE} sessions only.", bv.describe_in(s, mem.market)));
             }
             if global_bad {
-                obs.push(format!("Across all stocks studied the playbook setting loses (t = {:.1}); not recommended.", global.t()));
+                obs.push(format!("Across all stocks studied this setting loses (t = {:.1}); not recommended.", global.t()));
             }
             if w < 0.95 || w > 1.05 {
                 obs.push(format!("Learned weight {w:.2} from how its past plans did."));
             }
         }
-        let today_plan = plan_today(mem.market, s, &active, today_ctx, today, longs, shorts);
+        let today_plan = plan_today(mem.market, s, &chosen, today_ctx, today, longs, shorts);
         let mut eq = vec![];
         let mut cum = 0.0;
         for t in &trades_act {
@@ -1441,8 +1586,8 @@ fn study(symbol: &str, days: &[Day], mem: &mut Memory, today: Option<&Day>, toda
         out.push(Finding {
             strat: s,
             agent: s.agent().into(),
-            variant: active.id.clone(),
-            setting: active.describe_in(s, mem.market),
+            variant: chosen.id.clone(),
+            setting: chosen.describe_in(s, mem.market),
             all: act_all,
             recent: act_recent,
             best_here: best_here.0.clone(),
@@ -1455,6 +1600,11 @@ fn study(symbol: &str, days: &[Day], mem: &mut Memory, today: Option<&Day>, toda
             today: today_plan,
             last_trades,
             equity: eq,
+            n_oos: oos.n,
+            oos_t: (oos_t * 100.0).round() / 100.0,
+            p_adj: (p_adj * 1000.0).round() / 1000.0,
+            oos,
+            method: METHOD.into(),
         });
     }
     if let Some(&last) = complete.last() {
@@ -1513,9 +1663,8 @@ fn advise(symbol: &str, days: &[Day], findings: Vec<Finding>, ctx: &Ctx, price: 
     let mut why = vec![];
     let (verdict, confidence, headline, best, plan) = match pick {
         Some(f) => {
-            let side_stats_t = f.all.t();
-            let size = ((f.all.n.min(40) as f64) / 40.0).sqrt();
-            let conf = (50.0 + (35.0 * (side_stats_t / 2.5).tanh() + 10.0 * (f.recent.avg() / 0.3).tanh()) * size).clamp(5.0, 95.0) as u8;
+            // Out of sample only, deflated for every choice tried (see METHOD).
+            let conf = confidence_of(f.p_adj);
             let verdict = match (f.today.long, f.longs, f.shorts) {
                 (Some(true), _, _) => Verdict::Long,
                 (Some(false), _, _) => Verdict::Short,
@@ -1523,12 +1672,13 @@ fn advise(symbol: &str, days: &[Day], findings: Vec<Finding>, ctx: &Ctx, price: 
                 (None, false, true) => Verdict::Short,
                 _ => Verdict::Either,
             };
-            why.push(format!("{} ({}): {}.", f.strat.name(), f.setting, f.all.line()));
+            why.push(format!("{} ({}): out of sample {} (t = {:.2}, adjusted p = {:.2}).", f.strat.name(), f.setting, f.oos.line(), f.oos_t, f.p_adj));
+            why.push(format!("In sample, current pick: {}.", f.all.line()));
             if f.recent.n > 0 {
                 why.push(format!("Last {RECENT} sessions: {}.", f.recent.line()));
             }
             for g in ranked.iter().filter(|g| g.strat != f.strat).take(2) {
-                why.push(format!("Also works here: {} ({}).", g.strat.name(), g.all.line()));
+                why.push(format!("Also works here: {} (out of sample {}).", g.strat.name(), g.oos.line()));
             }
             let losers: Vec<&str> = findings.iter().filter(|g| g.all.n >= 6 && g.all.avg() < -0.05).map(|g| g.strat.name()).collect();
             if !losers.is_empty() {
@@ -1542,14 +1692,17 @@ fn advise(symbol: &str, days: &[Day], findings: Vec<Finding>, ctx: &Ctx, price: 
             (verdict, conf, h, Some(f.strat), f.today.clone())
         }
         None => {
-            why.push("None of the six strategies has a positive, reliable record on this stock over the tested sessions.".into());
-            for f in findings.iter().filter(|f| f.all.n > 0) {
-                why.push(format!("{}: {}.", f.strat.name(), f.all.line()));
+            why.push(format!("None of the six strategies has a positive out-of-sample record of at least {MIN_OOS} trades on this stock (insufficient evidence or no edge)."));
+            for f in findings.iter().filter(|f| f.n_oos > 0) {
+                why.push(format!("{}: out of sample {}.", f.strat.name(), f.oos.line()));
             }
             (Verdict::NoTrade, 0, "No edge found: skip it today, or trade it only with a plan of your own.".into(), None, Plan { status: "none".into(), ..Default::default() })
         }
     };
+    let n_oos = best.and_then(|b| findings.iter().find(|f| f.strat == b)).map(|f| f.n_oos).unwrap_or(0);
     Advice {
+        n_oos,
+        method: METHOD.into(),
         symbol: symbol.into(),
         price,
         prev_close: r2(ctx.prev_close),
@@ -1585,7 +1738,7 @@ pub async fn run(http: &reqwest::Client, symbols: &[String]) -> Result<QuantRepo
         let mut seen = HashSet::new();
         symbols.iter().map(|s| crate::market::qsym(s)).filter(|s| !s.is_empty() && seen.insert(s.clone())).collect()
     };
-    let mut rep = QuantReport { generated: format!("{} ET", Market::Us.now().format("%Y-%m-%d %H:%M")), ..Default::default() };
+    let mut rep = QuantReport { generated: format!("{} ET", Market::Us.now().format("%Y-%m-%d %H:%M")), method: METHOD.into(), ..Default::default() };
     let mut days_txt = vec![];
     for mk in Market::ALL {
         let group: Vec<String> = syms.iter().filter(|s| Market::of(s) == mk).cloned().collect();
@@ -1686,7 +1839,7 @@ async fn run_market(http: &reqwest::Client, mk: Market, syms: &[String]) -> Resu
                 mem.note(f.agent.as_str(), &sym, o.clone());
             }
             if f.eligible {
-                notes.push(format!("{} works ({:+.2}R/trade, {} trades).", f.strat.name(), f.all.avg(), f.all.n));
+                notes.push(format!("{} works out of sample ({:+.2}R/trade, {} trades).", f.strat.name(), f.oos.avg(), f.oos.n));
             } else if f.all.n >= 6 && f.all.avg() < -0.05 {
                 notes.push(format!("{} loses ({:+.2}R/trade).", f.strat.name(), f.all.avg()));
             }
@@ -1744,6 +1897,8 @@ fn error_advice(sym: &str, mk: Market, e: String) -> Advice {
         error: Some(e),
         market: mk,
         for_day: String::new(),
+        n_oos: 0,
+        method: METHOD.into(),
     }
 }
 
@@ -1867,6 +2022,90 @@ mod tests {
         let p = plan_today(Market::Us, Strat::Orb, &Strat::Orb.variants()[0], &ctx, None, true, true);
         assert_eq!(p.status, "conditional");
         assert!(p.steps.contains("15:55"));
+    }
+
+    fn tr(r: f64, long: bool) -> Trade {
+        Trade { date: String::new(), long, entry: 100.0, stop: 99.0, target: None, exit: 100.0 + r, r, entry_time: String::new(), exit_time: String::new(), exit_why: String::new(), open: false }
+    }
+
+    #[test]
+    fn walk_forward_scores_only_unseen_sessions() {
+        // Variant 0 wins every day for 30 sessions, then loses: in sample it looks great.
+        // Variant 1 never trades.
+        let n = 45;
+        let v0: Vec<Vec<Trade>> = (0..n).map(|k| vec![tr(if k < 30 { 1.0 } else { -1.0 }, true)]).collect();
+        let v1: Vec<Vec<Trade>> = vec![vec![]; n];
+        let per = vec![v0, v1];
+        let oos = walk_forward(&per, n);
+        // Each window still picks variant 0 on its trailing 30 sessions (mostly winners) and
+        // then trades sessions it never saw: all 15 out-of-sample trades lose, although the
+        // in-sample record was +1R a trade.
+        assert_eq!((oos.n, oos.avg()), (15, -1.0), "{oos:?}");
+        // The choice of side: shorts that win only.
+        let mix: Vec<Vec<Trade>> = (0..n).map(|_| vec![tr(-0.5, true), tr(0.8, false)]).collect();
+        assert_eq!(choose(&[mix.clone()], 0..30), Some((0, Sides::Short)));
+        let oos = walk_forward(&[mix], n);
+        assert_eq!(oos.n, 15);
+        assert_eq!(oos.long_n, 0);
+        // Too few sessions for one window: nothing out of sample.
+        assert_eq!(walk_forward(&per, 30).n, 0);
+    }
+
+    #[test]
+    fn deflated_confidence() {
+        assert!((norm_cdf(0.0) - 0.5).abs() < 1e-7);
+        assert!((norm_cdf(1.96) - 0.975).abs() < 1e-3);
+        assert!((norm_cdf(-1.96) - 0.025).abs() < 1e-3);
+        assert_eq!(trials(), 32 * 3);
+        // t = 2 is "significant" alone but not after 96 choices.
+        assert_eq!(p_adjusted(2.0, 96), 1.0);
+        assert_eq!(confidence_of(p_adjusted(2.0, 96)), 5);
+        let strong = p_adjusted(4.5, 96);
+        assert!(strong < 0.001 && confidence_of(strong) == 95);
+        assert!(confidence_of(0.5) == 50);
+    }
+
+    #[test]
+    fn entry_bar_stop_counts_and_stops_slip() {
+        // A long entered inside a bar whose low is under the stop: stopped in that bar, filled
+        // below the stop.
+        let d = &days(10, 0.0)[9];
+        let mut dd = d.clone();
+        let ctx = Ctx { prev_close: 100.0, atr: 2.0, sigma: vec![0.0; SLOTS], vol: vec![0.0; SLOTS], atr5: 0.4 };
+        let b = dd.bars[10];
+        let entry = b.h - 0.01;
+        let stop = b.l + 0.01;
+        dd.complete = true;
+        let (t, j) = walk(&dd, &ctx, 10, true, entry, stop, None, false, &no_trail, &never, false);
+        assert_eq!(j, 10);
+        assert_eq!(t.exit_why, "stopped out");
+        // Slippage max(1 tick, 0.05 × 0.4) = 0.02 under the stop.
+        assert!((t.exit - px(stop - 0.02)).abs() < 1e-9, "{t:?}");
+        // Costs push a stop-out below -1R.
+        assert!(t.r < -1.0, "{t:?}");
+    }
+
+    #[test]
+    fn entry_bar_target_counts_only_on_the_close() {
+        let d = &days(10, 0.0)[9];
+        let mut dd = d.clone();
+        dd.complete = true;
+        let ctx = Ctx { prev_close: 100.0, atr: 2.0, sigma: vec![0.0; SLOTS], vol: vec![0.0; SLOTS], atr5: 0.4 };
+        let mut b = dd.bars[10];
+        // The entry bar trades up to its high but closes below the target, well above the stop.
+        b.l = b.o - 0.05;
+        b.c = b.o + 0.05;
+        b.h = b.o + 1.0;
+        dd.bars[10] = b;
+        let (entry, stop, target) = (b.o, b.o - 2.0, b.o + 0.5);
+        let (t, j) = walk(&dd, &ctx, 10, true, entry, stop, Some(target), false, &no_trail, &never, false);
+        assert!(!(j == 10 && t.exit_why == "target hit"), "the entry bar's high alone is not a target hit: {t:?}");
+        // Closing through it in the entry bar does count.
+        let mut dd2 = dd.clone();
+        dd2.bars[10].c = target + 0.1;
+        dd2.bars[10].h = dd2.bars[10].h.max(dd2.bars[10].c);
+        let (t2, j2) = walk(&dd2, &ctx, 10, true, entry, stop, Some(target), false, &no_trail, &never, false);
+        assert_eq!((j2, t2.exit_why.as_str()), (10, "target hit"));
     }
 
     /// ASX sessions: 10:00–16:00 Sydney (72 bars) plus the 16:10 closing-auction bar,

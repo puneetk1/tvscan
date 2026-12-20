@@ -8,7 +8,8 @@ use crate::ibkr::{Fill, IbkrCfg, LiveOrder, OrderType as TicketType, Outcome, Po
 use anyhow::{bail, Context, Result};
 use ibapi::accounts::PositionUpdate;
 use ibapi::contracts::{Contract, ContractMonth};
-use ibapi::orders::{Action, ExecutionFilter, ExecutionSide, Executions, Order, OrderOutcome, OrderType, Orders, TimeInForce};
+use ibapi::accounts::{AccountSummaryResult, AccountSummaryTags};
+use ibapi::orders::{Action, ExecutionFilter, ExecutionSide, Executions, OcaType, Order, OrderOutcome, OrderType, Orders, TimeInForce};
 use ibapi::Client;
 use ibapi::subscriptions::SubscriptionItemStreamExt;
 use futures::StreamExt;
@@ -372,14 +373,114 @@ impl Tws {
     /// was sent; once the orders are submitted the ids come back even if IBKR's answer is a
     /// rejection or never arrives (then `status` is Err), so the caller can track them.
     pub async fn place_tracked(&self, account: &str, t: &Ticket) -> Result<Placed> {
-        self.place_inner(account, t, false).await
+        self.place_inner(account, t, false, None).await
+    }
+
+    /// Like `place_tracked` (or `place_tracked_ah` when `ah`), with the bracket's stop and target
+    /// in the named one-cancels-all group, so a closing order sent later with
+    /// [`Tws::place_close_oca`] joins them: whichever fills first reduces the others, and the
+    /// shares keep their stop until the close has filled.
+    pub async fn place_tracked_oca(&self, account: &str, t: &Ticket, ah: bool, oca: &str) -> Result<Placed> {
+        self.place_inner(account, t, ah, Some(oca)).await
+    }
+
+    /// Send a closing order (no bracket legs) in the one-cancels-all group `oca`. With
+    /// `backstop` (stop price), a protective stop for the same shares goes out first in the same
+    /// group, for a position whose own stop is gone: the shares are never left without one, and
+    /// whichever of the two fills first reduces the other. `parent` is the close's order id,
+    /// `stop` the new stop's. Err only when nothing was sent.
+    pub async fn place_close_oca(&self, account: &str, t: &Ticket, oca: &str, backstop: Option<f64>) -> Result<Placed> {
+        t.validate()?;
+        let contract = self.order_contract(&t.symbol).await?;
+        let side = if t.side == Side::Buy { Action::Buy } else { Action::Sell };
+        let mut orders = vec![];
+        let mut stop_id = None;
+        if let Some(px) = backstop {
+            let id = self.client.next_order_id();
+            stop_id = Some(id);
+            // Outside regular hours a plain stop never triggers: a stop-limit 1% (at least $0.05) past it.
+            let past = (px * 0.01).max(0.05);
+            let lim = (((if side == Action::Sell { px - past } else { px + past }) * 100.0).round()) / 100.0;
+            orders.push(Order {
+                order_id: id,
+                action: side,
+                total_quantity: t.quantity,
+                order_type: Some(if t.outside_rth { OrderType::StopLimit } else { OrderType::Stop }),
+                aux_price: Some(px),
+                limit_price: t.outside_rth.then_some(lim),
+                tif: TimeInForce::GoodTillCanceled,
+                account: account.to_string(),
+                outside_rth: t.outside_rth,
+                oca_group: oca.to_string(),
+                oca_type: OcaType::ReduceWithBlock,
+                transmit: true,
+                ..Default::default()
+            });
+        }
+        let close_id = self.client.next_order_id();
+        orders.push(close_order(account, close_id, t, oca));
+        match self.client.submit_orders(orders.iter().map(|o| (o.order_id, &contract, o))).await {
+            Ok(()) => {}
+            // Stopped partway: whatever may have gone out (the backstop stop above all) is
+            // returned so the caller tracks it, never left as an untracked GTC order. The close
+            // may or may not be at IBKR: tracked the same way as an unanswered order.
+            Err(ibapi::Error::OrdersPartiallySent { sent, source, .. }) => {
+                return Ok(partial_placed(close_id, stop_id, &sent, &source.to_string()));
+            }
+            Err(e) => return Err(e.into()),
+        }
+        let status = match self.client.wait_for_fill(close_id, Duration::from_secs(4)).await {
+            Ok(o) => outcome_text(o),
+            Err(e) => Err(format!("{NO_ANSWER}: {e}")),
+        };
+        Ok(Placed { parent: close_id, stop: stop_id, target: None, status })
+    }
+
+    /// Modify a working close sent by [`Tws::place_close_oca`] (same order id, same group):
+    /// re-price it without cancelling, since cancelling one member of a one-cancels-all group
+    /// cancels every member, its stop included. IBKR refuses a modify that changes the order
+    /// type; a refused modify leaves the order working as it was.
+    pub async fn modify_close_oca(&self, account: &str, order_id: i32, t: &Ticket, oca: &str) -> Result<()> {
+        t.validate()?;
+        let contract = self.order_contract(&t.symbol).await?;
+        let o = close_order(account, order_id, t, oca);
+        self.client.submit_order(order_id, &contract, &o).await?;
+        Ok(())
+    }
+
+    /// NetLiquidation, BuyingPower, DayTradesRemaining and the exchange rates of every currency
+    /// (IBKR's `$LEDGER:ALL`), as (account, tag, value, currency) rows, read to IBKR's end marker.
+    pub async fn account_rows(&self) -> Result<Vec<(String, String, String, String)>> {
+        let tags = [AccountSummaryTags::NET_LIQUIDATION, AccountSummaryTags::BUYING_POWER, AccountSummaryTags::DAY_TRADES_REMAINING, "$LEDGER:ALL"];
+        let mut sub = self.client.account_summary("All", &tags).await?.filter_data();
+        let mut out = vec![];
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), sub.next()).await {
+                Ok(Some(Ok(AccountSummaryResult::Summary(r)))) => out.push((r.account, r.tag, r.value, r.currency)),
+                Ok(Some(Ok(AccountSummaryResult::End))) => return Ok(out),
+                Ok(None) => bail!("IB Gateway ended the account summary early"),
+                Err(_) => bail!("IB Gateway did not finish the account summary within 5 seconds"),
+                Ok(Some(Err(e))) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// Today's profit or loss of the whole account (realised + unrealised, base currency), from
+    /// IBKR's P&L feed. None when IBKR sends no figure within 3 seconds.
+    pub async fn day_pnl(&self, account: &str) -> Result<Option<f64>> {
+        let mut sub = self.client.pnl(account).subscribe().await?.filter_data();
+        match tokio::time::timeout(Duration::from_secs(3), sub.next()).await {
+            Ok(Some(Ok(p))) => Ok(p.daily_pnl.filter(|v| v.is_finite() && v.abs() < 1e12)),
+            Ok(Some(Err(e))) => Err(e.into()),
+            _ => Ok(None),
+        }
     }
 
     /// Like `place_tracked`, for after-hours trading: every order may fill outside regular
     /// hours, and the stop is a stop-limit (a plain stop never triggers outside regular hours)
     /// with its limit 1% past the stop (at least $0.05) so it can still fill on a jump.
     pub async fn place_tracked_ah(&self, account: &str, t: &Ticket) -> Result<Placed> {
-        self.place_inner(account, t, true).await
+        self.place_inner(account, t, true, None).await
     }
 
     /// A lone GTC stop-limit for a US stock that may trigger outside regular hours: protection
@@ -405,20 +506,25 @@ impl Tws {
         Ok(id)
     }
 
-    async fn place_inner(&self, account: &str, t: &Ticket, ah: bool) -> Result<Placed> {
-        t.validate()?;
-        // ASX stocks: SMART routing (IB Gateway rejects direct-routed orders by default, error
-        // 10311), pinned to the ASX listing in AUD so IBKR never picks a US namesake.
-        // Futures: the contract month the symbol pins ("MNQ=F@202603"), else IBKR's front month.
-        let contract = if crate::futures::is_future(&t.symbol) {
-            self.future_contract(&t.symbol).await?.0
+    /// The contract to send orders for. ASX stocks: SMART routing (IB Gateway rejects
+    /// direct-routed orders by default, error 10311), pinned to the ASX listing in AUD so IBKR
+    /// never picks a US namesake. Futures: the contract month the symbol pins
+    /// ("MNQ=F@202603"), else IBKR's front month.
+    async fn order_contract(&self, symbol: &str) -> Result<Contract> {
+        Ok(if crate::futures::is_future(symbol) {
+            self.future_contract(symbol).await?.0
         } else {
-            let sym = crate::scanner::bare(&t.symbol).trim_end_matches(".AX").to_string();
-            match crate::market::Market::of(&t.symbol) {
+            let sym = crate::scanner::bare(symbol).trim_end_matches(".AX").to_string();
+            match crate::market::Market::of(symbol) {
                 crate::market::Market::Asx => asx_contract(&sym),
                 crate::market::Market::Us => Contract::stock(sym.as_str()).build(),
             }
-        };
+        })
+    }
+
+    async fn place_inner(&self, account: &str, t: &Ticket, ah: bool, oca: Option<&str>) -> Result<Placed> {
+        t.validate()?;
+        let contract = self.order_contract(&t.symbol).await?;
         let (side, exit) = if t.side == Side::Buy { (Action::Buy, Action::Sell) } else { (Action::Sell, Action::Buy) };
         let tif = if t.tif == "GTC" { TimeInForce::GoodTillCanceled } else { TimeInForce::Day };
         let has_children = t.stop_loss.is_some() || t.take_profit.is_some();
@@ -461,34 +567,32 @@ impl Tws {
                 tif: TimeInForce::GoodTillCanceled,
                 account: account.to_string(),
                 outside_rth: ah,
+                oca_group: oca.unwrap_or_default().to_string(),
+                oca_type: if oca.is_some() { OcaType::ReduceWithBlock } else { OcaType::None },
                 // The last child transmits the whole bracket.
                 transmit: k + 1 == n,
                 ..Default::default()
             });
         }
-        self.client.submit_orders(orders.iter().map(|o| (o.order_id, &contract, o))).await?;
+        match self.client.submit_orders(orders.iter().map(|o| (o.order_id, &contract, o))).await {
+            Ok(()) => {}
+            // Stopped partway: the bracket was never transmitted (only its last leg transmits it),
+            // so cancel every leg that may be held at IBKR and report nothing placed.
+            Err(ibapi::Error::OrdersPartiallySent { sent, source, .. }) => {
+                for id in &sent {
+                    let _ = self.client.cancel_order(*id).await;
+                }
+                bail!("the order was only partly sent to IB Gateway ({source}); the legs sent ({sent:?}) were cancelled");
+            }
+            Err(e) => return Err(e.into()),
+        }
         let placed = |status: std::result::Result<String, String>| Placed { parent: parent_id, stop: stop_id, target: target_id, status };
         // Wait briefly for IBKR to accept or reject the entry order.
         let outcome = match self.client.wait_for_fill(parent_id, Duration::from_secs(4)).await {
             Ok(o) => o,
             Err(e) => return Ok(placed(Err(format!("{NO_ANSWER}: {e}")))),
         };
-        Ok(placed(match outcome {
-            OrderOutcome::Rejected(notice) => {
-                let msg = notice.to_string();
-                let hint = if msg.to_lowercase().contains("read-only") || msg.contains("321") {
-                    " IB Gateway's API is read-only: untick \"Read-Only API\" in Configure > Settings > API > Settings to allow orders."
-                } else {
-                    ""
-                };
-                Err(format!("IBKR rejected the order: {msg}.{hint}"))
-            }
-            OrderOutcome::PendingCreation(notice) => Ok(format!("pending: {notice}")),
-            OrderOutcome::Filled(s) => Ok(format!("filled {} @ {:.2}", s.filled, s.average_fill_price.unwrap_or(0.0))),
-            OrderOutcome::Ended(s) => Err(format!("IBKR ended the order without filling it: {}", s.status)),
-            OrderOutcome::TimedOut(Some(s)) => Ok(format!("{}", s.status)),
-            OrderOutcome::TimedOut(None) => Ok("sent (no status yet, check Open orders)".into()),
-        }))
+        Ok(placed(outcome_text(outcome)))
     }
 
     /// A futures contract, fully defined by IBKR, and its month ("202603"). The symbol's pinned
@@ -541,6 +645,55 @@ impl Tws {
     }
 }
 
+/// A closing order (no legs) in the one-cancels-all group `oca`.
+fn close_order(account: &str, id: i32, t: &Ticket, oca: &str) -> Order {
+    Order {
+        order_id: id,
+        action: if t.side == Side::Buy { Action::Buy } else { Action::Sell },
+        total_quantity: t.quantity,
+        order_type: Some(if t.order_type == TicketType::Market { OrderType::Market } else { OrderType::Limit }),
+        limit_price: if t.order_type == TicketType::Limit { t.limit_price } else { None },
+        tif: if t.tif == "GTC" { TimeInForce::GoodTillCanceled } else { TimeInForce::Day },
+        account: account.to_string(),
+        outside_rth: t.outside_rth,
+        oca_group: oca.to_string(),
+        oca_type: OcaType::ReduceWithBlock,
+        transmit: true,
+        ..Default::default()
+    }
+}
+
+/// The ids of an OCA close (and backstop) whose send stopped partway: an id that may have gone
+/// out is kept (so it is tracked); one never written is dropped. The status says it is unknown.
+fn partial_placed(close_id: i32, stop_id: Option<i32>, sent: &[i32], why: &str) -> Placed {
+    Placed {
+        parent: if sent.contains(&close_id) { close_id } else { 0 },
+        stop: stop_id.filter(|id| sent.contains(id)),
+        target: None,
+        status: Err(format!("{NO_ANSWER}: the send stopped partway ({why})")),
+    }
+}
+
+/// IBKR's first answer to a sent order, in words: Ok while it lives or filled, Err when refused or ended.
+fn outcome_text(outcome: OrderOutcome) -> std::result::Result<String, String> {
+    match outcome {
+        OrderOutcome::Rejected(notice) => {
+            let msg = notice.to_string();
+            let hint = if msg.to_lowercase().contains("read-only") || msg.contains("321") {
+                " IB Gateway's API is read-only: untick \"Read-Only API\" in Configure > Settings > API > Settings to allow orders."
+            } else {
+                ""
+            };
+            Err(format!("IBKR rejected the order: {msg}.{hint}"))
+        }
+        OrderOutcome::PendingCreation(notice) => Ok(format!("pending: {notice}")),
+        OrderOutcome::Filled(s) => Ok(format!("filled {} @ {:.2}", s.filled, s.average_fill_price.unwrap_or(0.0))),
+        OrderOutcome::Ended(s) => Err(format!("IBKR ended the order without filling it: {}", s.status)),
+        OrderOutcome::TimedOut(Some(s)) => Ok(format!("{}", s.status)),
+        OrderOutcome::TimedOut(None) => Ok("sent (no status yet, check Open orders)".into()),
+    }
+}
+
 /// An ASX stock for orders: SMART-routed, primary listing ASX, in AUD.
 fn asx_contract(sym: &str) -> Contract {
     Contract::stock(sym).on_exchange("SMART").primary("ASX").in_currency("AUD").build()
@@ -548,6 +701,17 @@ fn asx_contract(sym: &str) -> Contract {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_partly_sent_close_keeps_every_id_that_may_be_live() {
+        // The backstop went out, the close never did: the stop is tracked, the close is not.
+        let p = super::partial_placed(21, Some(20), &[20], "connection lost");
+        assert_eq!((p.parent, p.stop), (0, Some(20)));
+        assert!(p.status.unwrap_err().starts_with(super::NO_ANSWER));
+        // Both may be out: both tracked.
+        let p = super::partial_placed(21, Some(20), &[20, 21], "x");
+        assert_eq!((p.parent, p.stop), (21, Some(20)));
+    }
+
     #[test]
     fn asx_orders_are_smart_routed_on_the_asx_in_aud() {
         let c = format!("{:?}", super::asx_contract("NAB"));

@@ -125,7 +125,15 @@ pub fn adx(b: &[Bar], n: usize) -> Vec<f64> {
             ndm[i] = dn;
         }
     }
-    let (tr, p, m) = (wilder(&true_range(b), n), wilder(&pdm, n), wilder(&ndm, n));
+    // Bar 0 has no directional movement (no prior bar): seed the averages from bar 1 on.
+    let from1 = |x: &[f64]| {
+        let mut out = vec![f64::NAN; x.len()];
+        if x.len() > 1 {
+            out[1..].copy_from_slice(&wilder(&x[1..], n));
+        }
+        out
+    };
+    let (tr, p, m) = (from1(&true_range(b)), from1(&pdm), from1(&ndm));
     let dx: Vec<f64> = (0..len)
         .map(|i| {
             let (pdi, ndi) = (100.0 * p[i] / tr[i], 100.0 * m[i] / tr[i]);
@@ -134,6 +142,9 @@ pub fn adx(b: &[Bar], n: usize) -> Vec<f64> {
         .collect();
     let start = dx.iter().position(|v| !v.is_nan()).unwrap_or(len);
     let mut out = vec![f64::NAN; len];
+    if start >= len {
+        return out;
+    }
     let tail = wilder(&dx[start..], n);
     out[start..].copy_from_slice(&tail);
     out
@@ -233,5 +244,23 @@ mod tests {
         assert_eq!(sma(&x, 5)[4], 3.0);
         assert!((ema(&x, 5)[29] - 28.0).abs() < 1e-9);
         assert_eq!(rsi(&x, 14)[29], 100.0);
+    }
+
+    #[test]
+    fn adx_seed_skips_bar_zero() {
+        // Alternating up and down bars: +DM and -DM take turns from bar 1.
+        let b: Vec<Bar> = (0..60)
+            .map(|i| {
+                let up = i % 2 == 1;
+                let base = 100.0 + if up { 1.0 } else { 0.0 };
+                Bar { t: i as i64, o: base, h: base + 1.0, l: base - 1.0, c: base, v: 1.0 }
+            })
+            .collect();
+        let a = adx(&b, 14);
+        // TR and the DMs average bars 1-14 (first at 14), DX is smoothed over 14 more.
+        assert_eq!(a.iter().position(|v| v.is_finite()), Some(27));
+        // The seed holds 7 up and 7 down moves: balanced, so the ADX is near zero, not skewed
+        // by an empty bar 0.
+        assert!(a[27] < 10.0, "{}", a[27]);
     }
 }

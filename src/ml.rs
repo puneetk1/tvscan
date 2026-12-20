@@ -20,7 +20,6 @@ use crate::indicators as ind;
 use crate::patterns::{self, Pattern};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 pub const HORIZON: usize = 10;
@@ -69,10 +68,32 @@ pub fn feature(name: &str) -> usize {
     FEATURES.iter().position(|f| *f == name).unwrap_or_else(|| panic!("unknown feature {name}"))
 }
 
-/// Market regime by trading day, from SPY daily bars.
+/// Market regime from SPY daily bars, looked up without look-ahead: a stock's daily bar sees
+/// only SPY sessions that closed strictly before the stock's own session closed (ASX bars see
+/// the previous New York session; US bars the session before theirs, since today's SPY close
+/// is not final while the stock's bar is forming).
 pub struct Market {
-    /// day number (unix seconds / 86,400) → (ret_5d %, ret_20d %, ret_60d %, dist from 200 EMA %, ATR % of price)
-    by_day: HashMap<i64, [f64; 5]>,
+    /// (SPY session close, unix seconds; ret_5d %, ret_20d %, ret_60d %, dist from 200 EMA %,
+    /// ATR % of price), in time order.
+    rows: Vec<(i64, [f64; 5])>,
+}
+
+/// The market a daily bar belongs to, from its timestamp: Yahoo stamps daily bars at the
+/// session open, which falls in Sydney's trading day (07:00-17:00) for ASX stocks and in the
+/// Sydney night for US stocks (09:30 New York = 00:30-01:30 Sydney).
+pub fn bar_market(t: i64) -> crate::market::Market {
+    use chrono::Timelike;
+    let d = crate::market::Market::Asx.at(t);
+    let m = d.hour() * 60 + d.minute();
+    if (7 * 60..17 * 60).contains(&m) { crate::market::Market::Asx } else { crate::market::Market::Us }
+}
+
+/// Unix seconds of the regular-session close on the local date of a daily bar stamped `t`.
+pub fn session_close(mk: crate::market::Market, t: i64) -> i64 {
+    use chrono::TimeZone;
+    let day = mk.at(t).date_naive();
+    let m = mk.close_on(day);
+    day.and_hms_opt(m / 60, m % 60, 0).and_then(|x| mk.tz().from_local_datetime(&x).single()).map(|x| x.timestamp()).unwrap_or(t)
 }
 
 impl Market {
@@ -80,7 +101,7 @@ impl Market {
         let c = ind::closes(spy);
         let e200 = ind::ema(&c, 200);
         let atr = ind::atr(spy, 14);
-        let mut by_day = HashMap::new();
+        let mut rows = vec![];
         for i in WARMUP..spy.len() {
             let v = [
                 (c[i] / c[i - 5] - 1.0) * 100.0,
@@ -90,16 +111,23 @@ impl Market {
                 atr[i] / c[i] * 100.0,
             ];
             if v.iter().all(|x| x.is_finite()) {
-                by_day.insert(spy[i].t.div_euclid(86_400), v);
+                rows.push((session_close(crate::market::Market::Us, spy[i].t), v));
             }
         }
-        Self { by_day }
+        rows.sort_by_key(|r| r.0);
+        Self { rows }
     }
+    /// SPY's readings for a stock's daily bar stamped `t`: the latest SPY session that closed
+    /// strictly before the bar's own session close. None when SPY history doesn't reach back.
     fn at(&self, t: i64) -> Option<&[f64; 5]> {
-        self.by_day.get(&t.div_euclid(86_400))
+        let close = session_close(bar_market(t), t);
+        let k = self.rows.partition_point(|r| r.0 < close);
+        // Too stale to describe the market (more than a week of missing SPY data).
+        let r = self.rows.get(k.checked_sub(1)?)?;
+        (close - r.0 <= 7 * 86_400).then_some(&r.1)
     }
     pub fn is_empty(&self) -> bool {
-        self.by_day.is_empty()
+        self.rows.is_empty()
     }
 }
 
@@ -335,10 +363,17 @@ impl Forest {
     }
 
     pub fn fit(x: &[Vec<f32>], y: &[bool], p: &ForestParams) -> Forest {
+        Self::fit_oob(x, y, p, &[]).0
+    }
+
+    /// Fit, and give the out-of-bag prediction of each row in `oob_rows` (indices into `x`):
+    /// the average over only the trees whose bootstrap sample left that row out, so it is an
+    /// honest, out-of-sample score of a training row. None for a row no tree left out.
+    pub fn fit_oob(x: &[Vec<f32>], y: &[bool], p: &ForestParams, oob_rows: &[usize]) -> (Forest, Vec<Option<f64>>) {
         let n = x.len();
         let nf = x.first().map(|r| r.len()).unwrap_or(0);
         if n == 0 || nf == 0 {
-            return Forest { trees: vec![], importance: vec![0.0; nf] };
+            return (Forest { trees: vec![], importance: vec![0.0; nf] }, vec![None; oob_rows.len()]);
         }
         // Quantile bin edges per feature.
         let edges: Vec<Vec<f32>> = (0..nf)
@@ -356,7 +391,8 @@ impl Forest {
             .collect();
         let mtry = ((nf as f64).sqrt().round() as usize).max(1);
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
-        let results: Vec<(Tree, Vec<f64>)> = std::thread::scope(|s| {
+        type Grown = (Tree, Vec<f64>, Vec<f64>, Vec<u32>);
+        let results: Vec<Grown> = std::thread::scope(|s| {
             let handles: Vec<_> = (0..threads)
                 .map(|t| {
                     let (binned, edges) = (&binned, &edges);
@@ -365,9 +401,23 @@ impl Forest {
                         for k in (t..p.trees).step_by(threads) {
                             let mut rng = Rng(p.seed ^ (k as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
                             let idx: Vec<u32> = (0..n).map(|_| rng.below(n) as u32).collect();
+                            let mut inbag = vec![false; if oob_rows.is_empty() { 0 } else { n }];
+                            if !oob_rows.is_empty() {
+                                for &i in &idx {
+                                    inbag[i as usize] = true;
+                                }
+                            }
                             let mut b = Builder { x: binned, y, edges, p, mtry, nf, rng, nodes: vec![], imp: vec![0.0; nf] };
                             b.grow(idx, 0);
-                            out.push((Tree { nodes: b.nodes }, b.imp));
+                            let tree = Tree { nodes: b.nodes };
+                            let (mut sums, mut cnts) = (vec![0.0f64; oob_rows.len()], vec![0u32; oob_rows.len()]);
+                            for (j, &row) in oob_rows.iter().enumerate() {
+                                if row < n && !inbag[row] {
+                                    sums[j] += tree.predict(&x[row]) as f64;
+                                    cnts[j] += 1;
+                                }
+                            }
+                            out.push((tree, b.imp, sums, cnts));
                         }
                         out
                     })
@@ -377,9 +427,14 @@ impl Forest {
         });
         let mut importance = vec![0.0; nf];
         let mut trees = vec![];
-        for (t, imp) in results {
+        let (mut sums, mut cnts) = (vec![0.0f64; oob_rows.len()], vec![0u32; oob_rows.len()]);
+        for (t, imp, s, c) in results {
             for (a, b) in importance.iter_mut().zip(imp) {
                 *a += b;
+            }
+            for j in 0..oob_rows.len() {
+                sums[j] += s[j];
+                cnts[j] += c[j];
             }
             trees.push(t);
         }
@@ -387,7 +442,8 @@ impl Forest {
         if s > 0.0 {
             importance.iter_mut().for_each(|v| *v /= s);
         }
-        Forest { trees, importance }
+        let oob = sums.iter().zip(&cnts).map(|(s, c)| (*c > 0).then(|| s / *c as f64)).collect();
+        (Forest { trees, importance }, oob)
     }
 }
 
@@ -658,8 +714,13 @@ fn fold(data: &[Sample], times: &[i64], lo: f64, hi: f64, fp: &ForestParams) -> 
     let test_idx: Vec<usize> = (0..data.len()).filter(|&i| data[i].t >= cutoff && data[i].t < end).collect();
     let xs = |ix: &[usize]| ix.iter().map(|&i| data[i].x.clone()).collect::<Vec<_>>();
     let (xtr, xte) = (xs(&train_idx), xs(&test_idx));
-    let eval_l = Forest::fit(&xtr, &train_idx.iter().map(|&i| data[i].y_long).collect::<Vec<_>>(), fp);
-    let eval_s = Forest::fit(&xtr, &train_idx.iter().map(|&i| data[i].y_short).collect::<Vec<_>>(), fp);
+    // Cut-offs come from out-of-bag predictions on the training rows (every k-th, at most
+    // ~20,000): in-sample predictions of a forest are inflated, which set the top-10% / top-30%
+    // cut-offs too high.
+    let step = (xtr.len() / 20_000).max(1);
+    let rows: Vec<usize> = (0..xtr.len()).step_by(step).collect();
+    let (eval_l, oob_l) = Forest::fit_oob(&xtr, &train_idx.iter().map(|&i| data[i].y_long).collect::<Vec<_>>(), fp, &rows);
+    let (eval_s, oob_s) = Forest::fit_oob(&xtr, &train_idx.iter().map(|&i| data[i].y_short).collect::<Vec<_>>(), fp, &rows);
     let pl: Vec<f64> = xte.iter().map(|x| eval_l.predict(x)).collect();
     let ps: Vec<f64> = xte.iter().map(|x| eval_s.predict(x)).collect();
     let g = |f: &dyn Fn(&Sample) -> f64| test_idx.iter().map(|&i| f(&data[i])).collect::<Vec<f64>>();
@@ -668,7 +729,10 @@ fn fold(data: &[Sample], times: &[i64], lo: f64, hi: f64, fp: &ForestParams) -> 
     let long = side_report(&pl, &yte_l, &g(&|s| s.r_long));
     let short = side_report(&ps, &yte_s, &g(&|s| s.r_short));
     let test: Vec<&Sample> = test_idx.iter().map(|&i| &data[i]).collect();
-    let backtest = crate::backtest::compare(&test, &pl, &ps);
+    let train_pl: Vec<f64> = oob_l.into_iter().flatten().collect();
+    let train_ps: Vec<f64> = oob_s.into_iter().flatten().collect();
+    let thr = crate::backtest::Thresholds::from_train(&train_pl, &train_ps);
+    let backtest = crate::backtest::compare(&test, &pl, &ps, &thr);
     let r_of = |name: &str| backtest.iter().find(|b| b.name == name && b.side == "long").map(|b| b.avg_r).unwrap_or(0.0);
     let last_t = test_idx.iter().map(|&i| data[i].t).max().unwrap_or(cutoff);
     Fold {
@@ -812,10 +876,76 @@ mod tests {
         assert!(f.importance[1] > 0.5);
     }
     #[test]
+    fn out_of_bag_scores_are_honest() {
+        // A weak signal (like the real one): out-of-bag scores of training rows rank like
+        // unseen rows, so a top-10% cut-off from them picks about 10% of new data; cut-offs
+        // from in-sample scores are set by an inflated distribution.
+        let mut rng = Rng(7);
+        let mut gen = |n: usize| {
+            let x: Vec<Vec<f32>> = (0..n).map(|_| (0..4).map(|_| (rng.below(1000) as f32) / 1000.0).collect()).collect();
+            let y: Vec<bool> = x.iter().map(|r| (rng.below(1000) as f32) / 1000.0 < 0.35 + 0.3 * r[1]).collect();
+            (x, y)
+        };
+        let (x, y) = gen(4000);
+        let (xt, yt) = gen(4000);
+        let rows: Vec<usize> = (0..x.len()).collect();
+        let (f, oob) = Forest::fit_oob(&x, &y, &ForestParams::default(), &rows);
+        let ins: Vec<f64> = x.iter().map(|r| f.predict(r)).collect();
+        let (oy, op): (Vec<bool>, Vec<f64>) = oob.iter().zip(&y).filter_map(|(p, y)| p.map(|p| (*y, p))).unzip();
+        assert!(op.len() > 3900, "nearly every row is out of bag for some tree");
+        let test: Vec<f64> = xt.iter().map(|r| f.predict(r)).collect();
+        let (a_in, a_oob, a_test) = (auc(&ins, &y), auc(&op, &oy), auc(&test, &yt));
+        assert!((a_oob - a_test).abs() < (a_in - a_test).abs(), "OOB skill {a_oob} is nearer the unseen {a_test} than in-sample {a_in}");
+        let thr_oob = crate::backtest::Thresholds::from_train(&op, &op);
+        let share = |c: f64| test.iter().filter(|p| **p >= c).count() as f64 / test.len() as f64;
+        assert!((share(thr_oob.long_top10) - 0.10).abs() < 0.04, "OOB cut-off picks {:.3} of unseen rows", share(thr_oob.long_top10));
+        assert!((share(thr_oob.long_top30) - 0.30).abs() < 0.06);
+        assert!(Forest::fit_oob(&x, &y, &ForestParams { trees: 2, ..Default::default() }, &[]).1.is_empty());
+    }
+
+    #[test]
     fn feature_names_resolve() {
         assert_eq!(feature("atr_pct"), 14); // backtest.rs reads cost from this slot
         assert_eq!(feature("rel_strength_60d_pct"), FEATURES.len() - 1);
     }
+    #[test]
+    fn spy_regime_has_no_look_ahead() {
+        use chrono::TimeZone;
+        let us = crate::market::Market::Us;
+        let asx = crate::market::Market::Asx;
+        let ny = |y, m, d| us.tz().with_ymd_and_hms(y, m, d, 9, 30, 0).single().unwrap().timestamp();
+        // SPY daily bars (stamped 9:30 ET) on every US trading day from mid-2025.
+        let mut spy = vec![];
+        let mut d = chrono::NaiveDate::from_ymd_opt(2025, 6, 2).unwrap();
+        let mut p = 500.0;
+        while d <= chrono::NaiveDate::from_ymd_opt(2026, 12, 18).unwrap() {
+            if us.trading_day(d) {
+                p *= 1.001;
+                let t = us.tz().from_local_datetime(&d.and_hms_opt(9, 30, 0).unwrap()).single().unwrap().timestamp();
+                spy.push(Bar { t, o: p, h: p + 1.0, l: p - 1.0, c: p, v: 1.0 });
+            }
+            d = d.succ_opt().unwrap();
+        }
+        let m = Market::new(&spy);
+        let idx_of = |t: i64| m.rows.iter().position(|r| std::ptr::eq(&r.1, m.at(t).unwrap())).unwrap();
+        // A US bar on Thu 17 Dec 2026 sees Wed 16 Dec's SPY close, not its own day's.
+        let us_bar = ny(2026, 12, 17);
+        assert_eq!(bar_market(us_bar), us);
+        let k = idx_of(us_bar);
+        assert!(m.rows[k].0 < session_close(us, us_bar));
+        assert_eq!(m.rows[k].0, session_close(us, ny(2026, 12, 16)));
+        // An ASX bar for Fri 18 Dec (10:00 Sydney, closing 16:00 Sydney = 00:00 ET on the 18th)
+        // sees Thu 17 Dec's New York close (16:00 ET on the 17th), never a later one.
+        let asx_bar = asx.tz().with_ymd_and_hms(2026, 12, 18, 10, 0, 0).single().unwrap().timestamp();
+        assert_eq!(bar_market(asx_bar), asx);
+        let k = idx_of(asx_bar);
+        assert!(m.rows[k].0 < session_close(asx, asx_bar));
+        assert_eq!(m.rows[k].0, session_close(us, ny(2026, 12, 17)));
+        // A Monday ASX bar is no longer dropped for a missing "UTC day".
+        let monday = asx.tz().with_ymd_and_hms(2026, 12, 14, 10, 0, 0).single().unwrap().timestamp();
+        assert!(m.at(monday).is_some());
+    }
+
     #[test]
     fn auc_basics() {
         assert!((auc(&[0.1, 0.2, 0.8, 0.9], &[false, false, true, true]) - 1.0).abs() < 1e-9);

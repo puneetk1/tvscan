@@ -178,7 +178,9 @@ pub fn analyze(symbol: &str, tf: Timeframe, bars: &[Bar], earnings_ts: Option<i6
     let mut warnings = vec![];
     let mut avoid_zones = vec![];
 
-    let uptrend = close > e50[i] && e50[i] > e200[i].min(f64::MAX);
+    // Without 200 bars of history the 200 EMA is unknown: judge on the 50 EMA alone (as
+    // `downtrend` does).
+    let uptrend = close > e50[i] && (e200[i].is_nan() || e50[i] > e200[i]);
     let above200 = e200[i].is_nan() || close > e200[i];
     let downtrend = close < e50[i] && (e200[i].is_nan() || e50[i] < e200[i]);
     let vol_ok = rel_vol >= p.vol_mult;

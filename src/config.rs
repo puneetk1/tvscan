@@ -42,6 +42,12 @@ pub struct Config {
     pub algo: AlgoCfg,
     #[serde(default)]
     pub daytrade: crate::daytrade::DayCfg,
+    /// Limits shared by the Algo and the Day Trader (see `risk.rs`).
+    #[serde(default)]
+    pub risk: crate::risk::RiskCfg,
+    /// LLM agents (gateway, Catalyst Analyst, Signal Reviewer, post-mortem, research).
+    #[serde(default)]
+    pub agents: AgentsCfg,
     /// ASX trading: the Day Trader and the algo trade ASX stocks only. Tickers typed without an
     /// exchange (the algo's list, the Day Trader's watch list) mean their ASX listing, and the
     /// Day Trader's mover scan looks at the ASX 300 on Sydney hours.
@@ -67,6 +73,77 @@ impl Config {
             }
         }
         out
+    }
+}
+
+/// The LLM agents (plan section 2). LLM output can only skip a trade or shrink its size.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct AgentsCfg {
+    /// Most LLM calls in flight at once (the gateway's queue holds the rest, urgent first).
+    pub llm_concurrency: usize,
+    /// Timeout of an in-session LLM tag (catalyst, review), seconds.
+    pub llm_timeout_s: u64,
+    /// Timeout of a batch call (post-mortem, research rationale), seconds.
+    pub llm_batch_timeout_s: u64,
+    /// Larger model for the end-of-day post-mortem ("" = the main AI model).
+    pub deep_model: String,
+    /// Run the Catalyst Analyst (EDGAR 8-Ks + headlines, premarket and in session).
+    pub catalyst: bool,
+    /// Let the LLM classify catalysts (off: the keyword classifier only).
+    pub catalyst_llm: bool,
+    /// User-Agent sent to SEC EDGAR. SEC asks for an app name and a contact: put your own
+    /// contact here. Empty = EDGAR is not read.
+    pub edgar_user_agent: String,
+    /// 8-K filings this many days back count as today's catalyst.
+    pub edgar_days: u32,
+    /// Momentum and gap entries on a name with no catalyst: "shrink" (conviction below),
+    /// "veto" (skip), or "off".
+    pub no_catalyst: String,
+    /// Conviction for momentum entries with no catalyst when `no_catalyst = "shrink"`.
+    pub no_catalyst_conviction: f64,
+    /// Ask the LLM for a bull/bear check before each entry (can only shrink or skip).
+    pub reviewer: bool,
+    /// Hard timeout of the review, seconds (on timeout the trade proceeds unchanged).
+    pub reviewer_timeout_s: u64,
+    /// Most seconds the reviewer may take in one engine pass, all entries together; later
+    /// entries in that pass go on without a review.
+    pub reviewer_pass_cap_s: u64,
+    /// Write the daily post-mortem after the US close.
+    pub postmortem: bool,
+    /// Let the LLM tag mistakes in the post-mortem (off: code stats only).
+    pub postmortem_llm: bool,
+    /// Overnight research: rolling live stats, the kill rule and parameter proposals.
+    pub research: bool,
+    /// Kill rule: live drawdown above this many times the backtest's worst drawdown.
+    pub kill_dd_mult: f64,
+    /// Kill rule: rolling expectancy over this many live trades below zero.
+    pub kill_window: usize,
+}
+
+impl Default for AgentsCfg {
+    fn default() -> Self {
+        Self {
+            llm_concurrency: 3,
+            llm_timeout_s: 10,
+            llm_batch_timeout_s: 180,
+            deep_model: String::new(),
+            catalyst: true,
+            catalyst_llm: true,
+            // Empty: EDGAR is off until you add your own contact (SEC asks for one).
+            edgar_user_agent: String::new(),
+            edgar_days: 3,
+            no_catalyst: "shrink".into(),
+            no_catalyst_conviction: 0.5,
+            reviewer: false,
+            reviewer_timeout_s: 10,
+            reviewer_pass_cap_s: 20,
+            postmortem: true,
+            postmortem_llm: true,
+            research: true,
+            kill_dd_mult: 1.5,
+            kill_window: 50,
+        }
     }
 }
 

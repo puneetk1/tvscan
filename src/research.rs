@@ -51,7 +51,9 @@ pub async fn run(sc: &Scanner, sources: &[Source], symbol: &str, tf: Timeframe) 
 }
 
 impl Research {
-    /// Compact JSON context handed to Claude.
+    /// Compact JSON context handed to Claude. `as_of` and the headline ages are for the
+    /// prompt only: the AI cache keys on [`crate::llm_gateway::feature_hash`], which leaves
+    /// them out, so the same features hit the cache whatever the clock says.
     pub fn context(&self) -> Value {
         let heads: Vec<Value> = self
             .news
@@ -82,5 +84,15 @@ impl Research {
                 "upside_pct": a.upside_pct() })),
             "investor_mood": self.mood,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_cache_key_ignores_the_time_of_asking() {
+        let a = serde_json::json!({ "ticker": "AAPL", "as_of": "2026-12-20T09:00:00+11:00", "headlines": [{ "title": "t", "minutes_ago": 3 }] });
+        let b = serde_json::json!({ "ticker": "AAPL", "as_of": "2026-12-20T09:20:00+11:00", "headlines": [{ "title": "t", "minutes_ago": 23 }] });
+        assert_eq!(crate::llm_gateway::feature_hash(&a), crate::llm_gateway::feature_hash(&b));
     }
 }

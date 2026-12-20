@@ -146,9 +146,16 @@ pub struct Outcome {
 }
 
 /// One evaluation of one stock (one per symbol per day). `proposed` = the pool suggested a trade.
+///
+/// `id` is the journal key ("SYM:day"); while unproposed, a later evaluation the same day
+/// replaces the entry. Once proposed, the entry is frozen: it gets an immutable `proposal_id`
+/// (also its key in the history's `proposals` table) and later cycles never overwrite it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entry {
     pub id: String,
+    /// Set when the pool proposed this trade; never changes afterwards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_id: Option<String>,
     pub created: i64,
     pub symbol: String,
     pub ticker: String,
@@ -172,6 +179,12 @@ pub struct Entry {
     pub outcome: Option<Outcome>,
     #[serde(default)]
     pub learned: bool,
+    /// The market regime label when it was evaluated ("trend", "chop", "stress", "unknown").
+    #[serde(default)]
+    pub regime: String,
+    /// The intraday grades (30m, 60m, close) were written, or can no longer be.
+    #[serde(default)]
+    pub intraday_done: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -237,6 +250,41 @@ impl Journal {
     }
     pub fn weight(&self, r: Role) -> f64 {
         self.weights.get(&r).copied().unwrap_or(1.0)
+    }
+
+    /// The proposal already made under journal key `id` (today's for that symbol), if any.
+    pub fn proposed(&self, id: &str) -> Option<&Entry> {
+        self.entries.iter().find(|x| x.id == id && x.proposed)
+    }
+
+    /// Proposals still waiting for their grade, today's included.
+    pub fn open_proposals(&self) -> usize {
+        self.entries.iter().filter(|e| e.proposed && e.outcome.is_none()).count()
+    }
+
+    /// Add this cycle's evaluations. A proposed entry is a snapshot and is never overwritten;
+    /// an unproposed, ungraded one is replaced by the newer evaluation of the same day. Returns
+    /// the entries that became new proposals (to be saved to the history).
+    pub fn merge(&mut self, evaluated: &[Entry]) -> Vec<Entry> {
+        let mut new_props = vec![];
+        for e in evaluated {
+            match self.entries.iter_mut().find(|x| x.id == e.id) {
+                Some(old) if old.proposed || old.outcome.is_some() => {}
+                Some(old) => {
+                    *old = e.clone();
+                    if e.proposed {
+                        new_props.push(e.clone());
+                    }
+                }
+                None => {
+                    self.entries.push(e.clone());
+                    if e.proposed {
+                        new_props.push(e.clone());
+                    }
+                }
+            }
+        }
+        new_props
     }
 
     /// Snapshot of the pool's track record right now.
@@ -584,9 +632,19 @@ impl Pool {
         self.set(Role::Quant, false, if self.model.read().map(|m| m.is_some()).unwrap_or(false) { "scored candidates" } else { "waiting for first training" });
         self.set(Role::NewsAnalyst, false, "scored candidates");
 
-        // Risk Manager: open-risk cap across today's proposals, strongest first.
-        evaluated.sort_by(|a, b| b.confidence.abs().partial_cmp(&a.confidence.abs()).unwrap());
-        let open_now = self.jr().entries.iter().filter(|e| e.proposed && e.outcome.is_none() && ny_day(e.created) != ny_day(now())).count();
+        // Risk Manager: open-risk cap across every ungraded proposal (today's too), strongest
+        // first. A stock proposed earlier today keeps that proposal and is not proposed again.
+        evaluated.sort_by(|a, b| b.confidence.abs().partial_cmp(&a.confidence.abs()).unwrap_or(std::cmp::Ordering::Equal));
+        let open_now = {
+            let j = self.jr();
+            for e in evaluated.iter_mut().filter(|e| e.proposed) {
+                if let Some(p) = j.proposed(&e.id) {
+                    e.proposed = false;
+                    e.vetoes.push(format!("already proposed today ({} {})", p.side, p.proposal_id.as_deref().unwrap_or(&p.id)));
+                }
+            }
+            j.open_proposals()
+        };
         let mut slots = cfg.pool.max_open.saturating_sub(open_now);
         for e in evaluated.iter_mut() {
             if e.proposed {
@@ -601,36 +659,52 @@ impl Pool {
         let approved = evaluated.iter().filter(|e| e.proposed).count();
         self.set(Role::RiskManager, false, format!("{approved} approved of {}", evaluated.len()));
 
-        // Strategist (Claude): explain the approved ones.
+        // Strategist (Claude): explain the approved ones. Through the LLM gateway when the app
+        // runs one (Batch priority, its concurrency limit and budget), all at once and off the
+        // worker slots; the thesis is commentary and changes no number of the proposal.
         if cfg.pool.use_claude {
-            for e in evaluated.iter_mut().filter(|e| e.proposed) {
-                let opts = crate::ai::AiOptions::background_from_cfg(&cfg.ai);
-                let ctx = serde_json::json!({ "proposal": &e, "note": "Votes are from a rule-based technician, a random-forest model (probabilities vs base rates) and a news/sentiment analyst, weighted by each agent's track record." });
+            let note = "Votes are from a rule-based technician, a random-forest model (probabilities vs base rates) and a news/sentiment analyst, weighted by each agent's track record.";
+            let gw = crate::llm_gateway::global();
+            let asks = evaluated.iter().enumerate().filter(|(_, e)| e.proposed).map(|(i, e)| {
+                let ctx = serde_json::json!({ "proposal": e, "note": note });
                 let q = format!("Our agent pool proposes a {} trade in {}. Interpret the votes and model outputs, check for anything the agents missed, and say whether you agree.", e.side, e.symbol);
-                match self.on_worker(crate::ai::analyze(self.sc.http(), &opts, None, &ctx, &q)).await {
+                let (gw, http, opts, sym) = (gw.clone(), self.sc.http().clone(), crate::ai::AiOptions::background_from_cfg(&cfg.ai), e.symbol.clone());
+                async move {
+                    let r = match gw {
+                        Some(g) => {
+                            let user = format!("{q}\n\nLive data:\n```json\n{}\n```", serde_json::to_string_pretty(&ctx).unwrap_or_default());
+                            let req = crate::llm_gateway::LlmRequest { priority: crate::llm_gateway::Priority::Batch, ..crate::llm_gateway::LlmRequest::tag("strategist", &sym, ctx, crate::ai::ANALYST_SYSTEM, user) };
+                            g.ask(&req).await.ok_or_else(|| anyhow::anyhow!("no answer (timeout, budget or no AI provider)"))
+                        }
+                        None => crate::ai::analyze(&http, &opts, None, &ctx, &q).await,
+                    };
+                    (i, r)
+                }
+            });
+            for (i, r) in futures::future::join_all(asks).await {
+                match r {
                     Ok(rep) => {
-                        e.claude_verdict = Some(rep.verdict.clone());
-                        e.thesis = Some(rep.text);
+                        evaluated[i].claude_verdict = Some(rep.verdict.clone());
+                        evaluated[i].thesis = Some(rep.text);
                     }
                     Err(err) => self.log(format!("Strategist: {err:#}")),
                 }
             }
         }
 
-        // Journal: one entry per symbol per day (latest evaluation wins while unresolved).
-        {
+        // Approved ones become proposals: an immutable id, snapshotted now.
+        for e in evaluated.iter_mut().filter(|e| e.proposed) {
+            e.proposal_id = Some(format!("{}:{}", e.id, crate::bus::new_id()));
+        }
+        // Journal: one entry per symbol per day (latest evaluation wins until it is proposed).
+        let new_props = {
             let mut j = self.jr();
-            for e in &evaluated {
-                if let Some(old) = j.entries.iter_mut().find(|x| x.id == e.id && x.outcome.is_none()) {
-                    let keep_proposed = old.proposed;
-                    *old = e.clone();
-                    // Once proposed today, keep it proposed so it gets graded.
-                    old.proposed |= keep_proposed;
-                } else if !j.entries.iter().any(|x| x.id == e.id) {
-                    j.entries.push(e.clone());
-                }
-            }
+            let n = j.merge(&evaluated);
             let _ = j.save();
+            n
+        };
+        for e in &new_props {
+            save_proposal(e);
         }
         for e in evaluated.iter().filter(|e| e.proposed) {
             self.log(format!("PROPOSAL {} {} conf {:.2}: {} sh, entry {:.2} stop {:.2} target {:.2}", e.side, e.symbol, e.confidence, e.shares, e.entry, e.stop, e.target));
@@ -653,10 +727,16 @@ impl Pool {
         self.act(Role::Quant, "vote", format!("{sym} {:+.2}: {}", quant.score, quant.note));
         self.act(Role::NewsAnalyst, "vote", format!("{sym} {:+.2}: {} ({} headlines read)", news.score, news.note, r.news.len()));
         let votes = vec![tech, quant, news];
+        // Weights for this context (role × US session phase × market regime) once it has
+        // enough graded calls, else the global weights.
+        let created = now();
+        let regime = crate::regime::current(crate::market::Market::Us, created).label.key().to_string();
+        let ctx = context_key(crate::clock::phase_at(crate::market::Market::Us, created), &regime);
+        let ctx_rows = crate::store::weights();
         let (wsum, num) = {
             let j = self.jr();
             votes.iter().fold((0.0, 0.0), |(w, n), v| {
-                let wt = j.weight(v.role);
+                let wt = pick_weight(&ctx_rows, &role_key(v.role), &ctx, j.weight(v.role));
                 (w + wt, n + wt * v.score)
             })
         };
@@ -718,10 +798,10 @@ impl Pool {
         } else {
             self.act(Role::RiskManager, "decide", format!("{sym}: pass (confidence {:.2}) · {}", conf, vetoes.join("; ")));
         }
-        let created = now();
         let symbol = bare(&r.ticker);
         Entry {
             id: format!("{}:{}", symbol, ny_day(created)),
+            proposal_id: None,
             created,
             symbol,
             ticker: r.ticker.clone(),
@@ -744,6 +824,8 @@ impl Pool {
             claude_verdict: None,
             outcome: None,
             learned: false,
+            regime,
+            intraday_done: false,
         }
     }
 
@@ -769,10 +851,43 @@ impl Pool {
                     format!("Graded {} from {}: {} · long {:+.1}R / short {:+.1}R{}", e.symbol, ny_day(e.created), o.result, o.r_long, o.r_short, if e.proposed { format!(" · our {} call {}", e.side, if (if e.side == "LONG" { o.r_long } else { o.r_short }) > 0.0 { "was RIGHT" } else { "was wrong" }) } else { String::new() }),
                 );
                 self.count(|f| f.graded += 1);
+                if e.proposed {
+                    save_outcome(&e, &o);
+                }
                 let mut j = self.jr();
                 if let Some(x) = j.entries.iter_mut().find(|x| x.id == e.id) {
                     x.outcome = Some(o);
                     graded += 1;
+                }
+            }
+        }
+        // Intraday grades of proposals (30 minutes, 60 minutes, flat by the close), once their
+        // session is over.
+        let due: Vec<Entry> = self.jr().entries.iter().filter(|e| e.proposal_id.is_some() && !e.intraday_done).cloned().collect();
+        for e in due {
+            let t = now();
+            if !intraday_ready(e.created, t) {
+                continue;
+            }
+            let mut done = t - e.created > 6 * 86_400;
+            if !done {
+                let ysym = crate::bars::yahoo_symbol(&e.ticker);
+                let mut b = crate::store::load_bars(&ysym, "5m");
+                if grade_intraday(&e, &b).is_none() {
+                    if let Ok(f) = self.on_worker(bars::fetch_range(self.sc.http(), &e.ticker, "5m", "5d")).await {
+                        b = f;
+                    }
+                }
+                if let Some(grades) = grade_intraday(&e, &b) {
+                    for (h, r) in grades {
+                        save_intraday(&e, h, r, t);
+                    }
+                    done = true;
+                }
+            }
+            if done {
+                if let Some(x) = self.jr().entries.iter_mut().find(|x| x.id == e.id) {
+                    x.intraday_done = true;
                 }
             }
         }
@@ -783,16 +898,38 @@ impl Pool {
         {
             let mut j = self.jr();
             let mut updates: Vec<(Role, f64, bool, f64)> = vec![];
+            let mut ctx_updates: Vec<(String, String, f64)> = vec![];
             for e in j.entries.iter_mut().filter(|e| e.outcome.is_some() && !e.learned) {
                 let o = e.outcome.as_ref().unwrap();
+                let ctx = context_key(crate::clock::phase_at(crate::market::Market::Us, e.created), if e.regime.is_empty() { "unknown" } else { &e.regime });
                 for v in &e.votes {
                     if v.score.abs() < 0.1 {
                         continue;
                     }
                     let r = if v.score > 0.0 { o.r_long } else { o.r_short };
-                    updates.push((v.role, v.score.abs() * (r / 2.0).clamp(-1.0, 1.0), r > 0.0, r));
+                    let gain = v.score.abs() * (r / 2.0).clamp(-1.0, 1.0);
+                    updates.push((v.role, gain, r > 0.0, r));
+                    ctx_updates.push((role_key(v.role), ctx.clone(), gain));
                 }
                 e.learned = true;
+            }
+            // Contextual weights in the history's agent_weights table (decaying, see
+            // `decayed_weight`), plus each role's decayed global row ("all").
+            if !ctx_updates.is_empty() {
+                let mut rows = crate::store::weights();
+                let t = now();
+                for (role, ctx, gain) in ctx_updates {
+                    for c in [ctx.as_str(), "all"] {
+                        let cur = rows.iter().find(|w| w.role == role && w.context == c).map(|w| (w.w, w.n)).unwrap_or((1.0, 0));
+                        let (w, n) = decayed_weight(cur.0, cur.1, gain, eta);
+                        let row = crate::store::AgentWeight { role: role.clone(), context: c.to_string(), w, n, updated: t };
+                        crate::store::set_weight(&row);
+                        match rows.iter_mut().find(|x| x.role == role && x.context == c) {
+                            Some(x) => *x = row,
+                            None => rows.push(row),
+                        }
+                    }
+                }
             }
             let n_updates = updates.len();
             for (role, gain, ok, r) in updates {
@@ -891,6 +1028,167 @@ impl Pool {
     }
 }
 
+/// Horizon of a pool proposal: graded over [`HORIZON`] daily bars.
+pub fn horizon() -> String {
+    format!("{HORIZON}d")
+}
+
+/// Save a new proposal to the history's `proposals` table and announce it on the bus.
+fn save_proposal(e: &Entry) {
+    let Some(id) = e.proposal_id.clone() else { return };
+    crate::store::insert_proposal(&crate::store::ProposalRow {
+        id: id.clone(),
+        ts: e.created,
+        symbol: e.ticker.clone(),
+        side: e.side.clone(),
+        entry: e.entry,
+        stop: e.stop,
+        target: e.target,
+        horizon: horizon(),
+        source: "pool".into(),
+        votes: serde_json::to_value(&e.votes).unwrap_or_default(),
+        status: "open".into(),
+    });
+    crate::bus::emit(
+        "pool",
+        Some(&e.ticker),
+        crate::bus::Event::Proposal { id, side: e.side.clone(), entry: e.entry, stop: e.stop, target: e.target, confidence: e.confidence, source: "pool".into() },
+    );
+}
+
+/// Save a proposal's grade to the history's `outcomes` table and announce it on the bus.
+fn save_outcome(e: &Entry, o: &Outcome) {
+    let Some(id) = e.proposal_id.clone() else { return };
+    let r = if e.side == "LONG" { o.r_long } else { o.r_short };
+    let row = crate::store::OutcomeRow { proposal_id: id.clone(), horizon: horizon(), graded_ts: o.resolved_at, r, hit: r > 0.0 };
+    if crate::store::insert_outcome(&row) {
+        crate::store::set_proposal_status(&id, "graded");
+    }
+    crate::bus::emit("pool", Some(&e.ticker), crate::bus::Event::OutcomeGraded { proposal_id: id, horizon: row.horizon, r, hit: row.hit });
+}
+
+/// Save one intraday grade (`horizon` "30m", "60m" or "close") to the `outcomes` table.
+fn save_intraday(e: &Entry, horizon: &str, r: f64, t: i64) {
+    let Some(id) = e.proposal_id.clone() else { return };
+    let r = (r * 100.0).round() / 100.0;
+    let row = crate::store::OutcomeRow { proposal_id: id.clone(), horizon: horizon.into(), graded_ts: t, r, hit: r > 0.0 };
+    crate::store::insert_outcome(&row);
+    crate::bus::emit("pool", Some(&e.ticker), crate::bus::Event::OutcomeGraded { proposal_id: id, horizon: row.horizon, r, hit: row.hit });
+}
+
+/// Intraday horizons: name and 5-minute bars (None = to the close).
+pub const INTRADAY: [(&str, Option<usize>); 3] = [("30m", Some(6)), ("60m", Some(12)), ("close", None)];
+
+/// Can a proposal made at `created` be graded intraday at `now`? Once its New York session
+/// (the session of its date, or the next one when made after the close) is over.
+pub fn intraday_ready(created: i64, now: i64) -> bool {
+    let mk = crate::market::Market::Us;
+    let day = mk.at(created).date_naive();
+    let close = crate::ml::session_close(mk, created);
+    if !mk.trading_day(day) || created >= close {
+        // Nothing to grade on that date: the grade covers the date only, so it is "ready" (and
+        // comes out empty) once the date is over.
+        return now >= close;
+    }
+    now >= close + 15 * 60
+}
+
+/// Grade a proposal over the intraday horizons on its New York session's 5-minute bars:
+/// entry at the open of the first regular bar starting at or after the proposal, the
+/// proposal's stop and target (stop first when one bar touches both), else the last close
+/// inside the horizon (cut at the session close). R uses the planned risk |entry − stop|.
+/// None when the bars don't cover the session; an empty list when the proposal came after
+/// that day's last bar.
+pub fn grade_intraday(e: &Entry, bars5: &[Bar]) -> Option<Vec<(&'static str, f64)>> {
+    use chrono::Timelike;
+    let mk = crate::market::Market::Us;
+    let day = mk.at(e.created).date_naive();
+    let close_m = mk.close_on(day);
+    let sess: Vec<&Bar> = bars5
+        .iter()
+        .filter(|b| {
+            let d = mk.at(b.t);
+            let m = d.hour() * 60 + d.minute();
+            d.date_naive() == day && m >= mk.open_min() && m < close_m
+        })
+        .collect();
+    // The day's last bar must be there (the session is fully in the data).
+    let last = sess.last()?;
+    let d = mk.at(last.t);
+    if d.hour() * 60 + d.minute() + 5 < close_m {
+        return None;
+    }
+    let Some(k0) = sess.iter().position(|b| b.t >= e.created) else { return Some(vec![]) };
+    let long = e.side == "LONG";
+    let risk = (e.entry - e.stop).abs();
+    if !(risk > 0.0) {
+        return Some(vec![]);
+    }
+    let entry = sess[k0].o;
+    let dir = if long { 1.0 } else { -1.0 };
+    let mut out = vec![];
+    for (name, n) in INTRADAY {
+        let end = n.map(|n| (k0 + n).min(sess.len())).unwrap_or(sess.len());
+        let mut exit = sess[end - 1].c;
+        for b in &sess[k0..end] {
+            let (hs, ht) = if long { (b.l <= e.stop, b.h >= e.target) } else { (b.h >= e.stop, b.l <= e.target) };
+            if hs {
+                exit = if long { b.o.min(e.stop) } else { b.o.max(e.stop) };
+                break;
+            }
+            if ht {
+                exit = e.target;
+                break;
+            }
+        }
+        out.push((name, (exit - entry) * dir / risk));
+    }
+    Some(out)
+}
+
+/// The context of a call: US session phase × regime label, e.g. "open_drive|trend".
+pub fn context_key(phase: crate::clock::SessionPhase, regime: &str) -> String {
+    let p = serde_json::to_value(phase).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+    format!("{p}|{regime}")
+}
+
+/// A role's key in the agent_weights table.
+pub fn role_key(r: Role) -> String {
+    format!("{r:?}")
+}
+
+/// Graded calls before a context's own weight is used instead of the global one.
+pub const MIN_CONTEXT_N: i64 = 20;
+/// Half-life of a weight's memory, in graded calls.
+pub const HALF_LIFE: f64 = 50.0;
+
+/// One multiplicative-weights step with exponential decay: the log-weight keeps
+/// 0.5^(1/HALF_LIFE) of its past and adds `eta × gain`, so a call's influence halves every
+/// [`HALF_LIFE`] graded calls. Weights stay in [0.2, 3].
+pub fn decayed_weight(w: f64, n: i64, gain: f64, eta: f64) -> (f64, i64) {
+    let keep = 0.5f64.powf(1.0 / HALF_LIFE);
+    let lw = keep * w.max(1e-9).ln() + eta * gain;
+    (lw.exp().clamp(0.2, 3.0), n + 1)
+}
+
+/// The weight to use for `role` in context `ctx`: the context's own once it has
+/// [`MIN_CONTEXT_N`] graded calls, else `global`.
+pub fn pick_weight(rows: &[crate::store::AgentWeight], role: &str, ctx: &str, global: f64) -> f64 {
+    rows.iter().find(|w| w.role == role && w.context == ctx && w.n >= MIN_CONTEXT_N).map(|w| w.w).unwrap_or(global)
+}
+
+/// Should the automatic pool cycle run in this US phase? Only on trading days, from the
+/// pre-market to the end of after hours (not overnight, weekends or holidays).
+pub fn cycle_due(us: crate::clock::SessionPhase) -> bool {
+    us.active()
+}
+
+/// Should the Learner grade now? Only on US trading days (new daily bars exist only then).
+pub fn learn_due(now: i64) -> bool {
+    let mk = crate::market::Market::Us;
+    mk.trading_day(mk.at(now).date_naive())
+}
+
 /// Grade an evaluation with the same barriers the model is trained on.
 pub fn grade(e: &Entry, bars: &[Bar]) -> Option<Outcome> {
     let start = bars.iter().position(|b| b.t > e.created)?;
@@ -955,10 +1253,76 @@ mod tests {
     use super::*;
     fn entry(side: &str, created: i64) -> Entry {
         Entry {
-            id: "X".into(), created, symbol: "X".into(), ticker: "X".into(), side: side.into(), close: 100.0, atr: 2.0,
+            id: "X".into(), proposal_id: None, created, symbol: "X".into(), ticker: "X".into(), side: side.into(), close: 100.0, atr: 2.0,
             entry: 100.0, stop: 98.0, target: 104.0, shares: 10, risk_usd: 20.0, confidence: 0.5, votes: vec![], proposed: true,
             vetoes: vec![], why: vec![], p_long: None, p_short: None, thesis: None, claude_verdict: None, outcome: None, learned: false,
+            regime: String::new(), intraday_done: false,
         }
+    }
+
+    #[test]
+    fn intraday_grades_at_30_60_minutes_and_the_close() {
+        use chrono::TimeZone;
+        let ny = |h: u32, m: u32| chrono_tz::America::New_York.with_ymd_and_hms(2026, 12, 17, h, m, 0).unwrap().timestamp();
+        let open = ny(9, 30);
+        // Rises 0.05 a bar from 100 all day; the proposal (entry 100, stop 98, target 104, so
+        // 2.00 of risk) is made at 10:02 and enters at the open of the 10:05 bar.
+        let b: Vec<Bar> = (0..78).map(|k| {
+            let o = 100.0 + 0.05 * k as f64;
+            Bar { t: open + k * 300, o, h: o + 0.06, l: o - 0.01, c: o + 0.05, v: 1e5 }
+        }).collect();
+        let mut e = entry("LONG", ny(10, 2));
+        e.proposal_id = Some("p".into());
+        let g = grade_intraday(&e, &b).unwrap();
+        // Enters at the 10:05 bar (k = 7): open 100.35. 30m = 6 bars → close of k = 12 = 100.65.
+        assert_eq!(g[0].0, "30m");
+        assert!((g[0].1 - (100.65 - 100.35) / 2.0).abs() < 1e-9, "{g:?}");
+        assert!((g[1].1 - (100.95 - 100.35) / 2.0).abs() < 1e-9, "{g:?}");
+        // To the close: k = 77 closes at 103.9; target 104 is never touched.
+        assert_eq!(g[2].0, "close");
+        assert!((g[2].1 - (103.90 - 100.35) / 2.0).abs() < 1e-9, "{g:?}");
+        // A short with its stop at 102 is stopped when the rise reaches it.
+        let mut s = entry("SHORT", ny(10, 2));
+        s.stop = 102.0;
+        s.target = 96.0;
+        let g = grade_intraday(&s, &b).unwrap();
+        assert!((g[2].1 - (100.35 - 102.0) / 2.0).abs() < 1e-9, "{g:?}");
+        // Incomplete session: not graded yet.
+        assert!(grade_intraday(&e, &b[..40]).is_none());
+        // Ready only after the close (+15 minutes).
+        assert!(!intraday_ready(ny(10, 2), ny(15, 0)));
+        assert!(intraday_ready(ny(10, 2), ny(16, 15)));
+    }
+
+    #[test]
+    fn contextual_weights_decay_and_fall_back() {
+        use crate::store::AgentWeight;
+        // Fifty wins then fifty losses: the losses pull the weight back below where the wins
+        // alone had it (old evidence fades).
+        let (mut w, mut n) = (1.0, 0);
+        for _ in 0..50 {
+            (w, n) = decayed_weight(w, n, 0.5, 0.15);
+        }
+        let high = w;
+        assert!(high > 1.5, "{high}");
+        for _ in 0..50 {
+            (w, n) = decayed_weight(w, n, -0.5, 0.15);
+        }
+        assert!(w < 1.0 && n == 100, "{w}");
+        // With no new evidence the log-weight halves in 50 calls.
+        let (mut x, mut k) = (2.0f64, 0);
+        for _ in 0..50 {
+            (x, k) = decayed_weight(x, k, 0.0, 0.15);
+        }
+        assert!((x.ln() - 2.0f64.ln() / 2.0).abs() < 1e-9);
+        let rows = vec![
+            AgentWeight { role: "Quant".into(), context: "midday|chop".into(), w: 0.4, n: 25, updated: 0 },
+            AgentWeight { role: "Quant".into(), context: "open_drive|trend".into(), w: 2.0, n: 19, updated: 0 },
+        ];
+        assert_eq!(pick_weight(&rows, "Quant", "midday|chop", 1.1), 0.4);
+        assert_eq!(pick_weight(&rows, "Quant", "open_drive|trend", 1.1), 1.1);
+        assert_eq!(pick_weight(&rows, "Technician", "midday|chop", 0.9), 0.9);
+        assert_eq!(context_key(crate::clock::SessionPhase::OpenDrive, "trend"), "open_drive|trend");
     }
     fn bars(closes: &[f64]) -> Vec<Bar> {
         closes.iter().enumerate().map(|(i, c)| Bar { t: 1000 + i as i64 * 86_400, o: *c, h: c + 0.5, l: c - 0.5, c: *c, v: 1e6 }).collect()
@@ -975,5 +1339,58 @@ mod tests {
         // Too early and no barrier touched: not graded yet.
         let flat = bars(&[100.0, 100.2, 99.9]);
         assert!(grade(&entry("LONG", 500), &flat).is_none());
+    }
+
+    #[test]
+    fn proposals_are_frozen_and_count_against_the_cap() {
+        let mut j = Journal::default();
+        let mut first = entry("LONG", 500);
+        first.id = "X:2026-12-17".into();
+        first.proposal_id = Some("X:2026-12-17:a".into());
+        let new = j.merge(std::slice::from_ref(&first));
+        assert_eq!(new.len(), 1);
+        assert_eq!(j.open_proposals(), 1);
+        // A later cycle the same day: the proposal is not overwritten.
+        let mut later = first.clone();
+        later.entry = 150.0;
+        later.side = "SHORT".into();
+        later.proposal_id = Some("X:2026-12-17:b".into());
+        assert!(j.merge(std::slice::from_ref(&later)).is_empty());
+        assert_eq!(j.entries.len(), 1);
+        assert_eq!(j.entries[0].entry, 100.0);
+        assert_eq!(j.entries[0].side, "LONG");
+        assert_eq!(j.entries[0].proposal_id.as_deref(), Some("X:2026-12-17:a"));
+        assert!(j.proposed("X:2026-12-17").is_some());
+        // An unproposed evaluation is replaced by a newer one, and can become a proposal.
+        let mut y = entry("LONG", 600);
+        y.id = "Y:2026-12-17".into();
+        y.proposed = false;
+        j.merge(std::slice::from_ref(&y));
+        y.proposed = true;
+        y.proposal_id = Some("Y:2026-12-17:c".into());
+        y.entry = 101.0;
+        assert_eq!(j.merge(std::slice::from_ref(&y)).len(), 1);
+        assert_eq!(j.entries.len(), 2);
+        assert_eq!(j.entries[1].entry, 101.0);
+        assert_eq!(j.open_proposals(), 2);
+        // Old journals (no proposal_id) still load.
+        let old = r#"{"entries":[],"weights":{},"stats":{}}"#;
+        assert!(serde_json::from_str::<Journal>(old).is_ok());
+    }
+
+    #[test]
+    fn pool_runs_only_on_trading_days() {
+        use crate::clock::{phase_at, SessionPhase};
+        use crate::market::Market;
+        use chrono::TimeZone;
+        let t = |d, h| chrono_tz::America::New_York.with_ymd_and_hms(2026, 12, d, h, 0, 0).unwrap().timestamp();
+        assert!(cycle_due(phase_at(Market::Us, t(17, 10))));
+        assert!(cycle_due(SessionPhase::Premarket));
+        assert!(!cycle_due(phase_at(Market::Us, t(17, 23))));
+        assert!(!cycle_due(phase_at(Market::Us, t(19, 10))));
+        assert!(!cycle_due(phase_at(Market::Us, t(25, 10))));
+        assert!(learn_due(t(17, 18)));
+        assert!(!learn_due(t(20, 12)));
+        assert!(!learn_due(t(25, 12)));
     }
 }

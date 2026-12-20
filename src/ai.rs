@@ -74,6 +74,7 @@ pub struct AiReport {
 /// Model used for background agents when none is set (Anthropic provider).
 pub const BACKGROUND_MODEL: &str = "claude-haiku-5-5";
 
+#[derive(Clone)]
 pub struct AiOptions {
     /// Provider id from [`PROVIDERS`] ("anthropic", "openai", "ollama", "custom", …).
     pub provider: String,
@@ -88,6 +89,11 @@ pub struct AiOptions {
     pub cache_hours: f64,
     /// Daily budget in US$ for background calls (0 = no limit).
     pub budget_usd: f64,
+    /// What the call is for, as logged in `ai_calls` ("" = "background" or "user").
+    pub purpose: String,
+    /// Cache key to use instead of a hash of the prompts (set by callers whose prompts carry
+    /// timestamps, so the same features hit the cache).
+    pub cache_key: Option<String>,
 }
 
 impl Default for AiOptions {
@@ -101,6 +107,8 @@ impl Default for AiOptions {
             background: false,
             cache_hours: 0.0,
             budget_usd: 0.0,
+            purpose: String::new(),
+            cache_key: None,
         }
     }
 }
@@ -117,6 +125,8 @@ impl AiOptions {
             background: false,
             cache_hours: c.cache_hours.max(0.0),
             budget_usd: c.daily_budget_usd.max(0.0),
+            purpose: String::new(),
+            cache_key: None,
         }
     }
 
@@ -264,14 +274,24 @@ fn cache_key(opts: &AiOptions, system: &str, user: &str) -> String {
 /// Run one system + user prompt through the chosen provider: reuses an identical recent answer,
 /// holds background calls once the daily budget is spent, and records every call and its
 /// estimated cost in the permanent history.
+///
+/// The budget check is a reservation ([`crate::llm_gateway::budget`]): the call's estimated
+/// cost is reserved under a lock before it goes out and settled with the real cost after, so
+/// concurrent calls cannot all pass a check made before any of them recorded its spend.
 pub async fn complete(http: &reqwest::Client, opts: &AiOptions, system: &str, user: &str) -> Result<AiReport> {
-    let purpose = if opts.background { "background" } else { "user" };
-    let key = cache_key(opts, system, user);
+    let purpose = if !opts.purpose.is_empty() {
+        opts.purpose.clone()
+    } else if opts.background {
+        "background".to_string()
+    } else {
+        "user".to_string()
+    };
+    let key = opts.cache_key.clone().unwrap_or_else(|| cache_key(opts, system, user));
     if opts.cache_hours > 0.0 {
         if let Some(mut r) = crate::store::ai_cache_get(&key, (opts.cache_hours * 3600.0) as i64).and_then(|s| serde_json::from_str::<AiReport>(&s).ok()) {
             r.cached = true;
             crate::store::record_ai(&crate::store::AiCall {
-                purpose: purpose.into(),
+                purpose: purpose.clone(),
                 provider: opts.provider.clone(),
                 model: r.model.clone(),
                 cached: true,
@@ -282,19 +302,25 @@ pub async fn complete(http: &reqwest::Client, opts: &AiOptions, system: &str, us
             return Ok(r);
         }
     }
-    if opts.background && opts.budget_usd > 0.0 {
-        let (spent, _) = crate::store::ai_spend_today();
-        if spent >= opts.budget_usd {
-            bail!(
-                "Today's AI budget for background agents (US${:.2}) is used up (about US${spent:.2} spent). They pause until midnight; raise the budget in Settings › AI.",
+    let reservation = if opts.background && opts.budget_usd > 0.0 {
+        let est = crate::llm_gateway::estimate_call_cost(&opts.model, system, user);
+        match crate::llm_gateway::budget().reserve(opts.budget_usd, est) {
+            Ok(r) => Some(r),
+            Err(spent) => bail!(
+                "Today's AI budget for background agents (US${:.2}) is used up (about US${spent:.2} spent or reserved). They pause until midnight; raise the budget in Settings › AI.",
                 opts.budget_usd
-            );
+            ),
         }
-    }
+    } else {
+        None
+    };
     let mut r = complete_uncached(http, opts, system, user).await?;
     r.cost_usd = estimate_cost(&r);
+    if let Some(res) = reservation {
+        res.settle(r.cost_usd);
+    }
     crate::store::record_ai(&crate::store::AiCall {
-        purpose: purpose.into(),
+        purpose,
         provider: opts.provider.clone(),
         model: r.model.clone(),
         input_tokens: r.input_tokens,
@@ -456,7 +482,7 @@ pub async fn test_connection(http: &reqwest::Client, opts: &AiOptions) -> Result
     Ok((format!("{} · {}", r.model, r.text.lines().next().unwrap_or("").chars().take(80).collect::<String>()), t.elapsed().as_secs_f64()))
 }
 
-const ANALYST_SYSTEM: &str = "You are a disciplined equity trading analyst working inside tvscan, a scanner for S&P 500 and \
+pub const ANALYST_SYSTEM: &str = "You are a disciplined equity trading analyst working inside tvscan, a scanner for S&P 500 and \
 NASDAQ-100 stocks. You receive a live data snapshot (price, indicators, a rule-based breakout signal, support/resistance, \
 avoid zones, headlines, analyst consensus). Check what investors and analysts are currently saying with web search when it \
 is available, and cite what you use. Be concrete and brief. Never claim certainty; this is research, not financial advice. \
@@ -528,7 +554,14 @@ pub async fn analyze(
         system.push_str(&format!("\n\nAlso apply this installed Claude skill ({name}) where it fits:\n\n{body}"));
     }
     let user = format!("{question}\n\nLive data:\n```json\n{}\n```", serde_json::to_string_pretty(context)?);
-    complete(http, opts, &system, &user).await
+    // Key the cache on the features, not on the clock: `as_of` and headline ages change every
+    // call and would make every request a miss.
+    let mut o = AiOptions { cache_key: opts.cache_key.clone(), ..opts.clone() };
+    if o.cache_key.is_none() {
+        let feats = crate::llm_gateway::feature_hash(context);
+        o.cache_key = Some(cache_key(opts, &system, &format!("{question}\u{0}{feats}")));
+    }
+    complete(http, &o, &system, &user).await
 }
 
 async fn call_api(http: &reqwest::Client, cred: &Credential, opts: &AiOptions, system: &str, user: &str) -> Result<AiReport> {

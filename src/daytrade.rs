@@ -141,6 +141,15 @@ pub struct DayCfg {
     /// After-hours risk as a share of the normal risk per trade (0.5 = half).
     pub ah_risk_scale: f64,
     pub ah_target_r: f64,
+    /// EXPERIMENTAL, off by default (needs an IBKR paper test first): never naked while
+    /// closing. The bracket's stop and target go out in a named one-cancels-all group and
+    /// every close joins it, so the stop keeps working until the close has filled; while
+    /// closing no group member is ever cancelled (cancelling one cancels them all), a close is
+    /// re-priced by modifying it under the same order id. Not yet verified at IBKR: whether a
+    /// caller-named group is kept on bracket legs (TWS may group them by the parent's permId)
+    /// and whether a fill reduces the stop share for share. Off: the old way (cancel the stop
+    /// and target, then close).
+    pub keep_stop_while_closing: bool,
 }
 
 impl Default for DayCfg {
@@ -181,6 +190,7 @@ impl Default for DayCfg {
             ah_flat_by: "18:30".into(),
             ah_risk_scale: 0.5,
             ah_target_r: 2.0,
+            keep_stop_while_closing: false,
         }
     }
 }
@@ -252,6 +262,40 @@ impl Setup {
     pub fn trend(&self) -> bool {
         !matches!(self, Setup::GapFade | Setup::AhEarnings)
     }
+    /// What kind of entry it is, for the time-of-day and regime rules.
+    pub fn kind(&self) -> crate::clock::StrategyKind {
+        use crate::clock::StrategyKind as K;
+        match self {
+            Setup::Orb | Setup::GapGo | Setup::VwapPullback => K::Momentum,
+            Setup::GapFade => K::MeanReversion,
+            Setup::AhEarnings => K::ExtendedHours,
+        }
+    }
+}
+
+/// Why an entry of `setup` can't go out at `now` under the clock's time-of-day and event rules
+/// and the market regime; None when it can.
+pub fn entry_blocked(setup: Setup, mk: crate::market::Market, now: i64, regime: &crate::regime::Regime) -> Option<String> {
+    let kind = setup.kind();
+    if let Some(e) = crate::calendar::blackout(now, crate::calendar::BLACKOUT_S) {
+        return Some(format!("no entries within 15 minutes of the {} ({})", e.kind.label(), e.date));
+    }
+    if !crate::clock::entries_allowed_at(mk, now, kind) {
+        return Some(format!("no {} entries in the {} phase", setup.label().to_lowercase(), crate::clock::phase_at(mk, now).label()));
+    }
+    crate::regime::allows(mk, regime, kind).err()
+}
+
+/// The gates that can change while an entry waits on the agents, checked again at `t` (the
+/// time the order would go): [`entry_blocked`] and the kill switch / daily halt.
+pub fn stale_gate(setup: Setup, mk: crate::market::Market, t: i64) -> Option<String> {
+    if let Some(why) = entry_blocked(setup, mk, t, &crate::regime::current(mk, t)) {
+        return Some(why);
+    }
+    if let Some(k) = crate::risk::killed() {
+        return Some(format!("kill switch: {}", k.describe()));
+    }
+    crate::risk::RiskDay::load().halted_for(mk, t).map(|h| format!("risk manager: {h}"))
 }
 
 /// Per-bar values for a run of regular-session 5-minute bars.
@@ -573,12 +617,14 @@ pub struct BtStats {
     pub passed: bool,
 }
 
-/// Slippage per side (fraction of price) and commission per share used in the backtest.
+/// Slippage per side (fraction of price) used in the backtest. Commission and stop slippage
+/// come from [`crate::fills::FillModel`]: IBKR's $0.005 a share (at least $1 an order) and
+/// stops filled max(1 tick, 0.05 × 5-minute ATR) worse than the stop.
 const SLIP: f64 = 0.0005;
-const COMM: f64 = 0.0035;
 
-/// One simulated trade: entry at the next bar's open, stop first when a bar hits both, a time
-/// stop, and out at the close of the bar that reaches `flat_by`. Result in R after costs.
+/// One simulated trade: entry at the next bar's open, stop first when a bar hits both (the
+/// entry bar included), a time stop, and out at the close of the bar that reaches `flat_by`.
+/// Result in R after costs.
 pub fn simulate(b: &[Bar], p: &Prep, i: usize, sig: &Sig, time_stop_bars: usize, flat_by: u32) -> Option<f64> {
     let j0 = i + 1;
     if j0 >= b.len() || p.day[j0] != p.day[i] {
@@ -590,15 +636,17 @@ pub fn simulate(b: &[Bar], p: &Prep, i: usize, sig: &Sig, time_stop_bars: usize,
     if r <= 0.0 {
         return None;
     }
-    let cost = |exit: f64| fill * SLIP + exit * SLIP + 2.0 * COMM;
+    let fm = crate::fills::FillModel::default();
+    let mk = market();
+    let cost = |exit: f64| fill * SLIP + exit * SLIP + fm.commission_per_share(mk, fill) + fm.commission_per_share(mk, exit);
     let mut j = j0;
     loop {
         let x = &b[j];
         let hit_stop = if sig.long { x.l <= sig.stop } else { x.h >= sig.stop };
         let hit_tgt = if sig.long { x.h >= sig.target } else { x.l <= sig.target };
         let exit = if hit_stop {
-            // A gap through the stop fills at the open.
-            Some(if sig.long { x.o.min(sig.stop) } else { x.o.max(sig.stop) })
+            // A gap through the stop fills at the open; either way with slippage.
+            Some(fm.stop_fill(sig.long, sig.stop, x.o, fm.stop_slip(mk.tick(sig.stop), p.atr[j])))
         } else if hit_tgt {
             Some(sig.target)
         } else if ny_mins(x.t + BAR) >= flat_by || j + 1 >= b.len() || p.day[j + 1] != p.day[j] {
@@ -851,7 +899,9 @@ pub fn ah_simulate(day: &AhDay, i: usize, sig: &Sig, flat_by: u32) -> Option<f64
         };
         if let Some(e) = exit {
             let e = e * (1.0 - dir * AH_SLIP);
-            return Some(((e - fill) * dir - 2.0 * COMM) / r);
+            let fm = crate::fills::FillModel::default();
+            let comm = fm.commission_per_share(crate::market::Market::Us, fill) + fm.commission_per_share(crate::market::Market::Us, e);
+            return Some(((e - fill) * dir - comm) / r);
         }
     }
     None
@@ -968,6 +1018,23 @@ pub struct DayTrade {
     /// The protective stop-limit placed when its stop was gone outside trading hours (also in close_ids).
     #[serde(default)]
     pub protect_id: i32,
+    /// The one-cancels-all group the stop is in; closes join it, so the stop keeps working
+    /// until a close fills. Empty: trades from before 0.9.6, or the group was refused.
+    #[serde(default)]
+    pub oca: String,
+    /// Shares the working stop was placed for (0: `qty`, the bracket's stop) and the exit
+    /// shares already filled then: the stop covers what is held exactly while
+    /// `stop_qty + stop_base == entry shares` (the group's fills reduce it share for share).
+    #[serde(default)]
+    pub stop_qty: f64,
+    #[serde(default)]
+    pub stop_base: f64,
+    /// IBKR refused a close in the group: this trade closes the old way.
+    #[serde(default)]
+    pub oca_off: bool,
+    /// Shares of the last close sent (a re-price by modify keeps the order's size).
+    #[serde(default)]
+    pub close_qty: f64,
     #[serde(default)]
     pub client_id: i32,
     pub symbol: String,
@@ -1020,6 +1087,12 @@ pub struct DayTrade {
     pub mark: f64,
     pub why: String,
     pub reason: String,
+    /// The trigger price the entry was meant at (for slippage in the post-mortem).
+    #[serde(default)]
+    pub planned: f64,
+    /// What the LLM agents said at entry (catalyst gate, reviewer); empty = nothing.
+    #[serde(default)]
+    pub agent_note: String,
 }
 
 impl DayTrade {
@@ -1049,6 +1122,12 @@ pub struct Cand {
     pub tone: f64,
     pub signal: String,
     pub note: String,
+    /// Key levels for the session (src/levels.rs), one line.
+    #[serde(default)]
+    pub levels: String,
+    /// Picked by the Stocks-in-Play Scout this morning.
+    #[serde(default)]
+    pub in_play: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1077,7 +1156,19 @@ pub struct DayState {
     pub backtest: Vec<BtStats>,
     pub backtest_day: String,
     pub log: Vec<LogLine>,
+    /// Unix seconds of the last good read of IBKR and the last fresh prices for open trades,
+    /// for the watchdog.
+    #[serde(default)]
+    pub broker_at: i64,
+    #[serde(default)]
+    pub prices_at: i64,
+    /// The market regime when last checked (src/regime.rs), one line.
+    #[serde(default)]
+    pub regime: String,
 }
+
+/// Start of `DayState::halted` while the kill switch is on.
+const KILLED: &str = "kill switch on";
 
 /// A command from the desktop app (the web app sends its own straight to the engine).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1238,6 +1329,14 @@ pub struct DayTrader {
     last_reconcile: i64,
     /// Extended-hours 5-minute bars per stock (fetched, bars), for the after-hours window.
     ext: HashMap<String, (i64, Vec<Bar>)>,
+    /// The shared risk limits (`[risk]`), taken from the config on every pass.
+    pub risk: crate::risk::RiskCfg,
+    /// The IBKR account (NetLiq, P&L, day trades left), re-read every minute.
+    pub account: crate::risk::AccountWatch,
+    /// The LLM agents' settings (`[agents]`), taken from the config on every pass.
+    pub agents: crate::config::AgentsCfg,
+    /// Reviewer time left in this pass (reset every pass).
+    pub review: crate::agents::ReviewClock,
 }
 
 pub fn capital(cfg: &crate::config::Config) -> f64 {
@@ -1312,6 +1411,9 @@ pub enum Step {
     /// Outside the hours it can trade, shares are held with no stop working: place a GTC
     /// stop-limit for this many shares that works outside regular hours.
     Protect(f64),
+    /// Re-price this working close further through by modifying it (same order id): it is in
+    /// the stop's one-cancels-all group, and cancelling it would cancel the stop too.
+    Reprice(i32),
 }
 
 /// IBKR's view of one trade.
@@ -1364,15 +1466,23 @@ pub fn decide(t: &DayTrade, v: &View, now: i64, entry_timeout: i64, session: boo
         if v.parent_working {
             working.push(t.parent_id);
         }
-        if v.stop_working {
+        // Experimental (keep_stop_while_closing): a stop in the trade's one-cancels-all group
+        // that covers exactly what is held stays working while the close (which joins the
+        // group) is out. Cancelling any group member cancels them all, so then nothing in the
+        // group is cancelled: the target stays, and a stale close is re-priced by modify.
+        let paired = v.stop_working && stop_covers(t, v, closable);
+        if v.stop_working && !paired {
             working.push(t.stop_id);
         }
-        if v.target_working {
+        if v.target_working && !paired {
             working.push(t.target_id);
         }
         // A close order gets 20 seconds to fill before it is cancelled and sent again further through.
         let close_due = now - t.last_close >= 20;
         if !v.closes_working.is_empty() && close_due {
+            if paired && working.is_empty() {
+                return Step::Reprice(*v.closes_working.last().unwrap_or(&0));
+            }
             working.extend(v.closes_working.iter().copied());
         }
         if !working.is_empty() {
@@ -1417,6 +1527,67 @@ pub fn decide(t: &DayTrade, v: &View, now: i64, entry_timeout: i64, session: boo
         return Step::Confirm(Box::new(Step::BeginClose(format!("IBKR shows {} shares in the stock where the trade holds {held}: closed or reversed outside the Day Trader", v.net))));
     }
     Step::Wait
+}
+
+/// Does the trade's working stop share a one-cancels-all group with its closes and cover
+/// exactly the `closable` shares it holds? Then it is kept while closing.
+pub fn stop_covers(t: &DayTrade, v: &View, closable: f64) -> bool {
+    let held = (v.entry_q - v.exit_q).max(0.0);
+    let stop_qty = if t.stop_qty > 0.0 { t.stop_qty } else { t.qty };
+    !t.oca.is_empty() && !t.oca_off && closable >= 1.0 && (closable - held).abs() < 0.5 && (stop_qty + t.stop_base - v.entry_q).abs() < 0.5
+}
+
+/// How a close goes out.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CloseHow {
+    /// Joins the stop's one-cancels-all group: the stop keeps working until the close fills.
+    Join(String),
+    /// No stop is working: a fresh protective stop at `stop` goes out with the close in a new
+    /// group, so the shares are never without one while the close works.
+    WithStop { group: String, stop: f64 },
+    /// The old way: the close alone.
+    Plain,
+}
+
+/// How to send a close of `qty` shares (see [`CloseHow`]). Pure, so every case is tested.
+pub fn close_how(t: &DayTrade, v: &View, qty: f64, enabled: bool) -> CloseHow {
+    if !enabled || t.oca_off {
+        return CloseHow::Plain;
+    }
+    if v.stop_working {
+        // `decide` cancels a stop that doesn't cover the shares before any close, so one still
+        // working here covers them; without a group to join, send the close alone.
+        return if stop_covers(t, v, qty) { CloseHow::Join(t.oca.clone()) } else { CloseHow::Plain };
+    }
+    CloseHow::WithStop { group: format!("tvscan{}-{}-{}", t.client_id, t.parent_id, t.close_ids.len() + 1), stop: backstop(t) }
+}
+
+/// The close's order type and limit for its `attempt` (0, 1, ...) at last price `px`. Regular
+/// session: a limit 0.3% through, then 1%, then at market. Outside it, or for a close in a
+/// one-cancels-all group (re-priced by modify, which can't change the order type): limits
+/// 0.5% / 1% / 2% / 3% through (0.3% first in the regular session).
+pub fn close_price(long: bool, px: f64, attempt: u32, regular: bool, grouped: bool) -> (OrderType, Option<f64>) {
+    let thru = |p: f64| Some((px * if long { 1.0 - p } else { 1.0 + p } * 100.0).round() / 100.0);
+    match (regular, grouped) {
+        (true, false) => match attempt {
+            0 => (OrderType::Limit, thru(0.003)),
+            1 => (OrderType::Limit, thru(0.01)),
+            _ => (OrderType::Market, None),
+        },
+        (true, true) => (OrderType::Limit, thru([0.003, 0.01, 0.02, 0.03][attempt.min(3) as usize])),
+        (false, _) => (OrderType::Limit, thru([0.005, 0.01, 0.02, 0.03][attempt.min(3) as usize])),
+    }
+}
+
+/// Price for a fresh protective stop: the trade's stop, or 1% past the last price when that is
+/// already through it (a stop on the wrong side of the market would trigger at once).
+pub fn backstop(t: &DayTrade) -> f64 {
+    let px = if t.mark > 0.0 {
+        if t.long { t.stop.min(t.mark * 0.99) } else { t.stop.max(t.mark * 1.01) }
+    } else {
+        t.stop
+    };
+    (px * 100.0).round() / 100.0
 }
 
 impl DayTrader {
@@ -1548,6 +1719,9 @@ impl DayTrader {
             st.note_once(now, format!("ASX trading was switched, but open {} trades are managed first; the switch takes effect once they are closed.", mkt.name()));
         }
         let dc = &cfg.daytrade;
+        self.risk = cfg.risk.clone();
+        self.agents = cfg.agents.clone();
+        self.review = crate::agents::ReviewClock::new(&cfg.agents);
         let http = sc.http().clone();
         let today = ny_date(now).to_string();
         if st.day != today {
@@ -1561,6 +1735,29 @@ impl DayTrader {
             st.losers_in_row = 0;
         }
         st.updated = now;
+        // The kill switch and the account-wide daily halt (risk.rs): close every trade and
+        // open no new ones until it is lifted.
+        let stop_all = match crate::risk::killed() {
+            Some(k) => Some(format!("{KILLED} ({})", k.describe())),
+            None => crate::risk::RiskDay::load().halted_for(market(), now).map(|h| format!("risk manager: {h}")),
+        };
+        match &stop_all {
+            Some(why) => {
+                if st.trades.iter().any(|t| t.open && !t.closing) {
+                    st.begin_close_all(now, why);
+                }
+                if st.halted != *why {
+                    st.halted = why.clone();
+                    st.note(now, format!("Halted: {why}"));
+                    crate::bus::emit("daytrader", None, crate::bus::Event::Halt { engine: "daytrader".into(), reason: why.clone() });
+                }
+            }
+            None if st.halted.starts_with(KILLED) => {
+                st.halted.clear();
+                st.note(now, "Kill switch re-armed: new trades are allowed again.");
+            }
+            None => {}
+        }
         let cap = capital(cfg);
         let m = ny_mins(now);
         let sess = session_for(ny_date(now));
@@ -1606,6 +1803,23 @@ impl DayTrader {
                         return;
                     }
                 };
+                st.broker_at = now;
+                // The account-wide daily loss limit: flattens both engines for the rest of the day.
+                let snap = self.account.refresh(b.tws, b.account, now, 60).await.cloned();
+                let fx = |x: f64, c: &str| snap.as_ref().map(|s| s.to_base_or_par(x, c)).unwrap_or(x);
+                let pnl = crate::risk::engines_day_pnl(&crate::autotrade::AlgoState::load(), st, now, fx);
+                if let Some(why) = crate::risk::daily_loss_hit(&self.risk, snap.as_ref(), pnl) {
+                    crate::risk::halt_both(&why, now);
+                    let why = format!("risk manager: {why}");
+                    if st.trades.iter().any(|t| t.open && !t.closing) {
+                        st.begin_close_all(now, &why);
+                    }
+                    if st.halted != why {
+                        st.halted = why.clone();
+                        st.note(now, format!("Halted: {why}"));
+                        crate::bus::emit("daytrader", None, crate::bus::Event::Halt { engine: "daytrader".into(), reason: why.clone() });
+                    }
+                }
                 // Without a fresh price for every open trade, open P&L is left out of the limits.
                 let open_pnl = if fresh { st.open_pnl() } else { 0.0 };
                 let g = gate(dc, cap, st.realised(), open_pnl, st.losers_in_row);
@@ -1614,6 +1828,7 @@ impl DayTrader {
                     st.begin_close_all(now, &why);
                     st.halted = format!("{why}: flattened and stopped for the day");
                     st.note(now, format!("Halted: {}", st.halted));
+                    crate::bus::emit("daytrader", None, crate::bus::Event::Halt { engine: "daytrader".into(), reason: st.halted.clone() });
                 } else if (session || ah_win) && g != Gate::Open && st.halted.is_empty() {
                     st.halted = match g {
                         Gate::TargetReached => format!("daily profit lock reached ({:+.2}): no new trades today", st.realised()),
@@ -1621,6 +1836,7 @@ impl DayTrader {
                         _ => format!("daily loss limit hit ({:+.2}): stopped for the day", st.realised() + open_pnl),
                     };
                     st.note(now, format!("Halted: {}", st.halted));
+                    crate::bus::emit("daytrader", None, crate::bus::Event::Halt { engine: "daytrader".into(), reason: st.halted.clone() });
                 }
                 // Time stop: no 0.5R within the time limit.
                 for k in 0..st.trades.len() {
@@ -1661,11 +1877,19 @@ impl DayTrader {
                     Err(e) => st.note(now, format!("Could not read your tickers: {e:#}")),
                 }
             }
+            // The Stocks-in-Play Scout's list (US, from 9:35): after your tickers, before movers.
+            if !asx() {
+                for x in crate::scout::latest_for(&ny_date(now).to_string()) {
+                    if !watch.contains(&x.symbol) && !rows.iter().any(|r| bare(&r.symbol) == x.symbol) {
+                        rows.push(Row { symbol: x.symbol.clone(), ticker: x.symbol.clone(), close: Some(x.price), rel_volume: Some(x.rvol), change_pct: Some(0.0), ..Default::default() });
+                    }
+                }
+            }
             if !dc.only_watch {
                 match sc.scan(&movers_profile(dc)).await {
                     Ok((_, mut found)) => {
                         let score = |r: &Row| r.rel_volume.unwrap_or(0.0) * r.change_pct.unwrap_or(0.0).abs();
-                        found.retain(|r| r.change_pct.is_some() && r.close.is_some() && !watch.contains(&bare(&r.symbol)));
+                        found.retain(|r| r.change_pct.is_some() && r.close.is_some() && !watch.contains(&bare(&r.symbol)) && !rows.iter().any(|x| bare(&x.symbol) == bare(&r.symbol)));
                         found.sort_by(|a, b| score(b).total_cmp(&score(a)));
                         rows.extend(found);
                     }
@@ -1684,6 +1908,9 @@ impl DayTrader {
         };
         let traded: HashSet<String> = st.trades.iter().map(|t| bare(&t.symbol)).collect();
         let setups = Self::live_setups(dc, st);
+        let regime = crate::regime::current(market(), now);
+        st.regime = regime.describe();
+        let in_play: HashSet<String> = if asx() { HashSet::new() } else { crate::scout::latest_for(&ny_date(now).to_string()).into_iter().map(|x| x.symbol).collect() };
         let mut ctx = Ctx::from_cfg(dc);
         ctx.last_entry = ctx.last_entry.min(last);
         let mut cands = vec![];
@@ -1718,6 +1945,7 @@ impl DayTrader {
                 price: r.close.unwrap_or(0.0),
                 change_pct: r.change_pct.unwrap_or(0.0),
                 rel_volume: r.rel_volume.unwrap_or(0.0),
+                in_play: in_play.contains(&sym),
                 ..Default::default()
             };
             let (has, tone, top) = self.news(&http, &r.ticker, &sym, now).await;
@@ -1748,6 +1976,7 @@ impl DayTrader {
             };
             let p = Prep::new(&b);
             let i = b.len() - 1;
+            c.levels = crate::levels::Levels::compute(&b, market(), 15).summary();
             // Only act on the bar that just closed.
             if now - (b[i].t + BAR) > 6 * 60 {
                 let late = (now - (b[i].t + BAR)) / 60;
@@ -1763,6 +1992,11 @@ impl DayTrader {
             let mut found: Option<Sig> = None;
             for s in &setups {
                 if let Some(sig) = check(&p, &b, i, *s, &ctx) {
+                    // Time-of-day, event blackout and market regime rules.
+                    if let Some(why) = entry_blocked(*s, market(), now, &regime) {
+                        c.note = format!("{} {} blocked: {why}", s.label(), if sig.long { "long" } else { "short" });
+                        continue;
+                    }
                     // News filter: no long into bad news, no short into good news.
                     if (sig.long && tone <= -0.3) || (!sig.long && tone >= 0.3) {
                         c.note = format!("{} {} blocked by the news tone ({tone:+.2})", s.label(), if sig.long { "long" } else { "short" });
@@ -1998,6 +2232,10 @@ impl DayTrader {
             st.trades.push(DayTrade { symbol: sym.to_string(), setup: sig.setup.key().into(), long: sig.long, opened: now, reason: "price moved away from the trigger".into(), ..Default::default() });
             return false;
         }
+        if let Some(why) = entry_blocked(sig.setup, market(), now, &crate::regime::current(market(), now)) {
+            st.note_once(now, format!("{sym}: {} skipped: {why}", sig.setup.label()));
+            return false;
+        }
         let round = |x: f64| (x * 100.0).round() / 100.0;
         let ah = sig.setup == Setup::AhEarnings;
         // Marketable limit a little through the trigger, never more than 0.1R (after hours
@@ -2005,16 +2243,71 @@ impl DayTrader {
         let through = (sig.entry * if ah { 0.002 } else { 0.0015 }).min(0.1 * r).max(0.01);
         let limit = round(if sig.long { sig.entry + through } else { sig.entry - through });
         // After hours: smaller risk and a smaller position cap.
-        let scale = if ah { dc.ah_risk_scale.clamp(0.1, 1.0) } else { 1.0 };
+        // The market regime shrinks every entry (stress: half size).
+        let scale = if ah { dc.ah_risk_scale.clamp(0.1, 1.0) } else { 1.0 } * crate::regime::size_mult_now(market());
         // After hours a stop-limit can fill as far as its limit, so size on that.
         let worst = if ah { ah_stop_limit(round(sig.stop), sig.long) } else { sig.stop };
-        let qty = match size(cap, dc.risk_pct * scale, dc.max_position_pct * scale, limit, worst) {
+        let mut qty = match size(cap, dc.risk_pct * scale, dc.max_position_pct * scale, limit, worst) {
             Ok(q) => q,
             Err(e) => {
                 st.note(now, format!("{sym}: {} skipped: {e}", sig.setup.label()));
                 return false;
             }
         };
+        // The shared risk gate (risk.rs): account limits, both engines' open risk, today's entry
+        // counts, PDT, the kill switch. Sized down to fit when only the size is too big.
+        let snap = self.account.refresh(b.tws, b.account, now, 60).await.cloned();
+        let mut p = crate::risk::Proposal { source: crate::risk::Source::DayTrader, symbol: sym.to_string(), long: sig.long, qty, entry: limit, stop: worst, mult: 1.0, intraday: true, bid: None, ask: None };
+        if let Some(fit) = crate::risk::fit_qty(&self.risk, snap.as_ref(), &p).filter(|f| *f >= 1.0 && *f < p.qty) {
+            st.note(now, format!("{sym}: sized down from {} to {fit} shares to fit the account risk limits", p.qty));
+            p.qty = fit;
+            qty = fit;
+        }
+        let verdict = crate::risk::gate(&self.risk, snap.as_ref(), true, &p, now, &crate::autotrade::AlgoState::load(), st);
+        if let Ok(Some(warn)) = &verdict {
+            st.note(now, format!("{sym}: {warn}"));
+        }
+        if let Err(v) = verdict {
+            st.note(now, format!("{sym}: {} turned down by the risk manager: {v}", sig.setup.label()));
+            // An unreadable account may read fine next pass; any other "no" holds for today.
+            if !matches!(v, crate::risk::Veto::NoAccount(_)) {
+                st.trades.push(DayTrade { symbol: sym.to_string(), setup: sig.setup.key().into(), long: sig.long, opened: now, reason: format!("risk manager: {v}"), ..Default::default() });
+            }
+            return false;
+        }
+        // The LLM agents (src/agents): a strategy blocked by the live kill rule, the Catalyst
+        // Analyst's gate and, when switched on, the Signal Reviewer. Applied after the risk
+        // gate's sizing; they can only skip the entry or shrink it (qty × conviction, floored).
+        let check = crate::agents::EntryCheck {
+            engine: "daytrader".into(),
+            symbol: sym.to_string(),
+            setup: sig.setup.key().into(),
+            momentum: matches!(sig.setup, Setup::Orb | Setup::GapGo),
+            long: sig.long,
+            entry: limit,
+            stop: worst,
+            target: Some(round(sig.target)),
+            qty,
+            regime: crate::regime::current(market(), now).label.key().into(),
+        };
+        let verdict = crate::agents::entry_verdict(&self.agents, &check, now, &mut self.review).await;
+        // The agents may have taken seconds: the time-of-day window, the FOMC/CPI blackout,
+        // the regime and the kill switch are checked again at the time the order would go.
+        let sent_at = chrono::Utc::now().timestamp().max(now);
+        if let Some(why) = stale_gate(sig.setup, market(), sent_at) {
+            st.note(now, format!("{sym}: {} skipped: {why} (checked again after the agents)", sig.setup.label()));
+            return false;
+        }
+        let kept = verdict.apply(qty);
+        if kept < 1.0 {
+            st.note(now, format!("{sym}: {} skipped by the agents: {}", sig.setup.label(), verdict.reason));
+            st.trades.push(DayTrade { symbol: sym.to_string(), setup: sig.setup.key().into(), long: sig.long, opened: now, reason: format!("agents: {}", verdict.reason), agent_note: verdict.reason.clone(), ..Default::default() });
+            return false;
+        }
+        if kept < qty {
+            st.note(now, format!("{sym}: sized down from {qty} to {kept} shares by the agents ({})", verdict.reason));
+            qty = kept;
+        }
         let t = Ticket {
             symbol: sym.to_string(),
             side: if sig.long { Side::Buy } else { Side::Sell },
@@ -2026,15 +2319,24 @@ impl DayTrader {
             tif: "DAY".into(),
             outside_rth: ah,
         };
-        let sent = if ah { b.tws.place_tracked_ah(b.account, &t).await } else { b.tws.place_tracked(b.account, &t).await };
+        // Stop and target in a named one-cancels-all group, so closes can join it later and the
+        // stop keeps working until a close fills.
+        let oca = if dc.keep_stop_while_closing { format!("tvscan{}-{}-{now}", b.tws.client_id(), bare(sym)) } else { String::new() };
+        let sent = match (oca.is_empty(), ah) {
+            (false, _) => b.tws.place_tracked_oca(b.account, &t, ah, &oca).await,
+            (true, true) => b.tws.place_tracked_ah(b.account, &t).await,
+            (true, false) => b.tws.place_tracked(b.account, &t).await,
+        };
         match sent {
             Ok(p) => {
+                crate::risk::RiskDay::record(sym, crate::risk::Source::DayTrader, now);
                 let status = match &p.status {
                     Ok(s) => s.clone(),
                     Err(e) => format!("{e} (tracked by order id)"),
                 };
                 let stop_txt = if ah { format!("stop-limit {:.2}/{:.2}", sig.stop, ah_stop_limit(round(sig.stop), sig.long)) } else { format!("stop {:.2}", sig.stop) };
                 st.note(now, format!("{sym}: {}{} {} {qty} @ {limit:.2} ({stop_txt}, target {:.2}, risk ${:.0}): {}. Order {} {status}", if ah { "AFTER HOURS " } else { "" }, sig.setup.label(), if sig.long { "BUY" } else { "SHORT" }, sig.target, qty * (limit - worst).abs(), sig.why, p.parent));
+                crate::bus::emit("daytrader", Some(sym), crate::bus::Event::OrderSent { engine: "daytrader".into(), order_id: p.parent.to_string(), long: sig.long, qty, price: limit, stop: round(sig.stop), target: Some(round(sig.target)) });
                 // Even a rejected order is tracked by id: the next passes settle it from IBKR's records.
                 st.trades.push(DayTrade {
                     id: p.parent.to_string(),
@@ -2054,6 +2356,10 @@ impl DayTrader {
                     mark: last,
                     why: sig.why.clone(),
                     ah,
+                    oca,
+                    stop_qty: qty,
+                    planned: sig.entry,
+                    agent_note: verdict.reason.clone(),
                     ..Default::default()
                 });
                 p.status.is_ok()
@@ -2102,6 +2408,9 @@ impl DayTrader {
                     through.insert(s);
                 }
             }
+        }
+        if !marks.is_empty() {
+            st.prices_at = now;
         }
         let mut fresh = true;
         let working = |id: i32| id > 0 && orders.get(&id).is_some_and(|o| o.working);
@@ -2189,15 +2498,58 @@ impl DayTrader {
                     }
                 }
                 Step::Close(q) => {
-                    let id = self.send_close(b, st, k, q, now, session).await;
-                    if let Some(id) = id {
+                    let how = close_how(&st.trades[k], &v, q, dc.keep_stop_while_closing);
+                    if let Some((id, new_stop, refused)) = self.send_close(b, st, k, q, now, session, &how).await {
                         let tr = &mut st.trades[k];
-                        tr.close_ids.push(id);
+                        if id > 0 {
+                            tr.close_ids.push(id);
+                        }
                         tr.close_attempts += 1;
                         tr.last_close = now;
+                        tr.close_qty = q;
+                        if let (CloseHow::WithStop { group, .. }, Some(sid)) = (&how, new_stop) {
+                            // The new stop takes over; the old one stays in the exit ids (its fills count).
+                            if tr.stop_id > 0 && !tr.close_ids.contains(&tr.stop_id) {
+                                tr.close_ids.push(tr.stop_id);
+                            }
+                            tr.stop_id = sid;
+                            tr.stop_qty = q;
+                            tr.stop_base = exit_q;
+                            tr.oca = group.clone();
+                        }
+                        if refused && how != CloseHow::Plain {
+                            // IBKR won't take orders in the group: close this trade the old way.
+                            tr.oca_off = true;
+                            let sym = tr.symbol.clone();
+                            st.note(now, format!("{sym}: IBKR refused the close in the stop's one-cancels-all group; closing it the old way (stop cancelled first)."));
+                        }
                     }
                 }
                 Step::BeginClose(why) => st.begin_close(k, now, &why),
+                Step::Reprice(id) => {
+                    let tr = st.trades[k].clone();
+                    let px = if tr.mark > 0.0 { tr.mark } else { tr.entry };
+                    let (kind, limit) = close_price(tr.long, px, tr.close_attempts, session, true);
+                    let ticket = Ticket {
+                        symbol: tr.symbol.clone(),
+                        side: if tr.long { Side::Sell } else { Side::Buy },
+                        quantity: if tr.close_qty >= 1.0 { tr.close_qty } else { tr.held.floor() },
+                        order_type: kind,
+                        limit_price: limit,
+                        stop_loss: None,
+                        take_profit: None,
+                        tif: "DAY".into(),
+                        outside_rth: !session,
+                    };
+                    st.trades[k].last_close = now;
+                    match b.tws.modify_close_oca(b.account, id, &ticket, &tr.oca).await {
+                        Ok(()) => {
+                            st.trades[k].close_attempts += 1;
+                            st.note(now, format!("{}: close {id} re-priced to limit {:.2}; its stop stays working", tr.symbol, limit.unwrap_or(0.0)));
+                        }
+                        Err(e) => st.note(now, format!("{}: could not re-price close {id} (it keeps working, the stop too): {e:#}", tr.symbol)),
+                    }
+                }
                 Step::Protect(q) => {
                     // Stop at the trade's stop, or 2% from the last price if that is already past it.
                     let mark = if st.trades[k].mark > 0.0 { st.trades[k].mark } else { t.entry };
@@ -2247,6 +2599,15 @@ impl DayTrader {
                     tr.reason = reason.clone();
                     st.losers_in_row = if pnl < 0.0 { st.losers_in_row + 1 } else { 0 };
                     st.note(now, format!("{}: closed @ {exit:.2} ({reason}): {pnl:+.2} ({r:+.2}R). Day P&L {:+.2}", t.symbol, st.realised()));
+                    // The live record the overnight kill rule reads (independent of the post-mortem).
+                    let done = &st.trades[k];
+                    crate::store::record(
+                        "day_trade",
+                        crate::market::Market::of(&t.symbol).key(),
+                        &t.symbol,
+                        &serde_json::json!({ "setup": done.setup, "long": t.long, "qty": entry_q, "entry": entry_px, "stop": done.stop, "exit": exit, "pnl": pnl, "r": r, "opened": done.opened, "closed": now, "reason": reason }),
+                    );
+                    crate::bus::emit("daytrader", Some(&t.symbol), crate::bus::Event::PositionClosed { engine: "daytrader".into(), long: t.long, qty: entry_q, entry: entry_px, exit, pnl, r: Some(r), reason });
                 }
             }
         }
@@ -2256,35 +2617,41 @@ impl DayTrader {
     /// Send a close for `qty` shares. Regular session: a limit 0.3% through the last price,
     /// then 1%, then a market order. After hours (no market orders there): limits 0.5%, 1%,
     /// 2%, then 3% through, allowed to fill outside regular hours. Returns the order id.
-    async fn send_close(&self, b: &Broker<'_>, st: &mut DayState, k: usize, qty: f64, now: i64, regular: bool) -> Option<i32> {
+    /// With `how` Join or WithStop the close goes out in a one-cancels-all group (see
+    /// [`CloseHow`]). Returns the close's order id, the new stop's id (WithStop) and whether
+    /// IBKR refused the order.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_close(&self, b: &Broker<'_>, st: &mut DayState, k: usize, qty: f64, now: i64, regular: bool, how: &CloseHow) -> Option<(i32, Option<i32>, bool)> {
         let t = st.trades[k].clone();
         let px = if t.mark > 0.0 { t.mark } else { t.entry };
-        let thru = |p: f64| Some(px * if t.long { 1.0 - p } else { 1.0 + p });
-        let (kind, limit) = if regular {
-            match t.close_attempts {
-                0 => (OrderType::Limit, thru(0.003)),
-                1 => (OrderType::Limit, thru(0.01)),
-                _ => (OrderType::Market, None),
-            }
-        } else {
-            (OrderType::Limit, thru([0.005, 0.01, 0.02, 0.03][t.close_attempts.min(3) as usize]))
-        };
+        let (kind, limit) = close_price(t.long, px, t.close_attempts, regular, *how != CloseHow::Plain);
         let ticket = Ticket {
             symbol: t.symbol.clone(),
             side: if t.long { Side::Sell } else { Side::Buy },
             quantity: qty,
             order_type: kind,
-            limit_price: limit.map(|l| (l * 100.0).round() / 100.0),
+            limit_price: limit,
             stop_loss: None,
             take_profit: None,
             tif: "DAY".into(),
             outside_rth: !regular,
         };
-        match b.tws.place_tracked(b.account, &ticket).await {
+        let sent = match how {
+            CloseHow::Plain => b.tws.place_tracked(b.account, &ticket).await,
+            CloseHow::Join(group) => b.tws.place_close_oca(b.account, &ticket, group, None).await,
+            CloseHow::WithStop { group, stop } => b.tws.place_close_oca(b.account, &ticket, group, Some(*stop)).await,
+        };
+        match sent {
             Ok(p) => {
-                let how = limit.map(|l| format!("limit {l:.2}")).unwrap_or_else(|| "at market".into());
-                st.note(now, format!("{}: close {qty} sent {how} (order {}{})", t.symbol, p.parent, p.status.err().map(|e| format!(", {e}")).unwrap_or_default()));
-                Some(p.parent)
+                let px = limit.map(|l| format!("limit {l:.2}")).unwrap_or_else(|| "at market".into());
+                let with = match how {
+                    CloseHow::Plain => String::new(),
+                    CloseHow::Join(_) => ", its stop stays working until it fills".into(),
+                    CloseHow::WithStop { stop, .. } => format!(", with a new protective stop at {stop:.2} (order {}) until it fills", p.stop.unwrap_or(0)),
+                };
+                let refused = matches!(&p.status, Err(e) if !e.starts_with(crate::tws::NO_ANSWER));
+                st.note(now, format!("{}: close {qty} sent {px}{with} (order {}{})", t.symbol, p.parent, p.status.err().map(|e| format!(", {e}")).unwrap_or_default()));
+                Some((p.parent, p.stop, refused))
             }
             Err(e) => {
                 st.note(now, format!("{}: CLOSE NOT SENT, will retry: {e:#}", t.symbol));
@@ -2339,6 +2706,18 @@ mod tests {
         // $500 stock: cap 25% = $10k = 20 shares, risk allows 100.
         assert_eq!(size(40_000.0, 0.25, 25.0, 500.0, 499.0).unwrap(), 20.0);
         assert!(size(40_000.0, 0.25, 25.0, 500.0, 300.0).is_err());
+    }
+
+    #[test]
+    fn gates_are_checked_again_at_send_time() {
+        use chrono::TimeZone;
+        // An entry decided at 15:49:55 New York that would go out after the agents took 10 s
+        // (past the last-entry minute) or on a closed day is refused.
+        let mk = crate::market::Market::Us;
+        let sunday = mk.tz().with_ymd_and_hms(2026, 12, 20, 11, 0, 0).single().unwrap().timestamp();
+        assert!(stale_gate(Setup::Orb, mk, sunday).is_some());
+        let closing = mk.tz().with_ymd_and_hms(2026, 12, 17, 15, 50, 5).single().unwrap().timestamp();
+        assert!(stale_gate(Setup::Orb, mk, closing).is_some());
     }
 
     #[test]
@@ -2505,6 +2884,103 @@ mod tests {
         // Cancels just sent: wait for IBKR to confirm, don't re-send them every pass.
         t.last_cancel = 1_998;
         assert_eq!(decide(&t, &v, 2_000, 120, true), Step::Wait);
+    }
+
+    fn paired() -> DayTrade {
+        DayTrade { oca: "tvscan50-X-1".into(), stop_qty: 100.0, closing: true, ..trade() }
+    }
+
+    #[test]
+    fn the_experimental_group_path_is_off_by_default_and_the_old_close_is_used() {
+        assert!(!DayCfg::default().keep_stop_while_closing);
+        let t = DayTrade { closing: true, ..trade() };
+        let v = View { entry_q: 100.0, net: 100.0, ..Default::default() };
+        assert_eq!(close_how(&t, &v, 100.0, DayCfg::default().keep_stop_while_closing), CloseHow::Plain);
+        // The old ladder: 0.3%, 1%, then at market.
+        assert_eq!(close_price(true, 100.0, 0, true, false), (OrderType::Limit, Some(99.7)));
+        assert_eq!(close_price(true, 100.0, 1, true, false), (OrderType::Limit, Some(99.0)));
+        assert_eq!(close_price(true, 100.0, 2, true, false), (OrderType::Market, None));
+        assert_eq!(close_price(false, 100.0, 0, false, false), (OrderType::Limit, Some(100.5)));
+        // A grouped close stays a limit (a modify can't change the type).
+        assert_eq!(close_price(true, 100.0, 5, true, true), (OrderType::Limit, Some(97.0)));
+    }
+
+    #[test]
+    fn a_paired_stop_keeps_working_while_the_close_is_out() {
+        let t = paired();
+        // Nothing in the group is cancelled (cancelling one member cancels them all): the close
+        // goes out at once with the stop and target still working.
+        let v = View { entry_q: 100.0, stop_working: true, target_working: true, net: 100.0, ..Default::default() };
+        assert_eq!(confirmed(decide(&t, &v, 2_000, 120, true)), Step::Close(100.0));
+        assert_eq!(close_how(&t, &v, 100.0, true), CloseHow::Join("tvscan50-X-1".into()));
+        // A close that didn't fill in 20 s is re-priced by modify, never cancelled.
+        let mut c = t.clone();
+        c.close_ids = vec![20];
+        c.last_close = 1_000;
+        let w = View { closes_working: vec![20], ..v.clone() };
+        assert_eq!(decide(&c, &w, 1_010, 120, true), Step::Wait);
+        assert_eq!(decide(&c, &w, 1_025, 120, true), Step::Reprice(20));
+        // An old-style trade still cancels a stale close and resends it.
+        let mut o = trade();
+        o.closing = true;
+        o.last_close = 1_000;
+        let ow = View { entry_q: 100.0, closes_working: vec![20], net: 100.0, ..Default::default() };
+        assert_eq!(decide(&o, &ow, 1_025, 120, true), Step::Cancel(vec![20]));
+        // Part of the close filled: the group reduced the stop by as much, so it still covers.
+        let part = View { exit_q: 40.0, net: 60.0, target_working: false, ..v.clone() };
+        assert_eq!(confirmed(decide(&t, &part, 2_000, 120, true)), Step::Close(60.0));
+        // All out: legs still listed are cancelled (nothing left to protect).
+        let out = View { exit_q: 100.0, net: 0.0, ..v };
+        assert_eq!(decide(&t, &out, 2_000, 120, true), Step::Cancel(vec![11, 12]));
+    }
+
+    #[test]
+    fn a_stop_that_does_not_cover_the_shares_is_replaced_not_kept() {
+        // Entry only 60 of 100 filled: the bracket stop is for 100, so it is cancelled first...
+        let t = paired();
+        let v = View { entry_q: 60.0, stop_working: true, net: 60.0, ..Default::default() };
+        assert_eq!(decide(&t, &v, 2_000, 120, true), Step::Cancel(vec![11]));
+        // ...and the close goes out with a fresh stop for exactly 60 in a new group.
+        let gone = View { stop_working: false, ..v };
+        assert_eq!(confirmed(decide(&t, &gone, 2_000, 120, true)), Step::Close(60.0));
+        assert!(matches!(close_how(&t, &gone, 60.0, true), CloseHow::WithStop { stop, .. } if stop == 49.0));
+        // Once that new stop is the trade's (60 shares, nothing exited before it), it is kept.
+        let mut n = t.clone();
+        n.stop_qty = 60.0;
+        n.stop_base = 0.0;
+        let with = View { stop_working: true, ..gone };
+        assert_eq!(confirmed(decide(&n, &with, 2_000, 120, true)), Step::Close(60.0));
+        // Someone else sold shares (IBKR shows fewer than held): the stop is not trusted.
+        let short_net = View { entry_q: 100.0, stop_working: true, net: 30.0, ..Default::default() };
+        assert_eq!(decide(&t, &short_net, 2_000, 120, true), Step::Cancel(vec![11]));
+    }
+
+    #[test]
+    fn older_trades_and_the_switch_off_close_the_old_way() {
+        // No group (opened before 0.9.6): cancel the stop, then the close goes out with a new stop.
+        let mut t = trade();
+        t.closing = true;
+        let v = View { entry_q: 100.0, net: 100.0, ..Default::default() };
+        assert!(matches!(close_how(&t, &v, 100.0, true), CloseHow::WithStop { .. }));
+        // Switched off, or IBKR refused the group: the close alone.
+        assert_eq!(close_how(&t, &v, 100.0, false), CloseHow::Plain);
+        let off = DayTrade { oca_off: true, ..paired() };
+        assert_eq!(close_how(&off, &v, 100.0, true), CloseHow::Plain);
+        let legs = View { entry_q: 100.0, stop_working: true, target_working: true, net: 100.0, ..Default::default() };
+        assert_eq!(decide(&off, &legs, 2_000, 120, true), Step::Cancel(vec![11, 12]));
+    }
+
+    #[test]
+    fn a_fresh_stop_is_never_placed_on_the_wrong_side_of_the_price() {
+        let mut t = trade();
+        assert_eq!(backstop(&t), 49.0);
+        t.mark = 50.5;
+        assert_eq!(backstop(&t), 49.0);
+        // Already through the stop: 1% under the price.
+        t.mark = 48.0;
+        assert_eq!(backstop(&t), 47.52);
+        let s = DayTrade { long: false, stop: 51.0, mark: 52.0, ..trade() };
+        assert_eq!(backstop(&s), 52.52);
     }
 
     #[test]

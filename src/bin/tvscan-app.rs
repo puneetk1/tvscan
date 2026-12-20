@@ -266,7 +266,10 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 920.0]).with_min_inner_size([900.0, 600.0]).with_title("tvscan · Rekognition Pty Ltd"),
         ..Default::default()
     };
-    eframe::run_native("tvscan", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    let r = eframe::run_native("tvscan", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))));
+    // Write every history row still queued before the process ends.
+    tvscan::store::shutdown_writer();
+    r
 }
 
 // ───────────────────────────── live TradingView chart ─────────────────────────────
@@ -668,6 +671,8 @@ struct App {
     day_confirm: Option<(String, String)>,
     day_note: Option<(i64, String)>,
     agent_desk: agent_ui::AgentDesk,
+    /// Event bus: facts between agents, and the latest session phase, regime and risk state.
+    bus: tvscan::bus::Bus,
 }
 
 impl App {
@@ -684,6 +689,10 @@ impl App {
         install_fonts(&ctx);
         apply_theme(&ctx, &cfg.general.theme);
         let pool = Pool::new(sc.clone(), &cfg.pool);
+        // History writes go through one writer thread; the bus mirrors every event into it.
+        tvscan::store::start_writer();
+        let bus = tvscan::bus::Bus::new();
+        tvscan::bus::install(bus.clone());
 
         let mut app = Self {
             rt,
@@ -754,6 +763,7 @@ impl App {
             day_confirm: None,
             day_note: None,
             agent_desk: Default::default(),
+            bus,
         };
         lock(&app.s).license = Some(tvscan::license::status());
         if !app.licensed() {
@@ -771,6 +781,42 @@ impl App {
     // ───────── background loops ─────────
 
     fn start_background(&self, ctx: egui::Context) {
+        // Supervised agents on the event bus. The Clock publishes each market's session phase
+        // and the risk state; the loops below read them.
+        // The Regime agent reads VIX, VIX3M, SPY/QQQ/RSP every 5 minutes of the US session; the
+        // Stocks-in-Play Scout ranks the universe from 9:35 to 10:00 New York.
+        // The LLM agents (src/agents) go through one LLM Gateway (priority queue, budget
+        // reservation, feature-keyed cache), gated by the Clock's phases: the Catalyst Analyst
+        // in the pre-market and the session, the post-mortem in US after hours, the research
+        // overnight. What they say can only skip or shrink an entry.
+        {
+            let (bus, sc) = (self.bus.clone(), self.sc.clone());
+            let cfg = self.cfg.clone();
+            self.rt.spawn(async move {
+                let c = cfg.lock().unwrap().clone();
+                // Checking for AI credentials can read the keychain: off the async threads.
+                let h = sc.http().clone();
+                if let Ok(g) = tokio::task::spawn_blocking(move || tvscan::llm_gateway::Gateway::from_cfg(&c.ai, &c.agents, h)).await {
+                    tvscan::llm_gateway::install(Arc::new(g));
+                }
+                // Strategies the live kill rule blocked, held in memory for the entry path.
+                let _ = tokio::task::spawn_blocking(tvscan::agents::validation::refresh_blocks).await;
+                let read_cfg: Arc<dyn Fn() -> Config + Send + Sync> = Arc::new(move || cfg.lock().unwrap().clone());
+                let mut sup = tvscan::bus::Supervisor::new(bus);
+                sup.spawn(tvscan::clock::Clock::default);
+                let http = sc.http().clone();
+                sup.spawn(move || tvscan::regime::RegimeAgent::new(http.clone()));
+                let http = sc.http().clone();
+                sup.spawn(move || tvscan::scout::ScoutAgent::new(sc.clone()));
+                let rc = read_cfg.clone();
+                sup.spawn(move || tvscan::agents::catalyst::CatalystAgent { http: http.clone(), cfg: rc.clone() });
+                let rc = read_cfg.clone();
+                sup.spawn(move || tvscan::agents::journal::JournalAgent { cfg: rc.clone() });
+                let rc = read_cfg.clone();
+                sup.spawn(move || tvscan::agents::validation::ResearchAgent { cfg: rc.clone() });
+                sup.join().await;
+            });
+        }
         // 0. live market hours (pre / regular / post) for the market bar
         {
             let (sc, s, ctx) = (self.sc.clone(), self.s.clone(), ctx.clone());
@@ -938,12 +984,13 @@ impl App {
         }
         // 5. multi-agent pool: a cycle every interval_min minutes
         {
-            let (p, s, cfg, ctx) = (self.pool.clone(), self.s.clone(), self.cfg.clone(), ctx.clone());
+            let (p, s, cfg, ctx, bus) = (self.pool.clone(), self.s.clone(), self.cfg.clone(), ctx.clone(), self.bus.clone());
             self.rt.spawn(async move {
                 tokio::time::sleep(Duration::from_secs(20)).await;
                 loop {
                     let c = cfg.lock().unwrap().clone();
-                    if c.pool.enabled {
+                    // Trading days only, pre-market to after hours (the Clock's US phase).
+                    if c.pool.enabled && pool::cycle_due(bus.phase(tvscan::market::Market::Us)) {
                         let chart = lock(&s).chart.as_ref().and_then(|x| x.symbol.clone());
                         let es = p.cycle(&c, chart).await;
                         let props: Vec<String> = es.iter().filter(|e| e.proposed).map(|e| format!("{} {}", e.side, e.symbol)).collect();
@@ -966,7 +1013,10 @@ impl App {
                 loop {
                     let c = cfg.lock().unwrap().clone();
                     if c.pool.enabled {
-                        let _ = p.learn().await;
+                        // Grading needs new daily bars: trading days only. Retraining may run any day.
+                        if pool::learn_due(chrono::Utc::now().timestamp()) {
+                            let _ = p.learn().await;
+                        }
                         if p.model_stale(&c.pool) {
                             let _ = p.retrain(&c).await;
                         }
@@ -1024,8 +1074,22 @@ impl App {
                 tokio::time::sleep(Duration::from_secs(10)).await;
                 let mut engine = Engine::default();
                 let mut last_preview: Option<Instant> = None;
+                // IB Gateway reconnects: 5 s, then doubling to 60 s between tries.
+                let mut backoff = tvscan::risk::Backoff::default();
                 loop {
+                    // The kill switch (risk.rs; also `tvscan kill`): disarm the algo until you
+                    // start it again, and close what it opened on every pass until it is flat.
+                    let kill = tvscan::risk::killed();
+                    if kill.is_some() {
+                        let mut live = cfg.lock().unwrap();
+                        if live.algo.armed {
+                            live.algo.armed = false;
+                            let _ = live.save_user();
+                        }
+                    }
                     let c = cfg.lock().unwrap().clone();
+                    engine.risk = c.risk.clone();
+                    engine.agents = c.agents.clone();
                     if autotrade::web_engine_active() {
                         // The always-on web service trades: show its state, never trade here.
                         let mut st = AlgoState::load();
@@ -1041,10 +1105,33 @@ impl App {
                         }
                         continue;
                     }
-                    let cmd = lock(&s).algo_cmd.take();
+                    let mut cmd = lock(&s).algo_cmd.take();
+                    if kill.is_some() && cmd.is_none() && !lock(&s).algo.positions.is_empty() {
+                        cmd = Some(AlgoCmd::CloseAll);
+                    }
                     if c.algo.armed || cmd.is_some() {
-                        let venue = algo_venue(&c, &s, sc.http());
+                        let mut venue = algo_venue(&c, &s, sc.http());
                         let mut st = lock(&s).algo.clone();
+                        // IB Gateway gone: reconnect with backoff instead of skipping passes. The
+                        // pass then runs at once, so stops and flat-by-close carry on.
+                        let now = chrono::Utc::now().timestamp();
+                        if venue.is_err() && c.algo.mode != "sim" && c.broker.kind == "ibkr" && c.ibkr.mode == "tws" && backoff.due(now) {
+                            tws_connect(&s, &c.ibkr, &sc, &ctx, true).await;
+                            venue = algo_venue(&c, &s, sc.http());
+                            if venue.is_ok() {
+                                if backoff.fails() > 0 {
+                                    st.note("Reconnected to IB Gateway.");
+                                }
+                                backoff.reset();
+                            } else {
+                                let wait = backoff.fail(now);
+                                if backoff.fails() == 1 || wait < 60 {
+                                    st.note(format!("IB Gateway is not reachable; trying again in {wait} seconds."));
+                                }
+                            }
+                        } else if venue.is_ok() {
+                            backoff.reset();
+                        }
                         let mut evs = vec![];
                         match (&venue, cmd) {
                             (Ok(v), Some(AlgoCmd::CloseAll)) => evs.extend(engine.flatten(v, &mut st, "closed by you").await),
@@ -1101,9 +1188,45 @@ impl App {
                         drop(g);
                         ctx.request_repaint();
                     }
+                    // While reconnecting, the next try may be due sooner than the next pass.
+                    let wait = match backoff.wait(chrono::Utc::now().timestamp()) {
+                        0 => 30,
+                        w => w.clamp(5, 30) as u64,
+                    };
                     tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                        _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
                         _ = kick.notified() => {}
+                    }
+                }
+            });
+        }
+        // 8. Watchdog: with positions open, a loud alert when IB Gateway, prices or either
+        // engine's loop has been silent for more than `[risk] stale_alert_secs` (2 minutes).
+        {
+            let (s, cfg, ctx) = (self.s.clone(), self.cfg.clone(), ctx.clone());
+            self.rt.spawn(async move {
+                let mut dog = tvscan::risk::Watchdog::default();
+                loop {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    let (max_age, armed) = {
+                        let c = cfg.lock().unwrap();
+                        (c.risk.stale_alert_secs.max(30), c.algo.armed)
+                    };
+                    let now = chrono::Utc::now().timestamp();
+                    let algo = lock(&s).algo.clone();
+                    let day = tokio::task::spawn_blocking(tvscan::daytrade::DayState::load).await.unwrap_or_default();
+                    // A stopped algo leaves its positions to their broker stops on purpose; it is
+                    // watched while running here or in the web service (whose state the app shows).
+                    let algo_open = if armed || autotrade::web_engine_active() { algo.positions.len() } else { 0 };
+                    let engines = [
+                        tvscan::risk::Health { name: "The algo", open: algo_open, beat: algo.heartbeat, broker: algo.broker_at, prices: algo.prices_at },
+                        tvscan::risk::Health { name: "The Day Trader", open: day.open_count(), beat: day.updated, broker: day.broker_at, prices: day.prices_at },
+                    ];
+                    let problem = tvscan::risk::merge(engines.iter().filter_map(|h| tvscan::risk::stale(h, now, max_age)).collect());
+                    if let Some((title, msg)) = dog.step(now, problem) {
+                        // Always shown, whatever the notification setting: positions may be unwatched.
+                        notify(&title, &msg);
+                        err(&s, &ctx, format!("{title}: {msg}"));
                     }
                 }
             });

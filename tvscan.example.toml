@@ -264,6 +264,40 @@ risk_pct = 1.0           # most one trade may lose at its stop, % of capital
 daily_loss_pct = 3.0     # stop for the day and close everything after this loss, % of capital
 years = 2                # backtest period (1 or 2 years)
 
+[risk]                   # one gate for the Algo and the Day Trader, checked before every entry
+enabled = true
+risk_per_trade_pct = 0.5       # most one trade may lose at its stop, % of IBKR NetLiq
+daily_loss_pct = 2.0           # today's loss limit, % of NetLiq: flattens both engines, stopped for the day
+max_open_risk_pct = 2.0        # most risk open at once across both engines, % of NetLiq
+max_entries_per_day = 6        # both engines together
+max_attempts_per_symbol = 2    # entries a day in one stock
+max_position_pct = 20.0        # largest position, % of NetLiq
+pdt_min_equity = 25000         # under this (USD) no intraday entry once IBKR shows no day trades left
+max_spread_pct = 0.15          # skip when the bid/ask spread is wider (where a bid/ask is known)
+max_spread_r = 0.1             # …or wider than this share of the trade's risk
+snapshot_max_age_secs = 300    # older account data counts as unreadable: no new entries
+stale_alert_secs = 120         # with positions open, alert when IB Gateway, prices or a loop go quiet this long
+
+[agents]                 # LLM agents: they can only skip an entry or shrink it, never create or enlarge one
+llm_concurrency = 3       # LLM calls in flight at once (urgent first, then normal, then batch)
+llm_timeout_s = 10        # in-session tags; a timeout means "no LLM input"
+llm_batch_timeout_s = 180 # post-mortem and research
+deep_model = ""           # model for the daily post-mortem ("" = the [ai] model); tags use the background model
+catalyst = true           # Catalyst Analyst: EDGAR 8-Ks + headlines, pre-market and in session
+catalyst_llm = true       # false = keyword classifier only
+edgar_user_agent = ""   # SEC asks for an app name and a contact, e.g. "tvscan/1.0 (contact: name@yourdomain)". Empty turns EDGAR off.
+edgar_days = 3
+no_catalyst = "shrink"    # ORB / gap-and-go on a name with no catalyst: "shrink", "veto" or "off"
+no_catalyst_conviction = 0.5
+reviewer = false          # Signal Reviewer: LLM bull/bear check before each entry (10 s timeout)
+reviewer_timeout_s = 10
+reviewer_pass_cap_s = 20  # total review time per engine pass; later entries go on unreviewed
+postmortem = true         # daily report in <data dir>/reports/YYYY-MM-DD.md after the US close
+postmortem_llm = true
+research = true           # overnight kill-rule check and proposals (`tvscan proposals`)
+kill_dd_mult = 1.5        # block a strategy whose live drawdown passes 1.5x its backtest's worst
+kill_window = 50          # ... or whose last 50 live trades average below zero
+
 [ibkr]
 mode = "tws"              # "tws" = IB Gateway / TWS socket API, "web" = Client Portal Gateway
 tws_host = "127.0.0.1"

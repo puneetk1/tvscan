@@ -197,6 +197,8 @@ impl App {
                     }
                 }
             });
+            // The kill switch for both engines (also on the Algo Trading tab).
+            self.ui_kill_switch(ui, tvscan::risk::killed().as_ref());
             // Your tickers.
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
@@ -370,7 +372,10 @@ impl App {
             }
             ui.add_space(8.0);
 
-            section(ui, "Movers it is reading", "Every minute from 9:30am to 3:15pm New York: stocks moving 3%+ on 2x+ volume, with their chart signal and news.");
+            section(ui, "Movers it is reading", "Every minute from 9:30am to 3:15pm New York: stocks moving 3%+ on 2x+ volume, with their chart signal and news. ● = in play (the Scout's pick); hover a stock for its key levels.");
+            if !st.regime.is_empty() {
+                ui.label(RichText::new(format!("Market regime: {}", st.regime)).weak());
+            }
             if st.candidates.is_empty() {
                 ui.label(RichText::new("Movers appear once the US session opens (1:30am Sydney).").weak());
             } else {
@@ -380,7 +385,18 @@ impl App {
                     }
                     ui.end_row();
                     for m in &st.candidates {
-                        ui.label(RichText::new(&m.symbol).strong());
+                        let name = if m.in_play { format!("{} ●", m.symbol) } else { m.symbol.clone() };
+                        let r = ui.label(RichText::new(name).strong());
+                        let mut tip = String::new();
+                        if m.in_play {
+                            tip.push_str("In play: picked by the Stocks-in-Play Scout (opening relative volume × ATR%).\n");
+                        }
+                        if !m.levels.is_empty() {
+                            tip.push_str(&format!("Key levels: {}", m.levels));
+                        }
+                        if !tip.is_empty() {
+                            r.on_hover_text(tip);
+                        }
                         ui.label(format!("{:.2}", m.price));
                         ui.label(RichText::new(format!("{:+.1}%", m.change_pct)).color(tone(m.change_pct)));
                         ui.label(format!("{:.1}x", m.rel_volume));

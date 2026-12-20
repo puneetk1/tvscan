@@ -545,6 +545,15 @@ pub struct AlgoPos {
     /// and `close_fails` counts only that day's refusals.
     #[serde(default)]
     pub fail_at: i64,
+    /// The first price seen on `base_day` (the market's session date) and that date: today's
+    /// change of a position opened before today is measured from it, not from the entry.
+    #[serde(default)]
+    pub day_base: f64,
+    #[serde(default)]
+    pub base_day: String,
+    /// What the LLM agents said at entry (catalyst gate, reviewer); empty = nothing.
+    #[serde(default)]
+    pub agent_note: String,
 }
 
 /// Refused closing orders before tvscan stops trying and asks you to close the position.
@@ -557,6 +566,24 @@ impl AlgoPos {
     }
     pub fn pnl(&self) -> f64 {
         (self.last - self.entry) * self.qty * futures::mult(&self.symbol) * if self.long { 1.0 } else { -1.0 }
+    }
+    /// P&L carried in from before `day` (entry to that day's first price); 0 when opened on
+    /// `day` or no price was seen on it.
+    pub fn prior_pnl(&self, day: &str) -> f64 {
+        let mk = crate::risk::market_of(&self.symbol);
+        if self.base_day != day || self.day_base <= 0.0 || crate::risk::session_day(mk, self.opened).as_str() >= day {
+            return 0.0;
+        }
+        (self.day_base - self.entry) * self.qty * futures::mult(&self.symbol) * if self.long { 1.0 } else { -1.0 }
+    }
+    /// Note the first price of each session date (see `day_base`).
+    pub fn mark(&mut self, px: f64, now: i64) {
+        self.last = px;
+        let d = crate::risk::session_day(crate::risk::market_of(&self.symbol), now);
+        if self.base_day != d {
+            self.base_day = d;
+            self.day_base = px;
+        }
     }
     /// The symbol to send orders for: the pinned contract month for a future.
     fn order_symbol(&self) -> String {
@@ -595,6 +622,10 @@ pub struct AlgoTrade {
     pub pnl_pct: f64,
     pub reason: String,
     pub venue: String,
+    /// The part of `pnl` carried in from before the session date it closed on (see
+    /// `AlgoPos::prior_pnl`), so the daily loss limit counts only that day's change.
+    #[serde(default)]
+    pub prior: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -680,6 +711,14 @@ pub struct AlgoState {
     /// Why trading stopped on `halted_day`.
     #[serde(default)]
     pub halt_reason: String,
+    /// Unix seconds of the last pass, the last good read of the broker and the last live
+    /// prices: the watchdog alerts when they go stale while positions are open.
+    #[serde(default)]
+    pub heartbeat: i64,
+    #[serde(default)]
+    pub broker_at: i64,
+    #[serde(default)]
+    pub prices_at: i64,
 }
 
 impl AlgoState {
@@ -766,9 +805,43 @@ impl AlgoState {
             .sum();
         closed + self.positions.iter().filter(|p| Market::of(&p.symbol) == mk).map(|p| p.pnl()).sum::<f64>()
     }
+    /// Today's change on market `mk`'s session date at `now`, in its currency: trades closed that
+    /// day (less what they carried in from earlier days) plus open positions' change since that
+    /// day's first price (since entry when opened that day). For the shared daily loss limit.
+    pub fn today_change(&self, mk: Market, now: i64) -> f64 {
+        let day = crate::risk::session_day(mk, now);
+        let closed: f64 = self
+            .trades
+            .iter()
+            .filter(|t| crate::risk::market_of(&t.symbol) == mk && crate::risk::session_day(mk, t.closed) == day)
+            .map(|t| t.pnl - t.prior)
+            .sum();
+        closed + self.positions.iter().filter(|p| crate::risk::market_of(&p.symbol) == mk).map(|p| p.pnl() - p.prior_pnl(&day)).sum::<f64>()
+    }
     pub fn total_realised(&self) -> f64 {
         self.trades.iter().map(|t| t.pnl).sum()
     }
+}
+
+/// What the shared risk controls say to the algo this pass.
+#[derive(Debug, Clone, PartialEq)]
+enum RiskStop {
+    /// Kill switch on: flatten, no new trades, every pass until re-armed.
+    Kill(String),
+    /// The account-wide daily loss limit just stopped both engines: flatten and stop for today.
+    Halt(String),
+    None,
+}
+
+/// The kill switch wins over the daily halt; a halt already recorded for `day` needs nothing new.
+fn risk_stop(kill: Option<&crate::risk::KillState>, shared_halt: &str, halted_day: &str, day: &str) -> RiskStop {
+    if let Some(k) = kill {
+        return RiskStop::Kill(format!("Kill switch on ({}): closing everything the algo opened; no new trades until it is re-armed.", k.describe()));
+    }
+    if !shared_halt.is_empty() && halted_day != day {
+        return RiskStop::Halt(format!("Stopped for today by the risk manager ({shared_halt}): closing everything the algo opened."));
+    }
+    RiskStop::None
 }
 
 /// Something the app should tell you about (notification and alert).
@@ -936,6 +1009,34 @@ pub struct Engine {
     series_errs: HashMap<String, String>,
     /// Signals kept for a retry, with the reason, already reported once.
     retry_noted: HashSet<String>,
+    /// The shared risk limits (`[risk]`), set by the caller before each pass.
+    pub risk: crate::risk::RiskCfg,
+    /// The IBKR account (NetLiq, P&L, day trades left), re-read every minute.
+    pub account: crate::risk::AccountWatch,
+    /// The LLM agents' settings (`[agents]`), set by the caller before each pass.
+    pub agents: crate::config::AgentsCfg,
+    /// Reviewer time left in this pass (reset every pass).
+    pub review: crate::agents::ReviewClock,
+}
+
+/// The gates that can change while an entry waits on the agents, at `t`: the clock's
+/// time-of-day and event-blackout rules, the regime, the kill switch and the daily halt.
+pub fn stale_gate(mk: Market, kind: crate::clock::StrategyKind, t: i64) -> Option<String> {
+    let ph = crate::clock::phase_at(mk, t);
+    let clock_kind = if ph.extended() { crate::clock::StrategyKind::ExtendedHours } else { kind };
+    if !crate::clock::entries_allowed_at(mk, t, clock_kind) {
+        return Some(match crate::calendar::blackout(t, crate::calendar::BLACKOUT_S) {
+            Some(e) => format!("no entries within 15 minutes of the {}", e.kind.label()),
+            None => format!("no entries in the {} phase", ph.label()),
+        });
+    }
+    if let Err(why) = crate::regime::allows(mk, &crate::regime::current(mk, t), kind) {
+        return Some(why);
+    }
+    if let Some(k) = crate::risk::killed() {
+        return Some(format!("kill switch: {}", k.describe()));
+    }
+    crate::risk::RiskDay::load().halted_for(mk, t).map(|h| format!("risk manager: {h}"))
 }
 
 impl Engine {
@@ -1199,6 +1300,7 @@ impl Engine {
             pnl_pct: if p.entry > 0.0 { pnl / (p.entry * p.qty * mult) * 100.0 } else { 0.0 },
             reason: reason.into(),
             venue: p.venue.clone(),
+            prior: p.prior_pnl(&crate::risk::session_day(crate::risk::market_of(&p.symbol), chrono::Utc::now().timestamp())),
         };
         st.note(format!(
             "Closed {} {} {} {} @ {} ({reason}): {}{:.2}",
@@ -1237,6 +1339,7 @@ impl Engine {
                 k += 1;
             }
         }
+        crate::bus::publish_algo(&ev);
         ev
     }
 
@@ -1275,6 +1378,7 @@ impl Engine {
         if let Some(k) = st.positions.iter().position(|p| p.symbol == sym) {
             self.close(venue, st, k, reason, &mut ev).await;
         }
+        crate::bus::publish_algo(&ev);
         ev
     }
 
@@ -1498,10 +1602,19 @@ impl Engine {
     }
 
     /// [`Engine::tick`] as if the time were `now` (unix seconds): bars after it are ignored.
+    /// Its events also go to the event bus, when the app runs one.
     pub async fn tick_at(&mut self, sc: &Scanner, cfg: &AlgoCfg, symbols: &[String], venue: &Venue, st: &mut AlgoState, now: i64) -> Vec<Event> {
+        let ev = self.tick_inner(sc, cfg, symbols, venue, st, now).await;
+        crate::bus::publish_algo(&ev);
+        ev
+    }
+
+    async fn tick_inner(&mut self, sc: &Scanner, cfg: &AlgoCfg, symbols: &[String], venue: &Venue, st: &mut AlgoState, now: i64) -> Vec<Event> {
         let mut ev = vec![];
+        self.review = crate::agents::ReviewClock::new(&self.agents);
         let day = today();
         st.last_tick = chrono::Local::now().format("%H:%M:%S").to_string();
+        st.heartbeat = now;
         // Mode checks.
         let mode_ok = match cfg.mode.as_str() {
             "sim" => matches!(venue, Venue::Sim),
@@ -1546,10 +1659,16 @@ impl Engine {
                 return ev;
             }
         };
+        if !prices.is_empty() {
+            st.prices_at = now;
+        }
         for p in st.positions.iter_mut() {
             if let Some(px) = prices.get(&p.symbol) {
-                p.last = *px;
+                p.mark(*px, now);
             }
+        }
+        if matches!(venue, Venue::Sim) {
+            st.broker_at = now;
         }
         // Broker: positions closed by their stop or target orders.
         let mut held_at_broker: Vec<String> = vec![];
@@ -1557,6 +1676,7 @@ impl Engine {
         if !matches!(venue, Venue::Sim) {
             match venue.positions().await {
                 Ok(bp) => {
+                    st.broker_at = now;
                     held_at_broker = bp.iter().filter(|p| p.quantity != 0.0).map(|p| code(&p.symbol)).collect();
                     // Every client's open orders: symbols with orders that are not the algo's are
                     // left alone (your own orders, the Day Trader's). None when the list couldn't
@@ -1743,6 +1863,39 @@ impl Engine {
             ev.push(Event::Halt { msg });
             ev.extend(self.flatten(venue, st, "daily loss limit").await);
         }
+        // The account-wide limits (risk.rs): IBKR's NetLiq and today's P&L across both engines.
+        let mut shared_halt = if matches!(venue, Venue::Sim) { String::new() } else { crate::risk::RiskDay::load().halted_any(now).unwrap_or_default() };
+        if let Venue::Tws(tw, acct) = venue {
+            let snap = self.account.refresh(tw, acct, now, 60).await.cloned();
+            let fx = |x: f64, c: &str| snap.as_ref().map(|s| s.to_base_or_par(x, c)).unwrap_or(x);
+            let pnl = crate::risk::engines_day_pnl(st, &crate::daytrade::DayState::load(), now, fx);
+            if let Some(why) = crate::risk::daily_loss_hit(&self.risk, snap.as_ref(), pnl) {
+                crate::risk::halt_both(&why, now);
+                shared_halt = why;
+            }
+        }
+        let stop = risk_stop(crate::risk::killed().as_ref(), &shared_halt, &st.halted_day, &day);
+        // The kill switch: close everything the algo opened, and no new trades until re-armed.
+        if let RiskStop::Kill(msg) = stop {
+            if st.status != msg {
+                st.note(msg.clone());
+                ev.push(Event::Halt { msg: msg.clone() });
+            }
+            if !st.positions.is_empty() {
+                ev.extend(self.flatten(venue, st, "kill switch").await);
+            }
+            st.status = msg;
+            return ev;
+        }
+        // Both engines stopped for today by the account-wide daily loss limit.
+        if let RiskStop::Halt(msg) = stop {
+            just_halted = true;
+            st.halted_day = day.clone();
+            st.halt_reason = msg.clone();
+            st.note(msg.clone());
+            ev.push(Event::Halt { msg });
+            ev.extend(self.flatten(venue, st, "risk manager: daily loss limit").await);
+        }
         // Intraday positions: out 10 minutes before the close (only those the broker still lists).
         self.flat_by_close(venue, st, now, Some(&held_at_broker), &mut ev).await;
         // Stopped by the loss limit: keep closing what is still open on every pass (a close that
@@ -1871,6 +2024,24 @@ impl Engine {
                     }
                     continue;
                 }
+                // The clock's time-of-day and event-blackout rules, and the market regime: the
+                // signal waits (it is tried again on later passes while it is fresh).
+                let kind = algo::kind(key);
+                let clock_kind = if ph.extended() { crate::clock::StrategyKind::ExtendedHours } else { kind };
+                let blocked = if !crate::clock::entries_allowed_at(mk, now, clock_kind) {
+                    Some(match crate::calendar::blackout(now, crate::calendar::BLACKOUT_S) {
+                        Some(e) => format!("no entries within 15 minutes of the {}", e.kind.label()),
+                        None => format!("no {} entries in the {} phase", if kind == crate::clock::StrategyKind::MeanReversion { "mean-reversion" } else { "momentum" }, crate::clock::phase_at(mk, now).label()),
+                    })
+                } else {
+                    crate::regime::allows(mk, &crate::regime::current(mk, now), kind).err()
+                };
+                if let Some(why) = blocked {
+                    if self.retry_noted.insert(format!("{wait_key}|{why}")) {
+                        st.note(format!("{sym}: {} {} signal waiting: {why}.", info.name, if long { "LONG" } else { "SHORT" }));
+                    }
+                    continue;
+                }
                 // Passing problems (no price yet, every position slot in use): keep the signal and
                 // try again on the next pass, saying so once.
                 let price = prices.get(sym).copied().filter(|p| *p > 0.0);
@@ -1921,18 +2092,91 @@ impl Engine {
                         continue;
                     }
                 }
+                // R-multiple targets are measured from the price the entry goes in at, not the
+                // signal bar's close.
+                let target = algo::target_from_fill(key, long, price, stop, target);
                 // Size: an equal slice of capital, cut so the loss at the stop fits risk_pct.
                 if futures::is_future(sym) && !venue.futures() {
                     st.note(format!("{sym}: {} signal skipped: {} can't trade futures in tvscan (use IBKR).", info.name, venue.name()));
                     continue;
                 }
                 let (qty, too_small) = size(cfg, sym, price, stop);
+                // The market regime shrinks every entry (stress: half size).
+                let mult = crate::regime::size_mult_now(mk);
+                let (qty, too_small) = if mult < 1.0 && qty >= 1.0 {
+                    let q = (qty * mult + 1e-9).floor();
+                    (q, if q < 1.0 { Some(format!("The market regime ({}) halves the size to under one share.", crate::regime::current(mk, now).label.key())) } else { too_small })
+                } else {
+                    (qty, too_small)
+                };
                 if qty < 1.0 {
                     st.note(format!("{sym}: {} signal skipped. {}", info.name, too_small.unwrap_or_else(|| "No valid size.".into())));
                     continue;
                 }
                 let stop = round_px(sym, stop, !long);
                 let target = target.map(|t| round_px(sym, t, long));
+                // The shared risk gate (risk.rs): account limits, both engines' open risk, today's
+                // entry counts, the kill switch. Sized down to fit when only the size is too big.
+                let mut qty = qty;
+                if !matches!(venue, Venue::Sim) {
+                    let snap = self.account.last.clone();
+                    let mut p = crate::risk::Proposal { source: crate::risk::Source::Algo, symbol: sym.clone(), long, qty, entry: price, stop, mult: futures::mult(sym), intraday: info.tf == Tf::Hourly, bid: None, ask: None };
+                    if let Some(fit) = crate::risk::fit_qty(&self.risk, snap.as_ref(), &p).filter(|f| *f >= 1.0 && *f < p.qty) {
+                        st.note(format!("{sym}: sized down from {} to {fit} to fit the account risk limits.", p.qty));
+                        p.qty = fit;
+                        qty = fit;
+                    }
+                    let verdict = crate::risk::gate(&self.risk, snap.as_ref(), matches!(venue, Venue::Tws(..)), &p, now, st, &crate::daytrade::DayState::load());
+                    if let Ok(Some(warn)) = &verdict {
+                        st.note(format!("{sym}: {warn}."));
+                    }
+                    if let Err(v) = verdict {
+                        if matches!(v, crate::risk::Veto::NoAccount(_)) {
+                            // Keep the signal: the account may read fine next pass.
+                            st.acted.remove(&ak);
+                            if self.retry_noted.insert(format!("{wait_key}|account")) {
+                                st.note(format!("{sym}: {} signal waiting: {v}.", info.name));
+                            }
+                        } else {
+                            st.note(format!("{sym}: {} signal turned down by the risk manager: {v}.", info.name));
+                        }
+                        continue;
+                    }
+                }
+                // The LLM agents (src/agents): a strategy blocked by the live kill rule, the
+                // Catalyst Analyst's gate and, when switched on, the Signal Reviewer. After the
+                // risk gate's sizing; they can only skip the entry or shrink it.
+                let check = crate::agents::EntryCheck {
+                    engine: "algo".into(),
+                    symbol: sym.clone(),
+                    setup: key.clone(),
+                    momentum: matches!(key.as_str(), "orb_1h" | "gap_go"),
+                    long,
+                    entry: price,
+                    stop,
+                    target,
+                    qty,
+                    regime: crate::regime::current(mk, now).label.key().into(),
+                };
+                let verdict = crate::agents::entry_verdict(&self.agents, &check, now, &mut self.review).await;
+                // The agents may have taken seconds: the time-of-day window, the FOMC/CPI
+                // blackout, the regime and the kill switch are checked again for the time the
+                // order would go. The signal is not retried (as for any other skip from here).
+                let sent_at = chrono::Utc::now().timestamp().max(now);
+                if let Some(why) = stale_gate(mk, kind, sent_at) {
+                    st.note(format!("{sym}: {} signal skipped: {why} (checked again after the agents).", info.name));
+                    continue;
+                }
+                let kept = verdict.apply(qty);
+                if kept < 1.0 {
+                    st.note(format!("{sym}: {} signal skipped by the agents: {}.", info.name, verdict.reason));
+                    continue;
+                }
+                if kept < qty {
+                    st.note(format!("{sym}: sized down from {qty} to {kept} by the agents ({}).", verdict.reason));
+                    qty = kept;
+                }
+                let agent_note = verdict.reason.clone();
                 // Futures: pin the contract month now, so the position is closed in the same one.
                 let contract = if futures::is_future(sym) {
                     match venue.front_month(sym).await {
@@ -1970,6 +2214,9 @@ impl Engine {
                     close_fails: 0,
                     last_fail: String::new(),
                     fail_at: 0,
+                    day_base: price,
+                    base_day: crate::risk::session_day(crate::risk::market_of(sym), now),
+                    agent_note,
                 };
                 let ext = ph.extended();
                 // No attached stop (after hours, or a broker that can't attach one): tvscan watches it.
@@ -2014,6 +2261,7 @@ impl Engine {
                             pos.order_id = s.parent;
                             pos.stop_id = s.stop;
                             pos.target_id = s.target;
+                            crate::risk::RiskDay::record(sym, crate::risk::Source::Algo, now);
                         }
                         Err(e) => {
                             st.note(format!("{sym}: order not sent to {}: {e:#}", venue.name()));
@@ -2112,6 +2360,14 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn gates_are_checked_again_at_send_time() {
+        use chrono::TimeZone;
+        let mk = Market::Us;
+        let sunday = mk.tz().with_ymd_and_hms(2026, 12, 20, 11, 0, 0).single().unwrap().timestamp();
+        assert!(super::stale_gate(mk, crate::clock::StrategyKind::Momentum, sunday).is_some());
+    }
 
     #[test]
     fn ticks_and_codes() {
@@ -2488,6 +2744,21 @@ mod early_close_tests {
         assert_eq!(algo::phase(Market::Us, ny(24, 13, 20)), Phase::Post);
         assert!(entry_window(Market::Us, ny(24, 13, 20), Tf::Daily, Phase::Post));
         assert!(!entry_window(Market::Us, ny(24, 13, 10), Tf::Daily, Phase::Post));
+    }
+}
+
+#[cfg(test)]
+mod risk_stop_tests {
+    use super::*;
+
+    #[test]
+    fn kill_switch_wins_and_a_halt_is_taken_once_a_day() {
+        let k = crate::risk::KillState { at: 0, by: "cli".into(), reason: "test".into() };
+        assert!(matches!(risk_stop(Some(&k), "daily loss", "", "2026-12-21"), RiskStop::Kill(m) if m.contains("Kill switch on")));
+        assert!(matches!(risk_stop(None, "daily loss limit hit", "", "2026-12-21"), RiskStop::Halt(m) if m.contains("daily loss limit hit")));
+        // Already stopped today: the existing halt carries on (flattening every pass).
+        assert_eq!(risk_stop(None, "daily loss limit hit", "2026-12-21", "2026-12-21"), RiskStop::None);
+        assert_eq!(risk_stop(None, "", "", "2026-12-21"), RiskStop::None);
     }
 }
 

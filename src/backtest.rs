@@ -83,13 +83,30 @@ fn run(name: &str, side: &str, test: &[&Sample], take: &dyn Fn(usize) -> bool, l
     }
 }
 
+/// Probability cut-offs for the ML strategies, taken from the model's predictions on its own
+/// training samples, so nothing about the test period (not even the spread of its
+/// predictions) chooses them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Thresholds {
+    pub long_top10: f64,
+    pub long_top30: f64,
+    pub short_top10: f64,
+    pub short_top30: f64,
+}
+
+impl Thresholds {
+    /// The top-10% and top-30% cut-offs of the training predictions.
+    pub fn from_train(train_pl: &[f64], train_ps: &[f64]) -> Self {
+        Self { long_top10: quantile(train_pl, 0.90), long_top30: quantile(train_pl, 0.70), short_top10: quantile(train_ps, 0.90), short_top30: quantile(train_ps, 0.70) }
+    }
+}
+
 /// Compare strategies on the out-of-sample test set. `pl`/`ps` are the model's long/short
-/// probabilities for each test sample (same order as `test`).
-pub fn compare(test: &[&Sample], pl: &[f64], ps: &[f64]) -> Vec<StrategyResult> {
-    // Thresholds from the prediction distribution only (no labels): the model's top 10%,
-    // and its top 30% as a filter on rule signals.
-    let (l90, l70) = (quantile(pl, 0.90), quantile(pl, 0.70));
-    let (s90, s70) = (quantile(ps, 0.90), quantile(ps, 0.70));
+/// probabilities for each test sample (same order as `test`); `thr` comes from the training
+/// predictions ([`Thresholds::from_train`]).
+pub fn compare(test: &[&Sample], pl: &[f64], ps: &[f64], thr: &Thresholds) -> Vec<StrategyResult> {
+    let (l90, l70) = (thr.long_top10, thr.long_top30);
+    let (s90, s70) = (thr.short_top10, thr.short_top30);
     let spy_trend = feature("mkt_dist_ema200_pct");
     let spy_up = |k: usize| test[k].x[spy_trend] > 0.0;
     vec![
@@ -103,4 +120,21 @@ pub fn compare(test: &[&Sample], pl: &[f64], ps: &[f64]) -> Vec<StrategyResult> 
         run("ML: top 10% short", "short", test, &|k| ps[k] >= s90, false),
         run("Rules + ML filter", "short", test, &|k| test[k].rule_short && ps[k] >= s70, false),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thresholds_come_from_training_predictions() {
+        let train: Vec<f64> = (0..=100).map(|k| k as f64 / 100.0).collect();
+        let t = Thresholds::from_train(&train, &train);
+        assert!((t.long_top10 - 0.90).abs() < 1e-9 && (t.long_top30 - 0.70).abs() < 1e-9);
+        // Test predictions that all sit low take no "top 10%" trades: the cut-off is not
+        // re-fitted to them.
+        let test_pl = [0.2, 0.3, 0.4];
+        assert!(test_pl.iter().all(|p| *p < t.long_top10));
+        assert_eq!(quantile(&[], 0.9), f64::INFINITY);
+    }
 }
